@@ -1,8 +1,18 @@
 # Compiled build artifacts
 /target/
 **/target/
+debug
 
 # Cargo — Cargo.lock is kept (workspace with binaries); remove from ignore intentionally
+
+# rustfmt backup files
+**/*.rs.bk
+
+# MSVC Windows debug info
+*.pdb
+
+# cargo mutants output
+**/mutants.out*/
 
 # Backtraces and profiling
 *.profraw
