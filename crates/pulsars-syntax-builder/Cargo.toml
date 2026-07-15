@@ -1,0 +1,20 @@
+[package]
+edition = "2024"
+name = "pulsars-syntax-builder"
+version = "0.1.0"
+
+[dependencies]
+bon = "3.9.1"
+flate2 = "1.1.9"
+fxhash = "0.2.1"
+impl-trait-for-tuples = "0.2.3"
+maligned = "0.2.1"
+prettyplease = "0.2.37"
+proc-macro2 = "1.0.106"
+pulsars-syntax = { version = "0.1.0", path = "../pulsars-syntax" }
+quote = "1.0.45"
+regex = "1.12.3"
+regex-automata = "0.4.14"
+scoped-tls-hkt = "0.1.5"
+syn = { version = "2.0.117", features = ["full", "parsing"] }
+thiserror = "2.0.18"

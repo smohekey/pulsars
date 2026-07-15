@@ -1,0 +1,15 @@
+[package]
+edition = "2024"
+name = "pulsars-syntax-macros"
+version = "0.1.0"
+
+[lib]
+proc-macro = true
+
+[dependencies]
+flate2 = "1.1.9"
+proc-macro2 = { version = "1.0.106", features = ["span-locations"] }
+quote = "1.0.45"
+regex = "1.12.4"
+regex-automata = "0.4.14"
+syn = { version = "2.0.117", features = ["full"] }

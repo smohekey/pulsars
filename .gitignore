@@ -1,0 +1,18 @@
+# Compiled build artifacts
+/target/
+**/target/
+
+# Cargo — Cargo.lock is kept (workspace with binaries); remove from ignore intentionally
+
+# Backtraces and profiling
+*.profraw
+perf.data
+perf.data.old
+flamegraph.svg
+
+# Editor / OS cruft
+.DS_Store
+*.swp
+*~
+.idea/
+.vscode/

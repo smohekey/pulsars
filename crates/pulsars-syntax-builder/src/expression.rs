@@ -1,0 +1,450 @@
+use crate::{Rule, Terminal};
+
+#[derive(Clone, Debug)]
+pub enum Expression {
+	Terminal(Terminal),
+	Rule(Rule),
+	Named(String, Box<Expression>),
+	Optional(Box<Expression>),
+	Alternate(Vec<Expression>),
+	Sequence(Vec<Expression>),
+	Repeat(Box<Expression>),
+	/// A **Pratt** (precedence-climbing) expression rule: an atom plus an operator
+	/// table. Compiles to a `PrattSpec` in the table (not productions); the driver
+	/// runs the climbing loop, producing a **flat** tree keyed by operator
+	/// (`binary`/`unary`/…) rather than one node per precedence tier.
+	Pratt(Pratt),
+	/// A **category**: a transparent alternation over rule members (e.g. `statement`
+	/// over `if-statement | while-statement | …`). Like a plain [`alt`] it compiles to
+	/// one production per member, but the rule is *transparent* — it emits no wrapper
+	/// node, so a `statement` in the tree *is* the concrete `if-statement` directly.
+	/// The strong-AST layer turns it into a genuine sum (`enum Statement { … }` / WIT
+	/// `variant`), the statement analogue of what `pratt` does for expressions.
+	Category(Vec<Expression>),
+}
+
+/// A Pratt expression: the operand it bottoms out at, plus its operators.
+#[derive(Clone, Debug)]
+pub struct Pratt {
+	pub atom: Box<Expression>,
+	pub operators: Vec<PrattOperator>,
+}
+
+/// One operator of a Pratt rule: the trigger terminal, the node rule it produces, its
+/// fixity + binding power(s), and the roles its node exposes (operand sub-expressions
+/// and meaningful tokens — the strong-AST accessors).
+#[derive(Clone, Debug)]
+pub struct PrattOperator {
+	pub terminal: Terminal,
+	pub node: Rule,
+	pub fixity: Fixity,
+	pub roles: Vec<PrattRole>,
+}
+
+/// A role a Pratt operator's node exposes.
+#[derive(Clone, Debug)]
+pub struct PrattRole {
+	pub name: String,
+	pub slot: RoleSlot,
+}
+
+/// What a Pratt-node role resolves to.
+#[derive(Clone, Debug)]
+pub enum RoleSlot {
+	/// A single operand sub-expression (targets the Pratt rule's category).
+	Operand,
+	/// Zero or more operand sub-expressions (e.g. call arguments).
+	Operands,
+	/// A specific token (e.g. a member-access name).
+	Token(Terminal),
+	/// The operator token itself, whatever kind it is (e.g. `+` vs `*` for `binary`).
+	/// Resolves to the node's sole token child — the punctuator/keyword that fixed the
+	/// node's kind — so `a + b` and `a * b` are distinguishable past their shared kind.
+	OperatorToken,
+	/// A specific rule (e.g. the `type` tail of an `as` operator) — distinct from
+	/// [`Operand`](Self::Operand), which targets the Pratt rule's own category.
+	Rule(Rule),
+}
+
+fn operand(name: &str) -> PrattRole {
+	PrattRole {
+		name: name.to_owned(),
+		slot: RoleSlot::Operand,
+	}
+}
+
+fn operator_token() -> PrattRole {
+	PrattRole {
+		name: "operator".to_owned(),
+		slot: RoleSlot::OperatorToken,
+	}
+}
+
+/// An operator's fixity and binding power(s). Binding-power convention (matklad):
+/// an infix op's `left < right` is left-associative, `left > right` right-assoc.
+#[derive(Clone, Debug)]
+pub enum Fixity {
+	/// `op operand` — binds its operand with `right_bp`.
+	Prefix { right_bp: u8 },
+	/// `lhs op rhs` — `left_bp` gates continuation, `right_bp` is the recursion floor.
+	Infix { left_bp: u8, right_bp: u8 },
+	/// `lhs op` — no right operand; `left_bp` gates continuation. `restricted` marks a
+	/// `[no LineTerminator here]` postfix (ASI: `a [no LT] ++`).
+	Postfix { left_bp: u8, restricted: bool },
+	/// `lhs ? mid : rhs` — `separator` is the `:`. `mid` is the pratt rule for the middle
+	/// operand (the consequent), which may differ from the enclosing rule: ECMAScript's
+	/// ConditionalExpression makes the consequent `[+In]` regardless of context, so a no-in
+	/// expression (a `for` header) still allows `in` between `?` and `:` (§13.10).
+	Ternary {
+		left_bp: u8,
+		right_bp: u8,
+		separator: Terminal,
+		mid: Rule,
+	},
+	/// `lhs [ inner ]`.
+	Index { left_bp: u8, close: Terminal },
+	/// `lhs [ inner? ]` — optional inner (TS `T[]` array / `T[K]` indexed access).
+	Slice { left_bp: u8, close: Terminal },
+	/// `lhs op <rule>` — the tail is a whole rule, not a sub-expression (TS `expr as
+	/// Type` / `expr satisfies Type`).
+	Cast { left_bp: u8, rule: Rule },
+	/// `lhs ( a , b , … )`.
+	Call {
+		left_bp: u8,
+		separator: Terminal,
+		close: Terminal,
+	},
+	/// `lhs . name`.
+	Member { left_bp: u8, name: Terminal },
+	/// `lhs op <extra×count> <trailing?> rhs` — a multi-char operator rebuilt from a
+	/// repeated single-char token (JS `>>` / `>>>` from `>`), with an optional differing
+	/// `trailing` token for the `>`-prefixed compound forms (`>=`, `>>=`, `>>>=`).
+	/// Left-assoc if `left_bp < right_bp`.
+	InfixRep {
+		left_bp: u8,
+		right_bp: u8,
+		extra: Terminal,
+		count: u8,
+		trailing: Option<Terminal>,
+	},
+}
+
+/// A Pratt expression rule: parse `atom` as the operand, with `operators` driving
+/// precedence climbing. Use it as a rule's body (`rule("expr", |_| pratt(&primary(), [...]))`);
+/// the rule is transparent (the produced nodes are the operators', flat).
+pub fn pratt(
+	atom: impl Into<Expression>,
+	operators: impl IntoIterator<Item = PrattOperator>,
+) -> Expression {
+	Expression::Pratt(Pratt {
+		atom: Box::new(atom.into()),
+		operators: operators.into_iter().collect(),
+	})
+}
+
+/// A prefix operator `op operand` producing a `node` node (role `operand`), binding
+/// its operand at `right_bp`.
+pub fn prefix(op: &Terminal, node: &Rule, right_bp: u8) -> PrattOperator {
+	PrattOperator {
+		terminal: op.clone(),
+		node: node.clone(),
+		fixity: Fixity::Prefix { right_bp },
+		roles: vec![operator_token(), operand("operand")],
+	}
+}
+
+/// An infix operator `lhs op rhs` producing a `node` node (roles `lhs`, `rhs`).
+/// `left_bp < right_bp` is left-associative; `left_bp > right_bp` right-associative.
+pub fn infix(op: &Terminal, node: &Rule, left_bp: u8, right_bp: u8) -> PrattOperator {
+	PrattOperator {
+		terminal: op.clone(),
+		node: node.clone(),
+		fixity: Fixity::Infix { left_bp, right_bp },
+		roles: vec![operand("lhs"), operator_token(), operand("rhs")],
+	}
+}
+
+/// An infix operator whose symbol is `count + 1` copies of `op` (e.g. JS `>>` = two
+/// `>`, `>>>` = three). Keeps `op` always a single token so adjacent runs (nested
+/// generics `Foo<Bar<T>>`) split naturally — the shift reading is rebuilt here from the
+/// repeats, picked over comparison by led-forking. Roles `lhs`, `rhs`.
+pub fn infix_rep(
+	op: &Terminal,
+	count: u8,
+	node: &Rule,
+	left_bp: u8,
+	right_bp: u8,
+) -> PrattOperator {
+	PrattOperator {
+		terminal: op.clone(),
+		node: node.clone(),
+		fixity: Fixity::InfixRep {
+			left_bp,
+			right_bp,
+			extra: op.clone(),
+			count,
+			trailing: None,
+		},
+		roles: vec![operand("lhs"), operand("rhs")],
+	}
+}
+
+/// Like [`infix_rep`], but the operator's symbol is `count + 1` copies of `op` followed
+/// by a differing `trailing` token — the `>`-prefixed compound operators `>=` (count 0),
+/// `>>=` (count 1), `>>>=` (count 2). Keeping `>` a single token means `>=` is never
+/// lexed atomically, so a generic close `Foo<Bar<T>>=x` is not mis-lexed as `>=`. Roles
+/// `lhs`, `rhs`.
+pub fn infix_rep_trailing(
+	op: &Terminal,
+	count: u8,
+	trailing: &Terminal,
+	node: &Rule,
+	left_bp: u8,
+	right_bp: u8,
+) -> PrattOperator {
+	PrattOperator {
+		terminal: op.clone(),
+		node: node.clone(),
+		fixity: Fixity::InfixRep {
+			left_bp,
+			right_bp,
+			extra: op.clone(),
+			count,
+			trailing: Some(trailing.clone()),
+		},
+		roles: vec![operand("lhs"), operand("rhs")],
+	}
+}
+
+/// A postfix operator `lhs op` producing a `node` node (role `operand`), continuing
+/// while it binds at least `left_bp`.
+pub fn postfix(op: &Terminal, node: &Rule, left_bp: u8) -> PrattOperator {
+	PrattOperator {
+		terminal: op.clone(),
+		node: node.clone(),
+		fixity: Fixity::Postfix { left_bp, restricted: false },
+		roles: vec![operand("operand"), operator_token()],
+	}
+}
+
+/// A `[no LineTerminator here]` postfix operator (ASI rule 3): like [`postfix`], but it
+/// only applies when no line terminator precedes the operator, so `a⏎++b` is `a` then
+/// `++b` rather than `a++` then `b`.
+pub fn postfix_restricted(op: &Terminal, node: &Rule, left_bp: u8) -> PrattOperator {
+	PrattOperator {
+		terminal: op.clone(),
+		node: node.clone(),
+		fixity: Fixity::Postfix { left_bp, restricted: true },
+		roles: vec![operand("operand"), operator_token()],
+	}
+}
+
+/// A ternary operator `lhs op mid sep rhs` (e.g. `?:`) producing a `node` node
+/// (roles `condition`, `consequent`, `alternate`). Right-associative when
+/// `left_bp > right_bp`. `mid` is the pratt rule for the middle operand (the consequent) —
+/// often the same rule, but distinct for `[+In]` consequents (see [`Fixity::Ternary`]).
+pub fn ternary(
+	op: &Terminal,
+	separator: &Terminal,
+	node: &Rule,
+	mid: &Rule,
+	left_bp: u8,
+	right_bp: u8,
+) -> PrattOperator {
+	PrattOperator {
+		terminal: op.clone(),
+		node: node.clone(),
+		fixity: Fixity::Ternary {
+			left_bp,
+			right_bp,
+			separator: separator.clone(),
+			mid: mid.clone(),
+		},
+		roles: vec![
+			operand("condition"),
+			operand("consequent"),
+			operand("alternate"),
+		],
+	}
+}
+
+/// An index operator `lhs op inner close` (e.g. `[ … ]`) producing a `node` node
+/// (roles `object`, `index`).
+pub fn index(op: &Terminal, close: &Terminal, node: &Rule, left_bp: u8) -> PrattOperator {
+	PrattOperator {
+		terminal: op.clone(),
+		node: node.clone(),
+		fixity: Fixity::Index {
+			left_bp,
+			close: close.clone(),
+		},
+		roles: vec![operand("object"), operand("index")],
+	}
+}
+
+/// A slice operator `lhs op inner? close` (e.g. `[ … ]` with an optional inner)
+/// producing a `node` node (roles `element`, `index` — the optional inner). Models TS
+/// array (`T[]`) and indexed-access (`T[K]`) types with a single operator.
+pub fn slice(op: &Terminal, close: &Terminal, node: &Rule, left_bp: u8) -> PrattOperator {
+	PrattOperator {
+		terminal: op.clone(),
+		node: node.clone(),
+		fixity: Fixity::Slice {
+			left_bp,
+			close: close.clone(),
+		},
+		roles: vec![
+			operand("element"),
+			PrattRole {
+				name: "index".to_owned(),
+				slot: RoleSlot::Operands,
+			},
+		],
+	}
+}
+
+/// A cast operator `lhs op <type-rule>` (e.g. `expr as Type`) producing a `node` node
+/// (roles `expression` — the operand — and `type` — the tail rule). The tail is a whole
+/// rule parsed as a subtree, not a sub-expression of the climb.
+pub fn cast(op: &Terminal, type_rule: &Rule, node: &Rule, left_bp: u8) -> PrattOperator {
+	tail_led(op, type_rule, node, left_bp, "expression", "type")
+}
+
+/// A led `lhs op <rule>` whose tail is a whole rule parsed as a subtree, with explicit
+/// role names for the operand and the tail. The general form behind [`cast`]; also used
+/// for optional-chaining `?.[e]` / `?.(args)`, where the trigger is `?.` and the tail
+/// supplies the bracketed index / argument list.
+pub fn tail_led(
+	op: &Terminal,
+	tail_rule: &Rule,
+	node: &Rule,
+	left_bp: u8,
+	operand_role: &str,
+	tail_role: &str,
+) -> PrattOperator {
+	PrattOperator {
+		terminal: op.clone(),
+		node: node.clone(),
+		fixity: Fixity::Cast {
+			left_bp,
+			rule: tail_rule.clone(),
+		},
+		roles: vec![
+			operand(operand_role),
+			PrattRole {
+				name: tail_role.to_owned(),
+				slot: RoleSlot::Rule(tail_rule.clone()),
+			},
+		],
+	}
+}
+
+/// A call operator `lhs op (a sep b …) close` (e.g. `( … )`) producing a `node` node
+/// (roles `callee`, `argument` — many).
+pub fn call(
+	op: &Terminal,
+	separator: &Terminal,
+	close: &Terminal,
+	node: &Rule,
+	left_bp: u8,
+) -> PrattOperator {
+	PrattOperator {
+		terminal: op.clone(),
+		node: node.clone(),
+		fixity: Fixity::Call {
+			left_bp,
+			separator: separator.clone(),
+			close: close.clone(),
+		},
+		roles: vec![
+			operand("callee"),
+			PrattRole {
+				name: "argument".to_owned(),
+				slot: RoleSlot::Operands,
+			},
+		],
+	}
+}
+
+/// A member operator `lhs op name` (e.g. `.`) producing a `node` node (roles
+/// `object`, `property` — the name token).
+pub fn member(op: &Terminal, name: &Terminal, node: &Rule, left_bp: u8) -> PrattOperator {
+	PrattOperator {
+		terminal: op.clone(),
+		node: node.clone(),
+		fixity: Fixity::Member {
+			left_bp,
+			name: name.clone(),
+		},
+		roles: vec![
+			operand("object"),
+			PrattRole {
+				name: "property".to_owned(),
+				slot: RoleSlot::Token(name.clone()),
+			},
+		],
+	}
+}
+
+pub trait Expressions {
+	fn to_vec(self) -> Vec<Expression>;
+}
+
+impl<T: Into<Expression>, const N: usize> Expressions for [T; N] {
+	fn to_vec(self) -> Vec<Expression> {
+		self.into_iter().map(Into::into).collect()
+	}
+}
+
+/// A runtime-built list of alternatives — for member sets assembled conditionally
+/// (e.g. a dialect-gated `category`/`alt` whose arms depend on a flag).
+impl<T: Into<Expression>> Expressions for Vec<T> {
+	fn to_vec(self) -> Vec<Expression> {
+		self.into_iter().map(Into::into).collect()
+	}
+}
+
+#[impl_trait_for_tuples::impl_for_tuples(32)]
+#[tuple_types_custom_trait_bound(Into<Expression>)]
+impl Expressions for Tuple {
+	fn to_vec(self) -> Vec<Expression> {
+		let mut v = Vec::new();
+		for_tuples!(#(v.push(Tuple.into());)*);
+		v
+	}
+}
+
+pub fn seq(values: impl Expressions) -> Expression {
+	Expression::Sequence(values.to_vec())
+}
+
+pub fn alt(values: impl Expressions) -> Expression {
+	Expression::Alternate(values.to_vec())
+}
+
+/// A **category** rule body: a transparent alternation over its rule members. Parses
+/// exactly like [`alt`], but produces no wrapper node — the chosen member appears in
+/// the tree directly — and generates a typed sum (`enum`/`variant`) over the members.
+/// Members must be rules (non-terminals); a member that is itself a category is
+/// flattened into this one's concrete members.
+pub fn category(values: impl Expressions) -> Expression {
+	Expression::Category(values.to_vec())
+}
+
+pub fn opt(v: impl Into<Expression>) -> Expression {
+	Expression::Optional(Box::new(v.into()))
+}
+
+pub fn repeat(v: impl Into<Expression>) -> Expression {
+	Expression::Repeat(Box::new(v.into()))
+}
+
+pub fn repeat1(v: impl Into<Expression>) -> Expression {
+	let v = v.into();
+
+	seq((v.clone(), repeat(v)))
+}
+
+pub fn named(name: impl Into<String>, expression: impl Into<Expression>) -> Expression {
+	Expression::Named(name.into(), Box::new(expression.into()))
+}

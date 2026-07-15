@@ -1,0 +1,942 @@
+use std::collections::HashSet;
+
+use fxhash::FxHashMap;
+
+use crate::{
+	expression::{Fixity, Pratt},
+	terminal::DEFAULT_MODE,
+	Conflict, Expression, LanguageError, LedForm, Rule, ParseTable, PrattAtom, PrattLed,
+	PrattPrefix, PrattSpec, Symbol, Terminal, TriviaPolicy,
+};
+
+/// Compile a validated set of terminals + rules into an LL(1) [`ParseTable`].
+///
+/// `rules` must be ordered with the start symbol at index 0 and contain every
+/// non-terminal reachable from it, each with a bound expression (undefined
+/// rules are rejected earlier, during language construction).  `terminals` is
+/// every reachable terminal.  Both are deduplicated already.
+pub(crate) fn compile(
+	terminals: &[Terminal],
+	rules: &[Rule],
+	trivia_policy: TriviaPolicy,
+) -> Result<ParseTable, LanguageError> {
+	compile_inner(terminals, rules, trivia_policy, false)
+}
+
+/// Like [`compile`], but instead of rejecting LL(1) conflicts it **retains** them
+/// as multi-production cells in the table, for the forking parser. (Undefined
+/// rules and lexical ambiguity are still hard errors.)
+pub(crate) fn compile_forking(
+	terminals: &[Terminal],
+	rules: &[Rule],
+	trivia_policy: TriviaPolicy,
+) -> Result<ParseTable, LanguageError> {
+	compile_inner(terminals, rules, trivia_policy, true)
+}
+
+fn compile_inner(
+	terminals: &[Terminal],
+	rules: &[Rule],
+	trivia_policy: TriviaPolicy,
+	allow_conflicts: bool,
+) -> Result<ParseTable, LanguageError> {
+	let mut c = Compiler::new(terminals, rules, trivia_policy);
+
+	// Normalize each original rule into flat productions — except a Pratt rule
+	// (compiled to a `PrattSpec`, no productions, transparent) and the node rules a
+	// Pratt operator produces (no body; the climbing loop builds them).
+	for i in 0..rules.len() {
+		match rules[i].expression().clone() {
+			Some(Expression::Pratt(spec)) => {
+				c.rule_transparent[i] = true;
+				c.pratt_specs[i] = Some(c.build_pratt_spec(&spec));
+			}
+			// A category is a transparent alternation: real productions (so FIRST and
+			// LL(1) dispatch work), but no wrapper node — the chosen member inlines.
+			Some(expr @ Expression::Category(_)) => {
+				c.rule_transparent[i] = true;
+				c.rule_prods[i] = c.normalize(&expr);
+			}
+			Some(expr) => {
+				c.rule_prods[i] = c.normalize(&expr);
+			}
+			// A Pratt operator's node rule (validated as defined in `language.rs`):
+			// it produces a node but has no productions of its own.
+			None => {}
+		}
+	}
+
+	c.build(allow_conflicts)
+}
+
+/// How terminals map to lexer modes. Mode 0 is always the default mode; other
+/// modes are numbered in first-seen order. Shared by [`compile`] (for
+/// `lex_mode`) and codegen (for per-mode DFAs) so their indices agree.
+pub(crate) struct ModeLayout {
+	pub mode_count: usize,
+	/// `mode_terminals[mode] = terminal ids in that mode` (ascending).
+	pub mode_terminals: Vec<Vec<usize>>,
+	/// `terminal_modes[terminal] = the mode indices it lives in`.
+	pub terminal_modes: Vec<Vec<usize>>,
+	/// `mode name → index`, so a rule's pinned mode name can be resolved to its index.
+	pub mode_index: FxHashMap<String, usize>,
+}
+
+pub(crate) fn mode_layout(terminals: &[Terminal]) -> ModeLayout {
+	let mut mode_index: FxHashMap<String, usize> = FxHashMap::default();
+	mode_index.insert(DEFAULT_MODE.to_owned(), 0);
+	for terminal in terminals {
+		for mode in terminal.modes() {
+			let next = mode_index.len();
+			mode_index.entry(mode.clone()).or_insert(next);
+		}
+	}
+	let mode_count = mode_index.len();
+
+	let mut terminal_modes = Vec::with_capacity(terminals.len());
+	let mut mode_terminals = vec![Vec::new(); mode_count];
+	for (id, terminal) in terminals.iter().enumerate() {
+		// Zero-width assertions match no bytes — they get a terminal id (a parser column)
+		// but no lexer pattern, so they're excluded from every mode's DFA.
+		if terminal.is_assertion() {
+			terminal_modes.push(Vec::new());
+			continue;
+		}
+		let modes: Vec<usize> = terminal.modes().iter().map(|m| mode_index[m]).collect();
+		for &mode in &modes {
+			mode_terminals[mode].push(id);
+		}
+		terminal_modes.push(modes);
+	}
+
+	ModeLayout {
+		mode_count,
+		mode_terminals,
+		terminal_modes,
+		mode_index,
+	}
+}
+
+struct Compiler {
+	terminal_idx: FxHashMap<String, usize>,
+	terminal_names: Vec<String>,
+	terminal_trivia: Vec<bool>,
+	trivia_policy: TriviaPolicy,
+	rule_idx: FxHashMap<usize, usize>,
+	rule_names: Vec<String>,
+	/// `rule_prods[rule] = alternatives`, each a flat `Vec<Symbol>` (`[]` = ε).
+	rule_prods: Vec<Vec<Vec<Symbol>>>,
+	/// `recovery_sets[rule] = annotated recovery terminal ids` (synthetics: none).
+	recovery_sets: Vec<Vec<usize>>,
+	/// `rule_transparent[rule] = true` for synthetic `Repeat` rules (no node).
+	rule_transparent: Vec<bool>,
+	/// `pratt_specs[rule] = Some` for a Pratt expression rule (by original rule id).
+	pratt_specs: Vec<Option<PrattSpec>>,
+	/// `terminal_modes[terminal] = the lexer-mode indices the terminal lives in`.
+	terminal_modes: Vec<Vec<usize>>,
+	/// `mode name → index`, for resolving a rule's pinned mode.
+	mode_index: FxHashMap<String, usize>,
+	/// `rule_mode_name[rule] = Some(mode)` if the (original) rule is pinned to a lexer
+	/// mode via `Rule::in_mode`; `None` if it inherits. Indexed by original rule id;
+	/// synthetic rules (never pinned) are treated as inheriting.
+	rule_mode_name: Vec<Option<String>>,
+	/// Number of distinct lexer modes (mode 0 is the default).
+	mode_count: usize,
+	/// `terminal_contextual[terminal] = the fallback (identifier) terminal id` for a
+	/// contextual keyword, else `usize::MAX`.
+	terminal_contextual: Vec<usize>,
+	/// `terminal_member_contextual[terminal] = the fallback (identifier) terminal id`
+	/// for a member-name keyword (`obj.class`), else `usize::MAX`.
+	terminal_member_contextual: Vec<usize>,
+	/// `terminal_assertion[terminal] = true` for a zero-width assertion (a
+	/// `no_line_terminator` guard): nullable, empty FIRST, never lexed.
+	terminal_assertion: Vec<bool>,
+	/// `terminal_assertion_forbidden[terminal] = Some(forbidden ids)` for a follow-gated
+	/// assertion (`not_followed_by_one_of`); `None` otherwise.
+	terminal_assertion_forbidden: Vec<Option<Vec<usize>>>,
+	/// `terminal_assertion_trigger[terminal] = Some(trigger id)` for a two-token assertion
+	/// (`not_followed_after`); `None` otherwise.
+	terminal_assertion_trigger: Vec<Option<usize>>,
+	/// `terminal_assertion_adjacent[terminal] = true` for an adjacency assertion
+	/// (`adjacent`): the trivia gap before the guarded token must be empty. `false` otherwise.
+	terminal_assertion_adjacent: Vec<bool>,
+}
+
+impl Compiler {
+	fn new(terminals: &[Terminal], rules: &[Rule], trivia_policy: TriviaPolicy) -> Self {
+		let ModeLayout {
+			mode_count,
+			terminal_modes,
+			mode_index,
+			..
+		} = mode_layout(terminals);
+
+		let mut terminal_idx = FxHashMap::default();
+		let mut terminal_names = Vec::new();
+		let mut terminal_trivia = Vec::new();
+		let mut terminal_assertion = Vec::new();
+		let mut terminal_assertion_adjacent = Vec::new();
+		let mut contextual_value: Vec<Option<String>> = Vec::new();
+		let mut member_value: Vec<Option<String>> = Vec::new();
+		let mut forbidden_value: Vec<Option<Vec<String>>> = Vec::new();
+		let mut trigger_value: Vec<Option<String>> = Vec::new();
+		for t in terminals {
+			terminal_idx.entry(t.value().to_owned()).or_insert_with(|| {
+				let id = terminal_names.len();
+				terminal_names.push(t.name().to_owned());
+				terminal_trivia.push(t.is_trivia());
+				terminal_assertion.push(t.is_assertion());
+				terminal_assertion_adjacent.push(t.is_assertion_adjacent());
+				contextual_value.push(t.contextual_fallback().map(str::to_owned));
+				member_value.push(t.member_fallback().map(str::to_owned));
+				forbidden_value.push(t.assertion_forbidden().map(<[String]>::to_vec));
+				trigger_value.push(t.assertion_trigger().map(str::to_owned));
+				id
+			});
+		}
+		// Resolve each contextual keyword's fallback (the identifier terminal) to its id;
+		// `usize::MAX` means "not a contextual keyword".
+		let terminal_contextual: Vec<usize> = contextual_value
+			.iter()
+			.map(|v| v.as_deref().map_or(usize::MAX, |val| terminal_idx[val]))
+			.collect();
+		// Same, for member-name keywords (`obj.class`): the fallback is the identifier
+		// terminal they re-kind to in member-access position; `usize::MAX` = not one.
+		let terminal_member_contextual: Vec<usize> = member_value
+			.iter()
+			.map(|v| v.as_deref().map_or(usize::MAX, |val| terminal_idx[val]))
+			.collect();
+		// For a follow-gated assertion, the forbidden lookahead terminals, resolved to ids
+		// (a sorted set); `None` for every non-follow-assertion terminal.
+		let terminal_assertion_forbidden: Vec<Option<Vec<usize>>> = forbidden_value
+			.iter()
+			.map(|v| {
+				v.as_ref().map(|vals| {
+					let mut ids: Vec<usize> = vals.iter().map(|val| terminal_idx[val]).collect();
+					ids.sort_unstable();
+					ids.dedup();
+					ids
+				})
+			})
+			.collect();
+		// For a two-token assertion, the trigger terminal resolved to its id; `None` otherwise.
+		let terminal_assertion_trigger: Vec<Option<usize>> = trigger_value
+			.iter()
+			.map(|v| v.as_deref().map(|val| terminal_idx[val]))
+			.collect();
+
+		let mut rule_idx = FxHashMap::default();
+		let mut rule_names = Vec::with_capacity(rules.len());
+		let mut recovery_sets = Vec::with_capacity(rules.len());
+		let rule_mode_name: Vec<Option<String>> = rules.iter().map(|r| r.mode()).collect();
+		for (i, r) in rules.iter().enumerate() {
+			rule_idx.insert(r.key(), i);
+			rule_names.push(r.name().to_owned());
+
+			let mut recovery: Vec<usize> = r
+				.recovery()
+				.iter()
+				.map(|t| terminal_idx[t.value()])
+				.collect();
+			recovery.sort_unstable();
+			recovery.dedup();
+			recovery_sets.push(recovery);
+		}
+
+		Self {
+			terminal_idx,
+			terminal_names,
+			terminal_trivia,
+			trivia_policy,
+			rule_idx,
+			rule_names,
+			rule_prods: vec![Vec::new(); rules.len()],
+			recovery_sets,
+			rule_transparent: vec![false; rules.len()],
+			pratt_specs: vec![None; rules.len()],
+			terminal_modes,
+			mode_count,
+			terminal_contextual,
+			terminal_member_contextual,
+			terminal_assertion,
+			terminal_assertion_forbidden,
+			terminal_assertion_trigger,
+			terminal_assertion_adjacent,
+			mode_index,
+			rule_mode_name,
+		}
+	}
+
+	/// Lower a builder `Pratt` (terminal/rule references) into the runtime
+	/// [`PrattSpec`] (terminal/rule *ids*) the table carries.
+	fn build_pratt_spec(&self, pratt: &Pratt) -> PrattSpec {
+		let atom = match pratt.atom.as_ref() {
+			Expression::Terminal(t) => Some(PrattAtom::Terminal(self.terminal_idx[t.value()])),
+			Expression::Rule(r) => Some(PrattAtom::Rule(self.rule_idx[&r.key()])),
+			_ => None, // an atom is a single terminal or rule; anything else has no operand
+		};
+
+		let mut prefix = Vec::new();
+		let mut led = Vec::new();
+		for op in &pratt.operators {
+			let terminal = self.terminal_idx[op.terminal.value()];
+			let node_rule = self.rule_idx[&op.node.key()];
+			let term = |t: &Terminal| self.terminal_idx[t.value()];
+			match &op.fixity {
+				Fixity::Prefix { right_bp } => prefix.push(PrattPrefix {
+					terminal,
+					right_bp: *right_bp,
+					node_rule,
+				}),
+				Fixity::Infix { left_bp, right_bp } => led.push(PrattLed {
+					terminal,
+					left_bp: *left_bp,
+					right_bp: *right_bp,
+					node_rule,
+					form: LedForm::Infix,
+					restricted: false,
+				}),
+				Fixity::Postfix { left_bp, restricted } => led.push(PrattLed {
+					terminal,
+					left_bp: *left_bp,
+					right_bp: 0,
+					node_rule,
+					form: LedForm::Postfix,
+					restricted: *restricted,
+				}),
+				Fixity::Ternary {
+					left_bp,
+					right_bp,
+					separator,
+					mid,
+				} => led.push(PrattLed {
+					terminal,
+					left_bp: *left_bp,
+					right_bp: *right_bp,
+					node_rule,
+					form: LedForm::Ternary {
+						separator: term(separator),
+						mid: self.rule_idx[&mid.key()],
+					},
+					restricted: false,
+				}),
+				Fixity::Index { left_bp, close } => led.push(PrattLed {
+					terminal,
+					left_bp: *left_bp,
+					right_bp: 0,
+					node_rule,
+					form: LedForm::Index { close: term(close) },
+					restricted: false,
+				}),
+				Fixity::Call {
+					left_bp,
+					separator,
+					close,
+				} => led.push(PrattLed {
+					terminal,
+					left_bp: *left_bp,
+					right_bp: 0,
+					node_rule,
+					form: LedForm::Call {
+						separator: term(separator),
+						close: term(close),
+					},
+					restricted: false,
+				}),
+				Fixity::Member { left_bp, name } => led.push(PrattLed {
+					terminal,
+					left_bp: *left_bp,
+					right_bp: 0,
+					node_rule,
+					form: LedForm::Member { name: term(name) },
+					restricted: false,
+				}),
+				Fixity::Slice { left_bp, close } => led.push(PrattLed {
+					terminal,
+					left_bp: *left_bp,
+					right_bp: 0,
+					node_rule,
+					form: LedForm::Slice { close: term(close) },
+					restricted: false,
+				}),
+				Fixity::Cast { left_bp, rule } => led.push(PrattLed {
+					terminal,
+					left_bp: *left_bp,
+					right_bp: 0,
+					node_rule,
+					form: LedForm::Tail {
+						rule: self.rule_idx[&rule.key()],
+					},
+					restricted: false,
+				}),
+				Fixity::InfixRep {
+					left_bp,
+					right_bp,
+					extra,
+					count,
+					trailing,
+				} => led.push(PrattLed {
+					terminal,
+					left_bp: *left_bp,
+					right_bp: *right_bp,
+					node_rule,
+					form: LedForm::InfixRep {
+						extra: term(extra),
+						count: *count,
+						trailing: trailing.as_ref().map(|t| term(t)),
+					},
+					restricted: false,
+				}),
+			}
+		}
+
+		PrattSpec { atom, prefix, led }
+	}
+
+	/// Normalize `expr` into a list of flat alternative productions.
+	fn normalize(&mut self, expr: &Expression) -> Vec<Vec<Symbol>> {
+		match expr {
+			Expression::Terminal(t) => {
+				vec![vec![Symbol::Terminal(self.terminal_idx[t.value()])]]
+			}
+			Expression::Rule(r) => {
+				vec![vec![Symbol::NonTerminal(self.rule_idx[&r.key()])]]
+			}
+			Expression::Named(_, inner) => self.normalize(inner),
+			Expression::Optional(inner) => {
+				// Introduce a synthetic rule:  O = inner | ε.
+				//
+				// Inlining the ε alternative here instead would duplicate it across
+				// any preceding sequence prefix (`A opt(B)` → `A B | A`), giving two
+				// productions with the same FIRST(A) — a spurious LL(1) conflict on
+				// every optional that follows a non-empty prefix. Deferring the choice
+				// to its own rule keeps it a single `inner` vs `ε` decision on
+				// FIRST(inner) vs FOLLOW(O), mirroring `Repeat`.
+				let s = self.rule_prods.len();
+				self.rule_prods.push(Vec::new()); // reserve slot `s`
+				self.rule_names.push(format!("__opt_{s}"));
+				self.recovery_sets.push(Vec::new());
+				self.rule_transparent.push(true);
+
+				let mut prods = self.normalize(inner);
+				prods.push(Vec::new()); // ε
+
+				self.rule_prods[s] = prods;
+
+				vec![vec![Symbol::NonTerminal(s)]]
+			}
+			Expression::Alternate(arms) | Expression::Category(arms) => {
+				let mut alts = Vec::new();
+				for arm in arms {
+					alts.extend(self.normalize(arm));
+				}
+				alts
+			}
+			Expression::Sequence(parts) => {
+				// Cartesian product: fold each part's alternatives into a growing
+				// set of prefix sequences.
+				let mut result: Vec<Vec<Symbol>> = vec![Vec::new()];
+				for part in parts {
+					let part_alts = self.normalize(part);
+					let mut next = Vec::with_capacity(result.len() * part_alts.len());
+					for prefix in &result {
+						for alt in &part_alts {
+							let mut combined = prefix.clone();
+							combined.extend_from_slice(alt);
+							next.push(combined);
+						}
+					}
+					result = next;
+				}
+				result
+			}
+			Expression::Repeat(inner) => {
+				// Introduce a synthetic, right-recursive rule:
+				//   S = inner S | ε      (i.e. inner*)
+				let s = self.rule_prods.len();
+				self.rule_prods.push(Vec::new()); // reserve slot `s`
+				self.rule_names.push(format!("__rep_{s}"));
+				self.recovery_sets.push(Vec::new());
+				self.rule_transparent.push(true);
+
+				let inner_alts = self.normalize(inner);
+				let mut prods: Vec<Vec<Symbol>> = inner_alts
+					.into_iter()
+					.map(|mut syms| {
+						syms.push(Symbol::NonTerminal(s));
+						syms
+					})
+					.collect();
+				prods.push(Vec::new()); // ε / stop
+
+				self.rule_prods[s] = prods;
+
+				vec![vec![Symbol::NonTerminal(s)]]
+			}
+			Expression::Pratt(_) => {
+				// A Pratt rule is compiled to a `PrattSpec` at the rule level (see
+				// `compile_inner`), never normalized into productions. Nesting `pratt(…)`
+				// inside another expression is unsupported — it must be a rule body.
+				unreachable!("`pratt(...)` must be a rule body, not nested in an expression")
+			}
+		}
+	}
+
+	fn build(self, allow_conflicts: bool) -> Result<ParseTable, LanguageError> {
+		let terminal_count = self.terminal_names.len();
+		let rule_count = self.rule_prods.len();
+		let total_cols = terminal_count + 1;
+
+		// ── FIRST sets ─────────────────────────────────────────────────────
+		let mut first_nullable: Vec<bool> = vec![false; rule_count];
+		let mut first_tokens: Vec<HashSet<usize>> = vec![HashSet::new(); rule_count];
+
+		let mut changed = true;
+		while changed {
+			changed = false;
+			for r in 0..rule_count {
+				for alt in &self.rule_prods[r] {
+					let (null, tokens) =
+						first_of_prod(alt, &first_nullable, &first_tokens, &self.terminal_assertion);
+					if null && !first_nullable[r] {
+						first_nullable[r] = true;
+						changed = true;
+					}
+					for t in tokens {
+						if first_tokens[r].insert(t) {
+							changed = true;
+						}
+					}
+				}
+				// A Pratt rule has no productions, so its FIRST must be seeded: an
+				// expression begins with a prefix operator or its atom. Without this, any
+				// `alt` dispatching to a rule that *contains* an expression (e.g.
+				// `statement -> expression-stmt` on `!`/`a`) would have an empty cell.
+				if let Some(Some(spec)) = self.pratt_specs.get(r) {
+					let mut seeds: Vec<usize> = spec.prefix.iter().map(|op| op.terminal).collect();
+					match spec.atom {
+						Some(PrattAtom::Terminal(at)) => seeds.push(at),
+						Some(PrattAtom::Rule(a)) => seeds.extend(first_tokens[a].iter().copied()),
+						None => {}
+					}
+					for t in seeds {
+						if first_tokens[r].insert(t) {
+							changed = true;
+						}
+					}
+				}
+			}
+		}
+
+		// ── FOLLOW sets ────────────────────────────────────────────────────
+		let mut follow: Vec<HashSet<usize>> = vec![HashSet::new(); rule_count];
+		follow[0].insert(terminal_count); // EOF ∈ FOLLOW(start)
+
+		let mut changed = true;
+		while changed {
+			changed = false;
+			for r in 0..rule_count {
+				for alt in &self.rule_prods[r] {
+					for i in 0..alt.len() {
+						if let Symbol::NonTerminal(s) = alt[i] {
+							let (suffix_null, suffix_first) = first_of_prod(
+								&alt[i + 1..],
+								&first_nullable,
+								&first_tokens,
+								&self.terminal_assertion,
+							);
+
+							for t in &suffix_first {
+								if follow[s].insert(*t) {
+									changed = true;
+								}
+							}
+
+							if suffix_null {
+								let parent: Vec<usize> = follow[r].iter().copied().collect();
+								for t in parent {
+									if follow[s].insert(t) {
+										changed = true;
+									}
+								}
+							}
+						}
+					}
+				}
+
+				// A Pratt rule has no productions, so the loop above never propagates
+				// FOLLOW to its atom. But an operand (which bottoms out at the atom) can be
+				// followed by an operator token (a led trigger or its tail — `|`, `[`, `]`,
+				// `:`, `,`, `)`, `.`) or by whatever follows the whole Pratt expression. Seed
+				// FOLLOW(atom) with all of those, or a nullable suffix inside an atom rule
+				// (e.g. a `type-reference`'s trailing `opt(<…>)`) has no valid stop token.
+				if let Some(Some(spec)) = self.pratt_specs.get(r) {
+					let mut seeds: Vec<usize> = pratt_operand_followers(spec);
+					seeds.extend(follow[r].iter().copied());
+					if let Some(PrattAtom::Rule(atom)) = spec.atom {
+						for &t in &seeds {
+							if follow[atom].insert(t) {
+								changed = true;
+							}
+						}
+					}
+					// A `Tail`/`Cast` led parses a whole *rule* as its tail (e.g. `as Type`,
+					// `T extends U ? X : Y`). The climb then continues, so the tail rule can be
+					// followed by any operator that continues the climb (or whatever follows the
+					// whole Pratt expression) — exactly the atom's seeds. The normal production
+					// loop never sees this (a Pratt led is not a production), so seed it here.
+					// Without it, the tail's own inner nullable rules (e.g. `type-reference`'s
+					// qualified-name `repeat`) cannot *reduce* before a following operator, so
+					// `x as T ?? y` / `x as T === y` fail to parse.
+					//
+					// A nullable rule reduces by lexing the lookahead in *its own* mode, and
+					// for a nullable rule FOLLOW also feeds the per-rule lex mode — so only seed
+					// tokens the tail rule's default lexer can read (those sharing the default
+					// mode 0). This drops the division-only `/`: `x as T / y` would need the
+					// type rules to lex `/` in their (regex-allowed) mode, which they can't, and
+					// seeding it would make the type rules lexically ambiguous. (Such a `/` after
+					// a cast is a rarer, genuinely mode-crossing case.)
+					for led in &spec.led {
+						if let LedForm::Tail { rule: tail } = led.form {
+							for &t in &seeds {
+								let mode_ok = t >= terminal_count
+									|| self.terminal_modes.get(t).is_some_and(|m| m.contains(&0));
+								if mode_ok && follow[tail].insert(t) {
+									changed = true;
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+
+		let follow_sets: Vec<Vec<usize>> = follow
+			.into_iter()
+			.map(|s| {
+				let mut v: Vec<usize> = s.into_iter().collect();
+				v.sort_unstable();
+				v
+			})
+			.collect();
+
+		// ── Parse table ────────────────────────────────────────────────────
+		// Collect *all* productions viable in each cell. An LL(1) cell ends up
+		// with one; a conflict cell with several. `entries` keeps the first (so the
+		// deterministic driver stays well-defined); conflict cells are recorded
+		// separately for the forking driver.
+		let mut cell_prods: Vec<Vec<usize>> = vec![Vec::new(); rule_count * total_cols];
+		let mut productions: Vec<Vec<Symbol>> = Vec::new();
+
+		for r in 0..rule_count {
+			for alt in &self.rule_prods[r] {
+				let prod_idx = productions.len();
+				let (null, first_of_alt) =
+					first_of_prod(alt, &first_nullable, &first_tokens, &self.terminal_assertion);
+
+				// The slots this production claims: FIRST(alt), plus FOLLOW(r) when
+				// the production can derive ε. A set, so a slot in both is claimed once.
+				let mut slots = first_of_alt;
+				if null {
+					slots.extend(follow_sets[r].iter().copied());
+				}
+				for &t in &slots {
+					cell_prods[r * total_cols + t].push(prod_idx);
+				}
+
+				productions.push(alt.clone());
+			}
+		}
+
+		let mut entries: Vec<Option<usize>> = vec![None; rule_count * total_cols];
+		let mut conflict_cells: Vec<(usize, Vec<usize>)> = Vec::new();
+		let mut conflicts: Vec<Conflict> = Vec::new();
+		for (cell, prods) in cell_prods.iter().enumerate() {
+			entries[cell] = prods.first().copied();
+			if prods.len() > 1 {
+				// Sorted by cell index (enumerate order), as `lookup_all` expects.
+				conflict_cells.push((cell, prods.clone()));
+				conflicts.push(Conflict {
+					rule: self.rule_names[cell / total_cols].clone(),
+					terminal: self.terminal_name(cell % total_cols),
+				});
+			}
+		}
+
+		if !conflict_cells.is_empty() && !allow_conflicts {
+			return Err(LanguageError::NotLl1(conflicts));
+		}
+
+		// ── Lexer mode per rule ────────────────────────────────────────────
+		//
+		// A rule is either *pinned* to a lexer mode (via `Rule::in_mode`) — it switches
+		// the active mode on entry — or *inherits* the mode active at its call site (the
+		// common case). Inheritance is encoded as the sentinel `INHERIT`; the parser
+		// resolves it to the active mode at run time. This lets a rule shared between
+		// contexts (e.g. `atom` reached from statement position and from inside a
+		// parenthesised expression) lex correctly in each, while a rule that *establishes*
+		// a context pins the mode its body runs in.
+		const INHERIT: usize = usize::MAX;
+
+		// Resolve each rule's pin (mode name → index), validating the name. Only original
+		// rules can be pinned; synthetic (`Repeat`/`Optional`) rules always inherit.
+		let mut pin: Vec<Option<usize>> = vec![None; rule_count];
+		let mut unknown_modes: Vec<String> = Vec::new();
+		for (r, name) in self.rule_mode_name.iter().enumerate() {
+			let Some(name) = name else { continue };
+			match self.mode_index.get(name) {
+				Some(&m) => pin[r] = Some(m),
+				None => unknown_modes.push(format!("`{name}` (rule `{}`)", self.rule_names[r])),
+			}
+		}
+		if !unknown_modes.is_empty() {
+			return Err(LanguageError::UnknownMode(unknown_modes));
+		}
+
+		let lex_mode: Vec<usize> = pin.iter().map(|p| p.unwrap_or(INHERIT)).collect();
+
+		// Propagate the set of modes each rule can be *entered* in, from the root outward.
+		// The root enters in its pinned mode, or the default. A rule referenced in A's body
+		// is entered in `body_mode(A)` — A's pinned mode if pinned, else the modes A is
+		// itself entered in. Fixed-point over the rule-reference graph.
+		let body_mode = |entry: &[HashSet<usize>], r: usize| -> HashSet<usize> {
+			match pin[r] {
+				Some(m) => HashSet::from([m]),
+				None => entry[r].clone(),
+			}
+		};
+		let mut entry: Vec<HashSet<usize>> = vec![HashSet::new(); rule_count];
+		entry[0].insert(pin[0].unwrap_or(0));
+		let mut changed = true;
+		while changed {
+			changed = false;
+			for a in 0..rule_count {
+				let modes = body_mode(&entry, a);
+				for b in rule_refs(&self.rule_prods[a], self.pratt_specs.get(a).and_then(Option::as_ref)) {
+					for &m in &modes {
+						if entry[b].insert(m) {
+							changed = true;
+						}
+					}
+				}
+			}
+		}
+
+		// Static soundness check: every terminal a rule can have as lookahead while its own
+		// mode is active — its FIRST tokens, plus every terminal directly in its productions
+		// — must be available in each mode the rule's body runs in. Assertions match no bytes
+		// and so are exempt. A violation means an inherited rule reaches a mode that can't
+		// lex one of its tokens; the fix is `in_modes` on the terminal or a pin on the rule.
+		let mut mode_errors: Vec<String> = Vec::new();
+		for r in 0..rule_count {
+			let modes = body_mode(&entry, r);
+			let mut needed: HashSet<usize> = first_tokens[r]
+				.iter()
+				.copied()
+				.filter(|&t| t < terminal_count)
+				.collect();
+			needed.extend(direct_terminals(
+				&self.rule_prods[r],
+				self.pratt_specs.get(r).and_then(Option::as_ref),
+			));
+			for &t in &needed {
+				if self.terminal_assertion.get(t).copied().unwrap_or(false) {
+					continue;
+				}
+				for &m in &modes {
+					if !self.terminal_modes[t].contains(&m) {
+						mode_errors.push(format!(
+							"terminal `{}` needed by rule `{}` is not in lexer mode `{}`",
+							self.terminal_names[t],
+							self.rule_names[r],
+							mode_name(&self.mode_index, m),
+						));
+					}
+				}
+			}
+		}
+		if !mode_errors.is_empty() {
+			mode_errors.sort();
+			mode_errors.dedup();
+			return Err(LanguageError::ModeMismatch(mode_errors));
+		}
+
+		let mut table = ParseTable::new(
+			terminal_count,
+			rule_count,
+			self.rule_names,
+			self.terminal_names,
+			entries,
+			productions,
+			conflict_cells,
+			follow_sets,
+			self.recovery_sets,
+			self.terminal_trivia,
+			self.rule_transparent,
+			lex_mode,
+			self.mode_count,
+			self.trivia_policy,
+			self.terminal_contextual,
+			self.terminal_member_contextual,
+			self.terminal_assertion,
+			self.terminal_assertion_forbidden,
+			self.terminal_assertion_trigger,
+			self.terminal_assertion_adjacent,
+		);
+		// Pratt specs are by original rule id; pad to the final rule count (synthetic
+		// `Repeat`/`Optional` rules, appended during normalize, are never Pratt rules).
+		let mut pratt_specs = self.pratt_specs;
+		pratt_specs.resize(rule_count, None);
+		table.set_pratt_specs(pratt_specs);
+		Ok(table)
+	}
+
+	fn terminal_name(&self, slot: usize) -> String {
+		self
+			.terminal_names
+			.get(slot)
+			.cloned()
+			.unwrap_or_else(|| "<eof>".to_owned())
+	}
+}
+
+/// Compute FIRST(prod) from a flat production slice.
+///
+/// Returns `(nullable, set_of_terminal_ids)` where `nullable` is true when the
+/// entire production can derive the empty string.
+fn first_of_prod(
+	prod: &[Symbol],
+	first_nullable: &[bool],
+	first_tokens: &[HashSet<usize>],
+	terminal_assertion: &[bool],
+) -> (bool, HashSet<usize>) {
+	let mut tokens: HashSet<usize> = HashSet::new();
+	for sym in prod {
+		match sym {
+			Symbol::Terminal(t) => {
+				// A zero-width assertion contributes nothing to FIRST and is nullable, so
+				// `[assertion, X]` is selected on FIRST(X) and the guard is checked at parse
+				// time. Any other terminal terminates FIRST (it must be consumed).
+				if terminal_assertion.get(*t).copied().unwrap_or(false) {
+					continue;
+				}
+				tokens.insert(*t);
+				return (false, tokens);
+			}
+			Symbol::NonTerminal(r) => {
+				tokens.extend(&first_tokens[*r]);
+				if !first_nullable[*r] {
+					return (false, tokens);
+				}
+			}
+		}
+	}
+	(true, tokens)
+}
+
+/// Terminals that can immediately follow an operand of a Pratt rule: every led
+/// trigger (continue the climb) and every led tail token (close the enclosing form —
+/// a ternary's `:`, an index/slice's `]`, a call's `,`/`)`). Seeded into the atom's
+/// FOLLOW so a nullable suffix inside an atom rule has a valid stop token.
+fn pratt_operand_followers(spec: &PrattSpec) -> Vec<usize> {
+	let mut out = Vec::new();
+	for led in &spec.led {
+		out.push(led.terminal);
+		match led.form {
+			LedForm::Infix | LedForm::Postfix | LedForm::Tail { .. } => {}
+			LedForm::Ternary { separator, .. } => out.push(separator),
+			LedForm::Index { close } | LedForm::Slice { close } => out.push(close),
+			LedForm::Call { separator, close } => {
+				out.push(separator);
+				out.push(close);
+			}
+			LedForm::Member { name } => out.push(name),
+			LedForm::InfixRep { extra, trailing, .. } => {
+				out.push(extra);
+				out.extend(trailing);
+			}
+		}
+	}
+	out
+}
+
+/// The lowest mode index shared by every `expected` terminal, or `None` if they
+/// share no mode (a lexical ambiguity). With no expected terminals the mode is
+/// irrelevant, so the default mode (0) is returned.
+/// The rules a rule's body enters as subtrees: the non-terminals in its productions,
+/// plus a Pratt rule's atom (when a rule), its led *tail* rules, and ternary
+/// middle-operand rules. The bodyless operator-product nodes (`binary`/`unary`) are
+/// omitted — they lex nothing, so they never establish a mode obligation.
+fn rule_refs(prods: &[Vec<Symbol>], pratt: Option<&PrattSpec>) -> Vec<usize> {
+	let mut refs = Vec::new();
+	for alt in prods {
+		for sym in alt {
+			if let Symbol::NonTerminal(r) = sym {
+				refs.push(*r);
+			}
+		}
+	}
+	if let Some(spec) = pratt {
+		if let Some(PrattAtom::Rule(r)) = spec.atom {
+			refs.push(r);
+		}
+		for led in &spec.led {
+			match led.form {
+				LedForm::Tail { rule } => refs.push(rule),
+				LedForm::Ternary { mid, .. } => refs.push(mid),
+				_ => {}
+			}
+		}
+	}
+	refs
+}
+
+/// The terminals a rule can have as lookahead while its own lexer mode is active: the
+/// terminal symbols directly in its productions, plus a Pratt rule's operator triggers,
+/// terminal atom, and led tail tokens (separators, closers, member names, the rebuilt
+/// operator pieces). The caller unions this with the rule's FIRST set.
+fn direct_terminals(prods: &[Vec<Symbol>], pratt: Option<&PrattSpec>) -> Vec<usize> {
+	let mut terms = Vec::new();
+	for alt in prods {
+		for sym in alt {
+			if let Symbol::Terminal(t) = sym {
+				terms.push(*t);
+			}
+		}
+	}
+	if let Some(spec) = pratt {
+		if let Some(PrattAtom::Terminal(t)) = spec.atom {
+			terms.push(t);
+		}
+		for p in &spec.prefix {
+			terms.push(p.terminal);
+		}
+		for led in &spec.led {
+			terms.push(led.terminal);
+			match led.form {
+				LedForm::Ternary { separator, .. } => terms.push(separator),
+				LedForm::Index { close } | LedForm::Slice { close } => terms.push(close),
+				LedForm::Call { separator, close } => {
+					terms.push(separator);
+					terms.push(close);
+				}
+				LedForm::Member { name } => terms.push(name),
+				LedForm::InfixRep { extra, trailing, .. } => {
+					terms.push(extra);
+					terms.extend(trailing);
+				}
+				LedForm::Infix | LedForm::Postfix | LedForm::Tail { .. } => {}
+			}
+		}
+	}
+	terms
+}
+
+/// The name of lexer mode `m` (the reverse of `mode_index`), for diagnostics.
+fn mode_name(mode_index: &FxHashMap<String, usize>, m: usize) -> String {
+	mode_index
+		.iter()
+		.find(|&(_, &i)| i == m)
+		.map(|(name, _)| name.clone())
+		.unwrap_or_else(|| format!("#{m}"))
+}

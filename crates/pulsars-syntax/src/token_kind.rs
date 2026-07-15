@@ -1,0 +1,80 @@
+use std::{fmt::Debug, hash::Hash};
+
+use regex_automata::dfa::dense;
+
+use crate::{Language, Source, TokenMode, TokenReader};
+
+pub trait TokenKind: Copy + Debug + PartialEq + Hash {
+	type Language: Language<TokenKind = Self>;
+	type DefaultMode: TokenMode<Language = Self::Language>;
+
+	fn eof() -> Self;
+
+	/// The kind the lexer assigns to a run of input that no terminal matches, so
+	/// lexing stays lossless. The parser treats it as garbage to skip-and-wrap.
+	fn error() -> Self;
+
+	/// A stable, human-readable name for this kind (e.g. `"Word"`). This is the
+	/// string the type-erased (weak) WIT layer exposes for token cursors, mirroring
+	/// [`SyntaxKind::name`](crate::SyntaxKind::name) for nodes.
+	fn name(&self) -> &'static str;
+
+	/// The DFA for lexer mode `mode` (0 is the default mode). A single-mode
+	/// language only ever lexes in mode 0, so the default delegates to
+	/// [`DefaultMode`](Self::DefaultMode); multi-mode languages override both
+	/// this and [`mode_to_kind`](Self::mode_to_kind) (the builder generates them).
+	fn mode_dfa(mode: usize) -> &'static dense::DFA<&'static [u32]> {
+		debug_assert_eq!(mode, 0, "single-mode language lexed in a non-default mode");
+		<Self::DefaultMode as TokenMode>::dfa()
+	}
+
+	/// The kind for the DFA pattern id `value`, matched in `mode`.
+	fn mode_to_kind(mode: usize, value: u32) -> Self {
+		debug_assert_eq!(mode, 0, "single-mode language lexed in a non-default mode");
+		<Self::DefaultMode as TokenMode>::to_kind(value)
+	}
+
+	/// This kind's terminal id (the forward map; the same data as the generated free
+	/// `token_id`). Used to serialize a green tree compactly. The builder generates the
+	/// override; the default is the sentinel `usize::MAX`.
+	fn terminal_id(&self) -> usize {
+		usize::MAX
+	}
+
+	/// Inclusive byte ranges that must **not** immediately follow a token of this kind —
+	/// a bounded negative lookahead. Empty for almost every kind; JS `?.` (optional
+	/// chaining) uses it to forbid a following digit, so `a?.5` lexes `?` then `.5` (a
+	/// conditional) rather than `?.` then `5`. The lexer vetoes a longest match whose
+	/// next byte falls in this set and retries for a shorter match. The builder generates
+	/// the override for languages that need it.
+	fn forbidden_following(&self) -> &'static [(u8, u8)] {
+		&[]
+	}
+
+	/// Whether a token of this kind may only match at **byte offset 0** of the source — a
+	/// start-of-input anchor. False for almost every kind; the `#!` hashbang comment (§12.5)
+	/// uses it (it is only a hashbang at the very start). The lexer vetoes a match of this kind
+	/// when the token does not begin at offset 0. The builder generates the override for
+	/// languages that need it.
+	fn is_start_anchored(&self) -> bool {
+		false
+	}
+
+	/// The token kind for terminal id `id` — the inverse of the generated `token_id`. Used
+	/// to re-kind a contextual keyword that the parser accepted as its identifier fallback
+	/// (`const from = 1`), so a keyword used as a name surfaces as an identifier token in
+	/// the tree. The builder generates the override; the default returns [`error`](Self::error).
+	fn from_terminal_id(_id: usize) -> Self
+	where
+		Self: Sized,
+	{
+		Self::error()
+	}
+
+	fn reader<'source>(source: &'source Source<'source>) -> TokenReader<'source, Self::Language>
+	where
+		Self: Sized,
+	{
+		TokenReader::new(source)
+	}
+}

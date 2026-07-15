@@ -1,0 +1,289 @@
+//! Role extraction — the input to the strong, typed AST layer.
+//!
+//! A rule's grammar can label sub-expressions with [`named`](crate::named): the
+//! role a child plays in that node (`if-statement`'s `condition`, `consequent`,
+//! `alternate`). Those captures are ignored by the parse table but drive the
+//! generated strong API: each `named("role", &target)` becomes a typed accessor
+//! whose **cardinality** (one / optional / many) comes from whether the capture
+//! sits inside an `opt`/`repeat`.
+
+use crate::{
+	expression::{PrattRole, RoleSlot},
+	Expression, Language,
+};
+
+/// How many of a role a node has — drives the accessor's return type
+/// (one ⇒ `T`, optional ⇒ `Option<T>`, many ⇒ `Iterator<T>` / `list<T>`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cardinality {
+	One,
+	Optional,
+	Many,
+}
+
+/// What a role points at — another rule (a syntax node) or a terminal (a token).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RoleTarget {
+	Rule(String),
+	Terminal(String),
+	/// Any token, regardless of kind — the operator token of a Pratt node, captured so
+	/// `a + b` (`binary` with `+`) is distinguishable from `a * b` (`binary` with `*`).
+	AnyToken,
+}
+
+/// A named child of a rule.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Role {
+	pub name: String,
+	pub target: RoleTarget,
+	pub cardinality: Cardinality,
+}
+
+impl Language {
+	/// The named roles of every rule that declares any (via [`named`](crate::named)),
+	/// in rule order. Rules with no captures are omitted.
+	pub fn roles(&self) -> Vec<(String, Vec<Role>)> {
+		let mut out = Vec::new();
+		for rule in self.rules() {
+			let Some(expr) = rule.expression().clone() else {
+				continue;
+			};
+			let mut roles = Vec::new();
+			collect(&expr, false, false, &mut roles);
+			let roles = merge(roles);
+			if !roles.is_empty() {
+				out.push((rule.name().to_owned(), roles));
+			}
+		}
+
+		// A Pratt operator's node rule (`binary`/`unary`/`call`/…) has no body, so its
+		// roles are synthesized from the operator declarations: operand sub-expressions
+		// target the Pratt rule's *category* (its name), and token roles their terminal.
+		// Operators producing the same node merge by role name (e.g. every `+`/`*` →
+		// `binary { lhs, rhs }`).
+		for rule in self.rules() {
+			let expression = rule.expression();
+			let Some(Expression::Pratt(pratt)) = &*expression else {
+				continue;
+			};
+			let category = rule.name();
+			for op in &pratt.operators {
+				let node = op.node.name().to_owned();
+				let roles: Vec<Role> = op
+					.roles
+					.iter()
+					.map(|role| pratt_role(role, category))
+					.collect();
+				match out.iter_mut().find(|(name, _)| *name == node) {
+					Some((_, existing)) => {
+						for role in roles {
+							if !existing.iter().any(|r| r.name == role.name) {
+								existing.push(role);
+							}
+						}
+					}
+					None => out.push((node, roles)),
+				}
+			}
+		}
+
+		out
+	}
+}
+
+impl Language {
+	/// The **categories** of the grammar: transparent rules whose role targets resolve
+	/// to a *set* of concrete member kinds rather than one kind. Today these are the
+	/// Pratt rules — a `pratt` rule emits its operator/atom nodes directly (no wrapper),
+	/// so a role targeting it (an operand sub-expression) matches any of its members.
+	///
+	/// Returns `(category_name, member_rule_names)` — the atom's rule (if it is a rule)
+	/// plus each operator's node rule, deduplicated in first-seen order. Drives the
+	/// generated category enum (`Expr { Binary(Binary), … }`) and category-aware role
+	/// resolution.
+	pub fn categories(&self) -> Vec<(String, Vec<String>)> {
+		// First pass: each category's *direct* members (one level) — a Pratt rule's atom
+		// + operator nodes, or a `category(...)` rule's alternatives.
+		let mut raw: Vec<(String, Vec<String>)> = Vec::new();
+		for rule in self.rules() {
+			let expression = rule.expression();
+			let mut members: Vec<String> = Vec::new();
+			match &*expression {
+				Some(Expression::Pratt(pratt)) => {
+					if let Expression::Rule(atom) = pratt.atom.as_ref() {
+						members.push(atom.name().to_owned());
+					}
+					for op in &pratt.operators {
+						let name = op.node.name().to_owned();
+						if !members.contains(&name) {
+							members.push(name);
+						}
+					}
+				}
+				Some(Expression::Category(items)) => {
+					for item in items {
+						// A member is a bare non-terminal, or a non-terminal fronted by zero-width
+						// assertion guards (`seq((not_followed_after(…), &expression_stmt))` — the
+						// statement-list `let` guard): the assertions emit no node, so the member's
+						// kind is still the inner non-terminal's.
+						let name = match item {
+							Expression::Rule(r) => Some(r.name().to_owned()),
+							Expression::Sequence(parts) => guarded_member_nonterminal(parts),
+							_ => None,
+						};
+						if let Some(name) = name {
+							if !members.contains(&name) {
+								members.push(name);
+							}
+						}
+					}
+				}
+				_ => continue,
+			}
+			raw.push((rule.name().to_owned(), members));
+		}
+
+		// Second pass: flatten members that are themselves categories down to concrete
+		// kinds, so a category lists exactly the node kinds that can appear in its
+		// position (e.g. `expression` inlines `primary`'s members). This keeps category
+		// membership a single level for role resolution — no nested-category recursion.
+		let raw_map: std::collections::HashMap<&str, &[String]> =
+			raw.iter().map(|(n, m)| (n.as_str(), m.as_slice())).collect();
+		raw.iter()
+			.map(|(name, _)| {
+				let mut concrete = Vec::new();
+				let mut seen = std::collections::HashSet::new();
+				flatten_members(name, &raw_map, &mut seen, &mut concrete);
+				(name.clone(), concrete)
+			})
+			.collect()
+	}
+}
+
+/// A category member written as a sequence of zero-width assertion guards followed by a single
+/// non-terminal — the only `Sequence` shape a category member may take (the guards emit no node,
+/// so the member's kind is that lone non-terminal). Returns `None` for any other sequence.
+fn guarded_member_nonterminal(parts: &[Expression]) -> Option<String> {
+	let mut member = None;
+	for part in parts {
+		match part {
+			Expression::Terminal(t) if t.is_assertion() => {}
+			Expression::Rule(r) if member.is_none() => member = Some(r.name().to_owned()),
+			_ => return None,
+		}
+	}
+	member
+}
+
+/// Append `category`'s concrete (non-category) members to `out`, recursing through any
+/// member that is itself a category. `seen` guards against cycles.
+fn flatten_members(
+	category: &str,
+	raw_map: &std::collections::HashMap<&str, &[String]>,
+	seen: &mut std::collections::HashSet<String>,
+	out: &mut Vec<String>,
+) {
+	let Some(members) = raw_map.get(category) else {
+		return;
+	};
+	for member in *members {
+		if raw_map.contains_key(member.as_str()) {
+			if seen.insert(member.clone()) {
+				flatten_members(member, raw_map, seen, out);
+			}
+		} else if !out.contains(member) {
+			out.push(member.clone());
+		}
+	}
+}
+
+/// Lower a builder `PrattRole` into a strong-AST [`Role`]. `category` is the Pratt
+/// rule's name — the type an operand sub-expression points at (a category, resolved
+/// to its concrete member kinds by the strong-AST layer).
+fn pratt_role(role: &PrattRole, category: &str) -> Role {
+	match &role.slot {
+		RoleSlot::Operand => Role {
+			name: role.name.clone(),
+			target: RoleTarget::Rule(category.to_owned()),
+			cardinality: Cardinality::One,
+		},
+		RoleSlot::Operands => Role {
+			name: role.name.clone(),
+			target: RoleTarget::Rule(category.to_owned()),
+			cardinality: Cardinality::Many,
+		},
+		RoleSlot::Token(terminal) => Role {
+			name: role.name.clone(),
+			target: RoleTarget::Terminal(terminal.name().to_owned()),
+			cardinality: Cardinality::One,
+		},
+		RoleSlot::OperatorToken => Role {
+			name: role.name.clone(),
+			target: RoleTarget::AnyToken,
+			cardinality: Cardinality::One,
+		},
+		RoleSlot::Rule(rule) => Role {
+			name: role.name.clone(),
+			target: RoleTarget::Rule(rule.name().to_owned()),
+			cardinality: Cardinality::One,
+		},
+	}
+}
+
+/// Merge captures sharing a name (e.g. the `first (sep rest)*` comma-list pattern,
+/// where the same role appears once outside a repeat and once inside): the result is
+/// `Many` if it occurs more than once or any occurrence was `Many`, else its single
+/// cardinality. First-seen order is preserved.
+fn merge(roles: Vec<Role>) -> Vec<Role> {
+	let mut merged: Vec<Role> = Vec::new();
+	for role in roles {
+		if let Some(existing) = merged.iter_mut().find(|r| r.name == role.name) {
+			existing.cardinality = Cardinality::Many;
+		} else {
+			merged.push(role);
+		}
+	}
+	merged
+}
+
+fn cardinality(in_opt: bool, in_repeat: bool) -> Cardinality {
+	if in_repeat {
+		Cardinality::Many
+	} else if in_opt {
+		Cardinality::Optional
+	} else {
+		Cardinality::One
+	}
+}
+
+fn collect(expr: &Expression, in_opt: bool, in_repeat: bool, out: &mut Vec<Role>) {
+	match expr {
+		Expression::Named(name, inner) => match inner.as_ref() {
+			Expression::Terminal(t) => out.push(Role {
+				name: name.clone(),
+				target: RoleTarget::Terminal(t.name().to_owned()),
+				cardinality: cardinality(in_opt, in_repeat),
+			}),
+			Expression::Rule(r) => out.push(Role {
+				name: name.clone(),
+				target: RoleTarget::Rule(r.name().to_owned()),
+				cardinality: cardinality(in_opt, in_repeat),
+			}),
+			// A capture around a compound expression: descend (the role name applies
+			// to the group; nested captures are what we record).
+			other => collect(other, in_opt, in_repeat, out),
+		},
+		Expression::Optional(inner) => collect(inner, true, in_repeat, out),
+		Expression::Repeat(inner) => collect(inner, in_opt, true, out),
+		Expression::Sequence(items) | Expression::Alternate(items) => {
+			for item in items {
+				collect(item, in_opt, in_repeat, out);
+			}
+		}
+		Expression::Terminal(_) | Expression::Rule(_) => {}
+		// A Pratt or category rule declares no roles of its own — its members are the
+		// concrete kinds, each with its own roles. (Pratt operator-node roles are
+		// synthesized separately in `roles()`.)
+		Expression::Pratt(_) | Expression::Category(_) => {}
+	}
+}

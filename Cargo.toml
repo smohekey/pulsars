@@ -1,0 +1,13 @@
+[workspace]
+members = [
+	"crates/*"
+]
+# The Wasm guest plugins live in their own nested workspace under `plugins/`; they
+# build for wasm32-wasip2 via cargo-component, not as part of the host build.
+exclude = ["plugins"]
+resolver = "2"
+
+[workspace.package]
+edition = "2024"
+license = "ISC"
+version = "0.1.0"

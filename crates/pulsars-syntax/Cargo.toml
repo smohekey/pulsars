@@ -1,0 +1,20 @@
+[package]
+name = "pulsars-syntax"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[dependencies]
+flate2 = "1.1.9"
+fxhash = "0.2.1"
+hashbrown = "0.17.1"
+maligned = "0.2.1"
+pulsars-syntax-macros = { version = "0.1.0", path = "../pulsars-syntax-macros" }
+regex-automata = "0.4.14"
+slice-dst = "1.6.0"
+thiserror = "2.0.18"
+
+[dev-dependencies]
+# Used only by tests to compile grammars into parse tables. The cycle is
+# allowed because it runs through a dev-dependency.
+pulsars-syntax-builder = { version = "0.1.0", path = "../pulsars-syntax-builder" }
