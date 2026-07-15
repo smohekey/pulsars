@@ -31,13 +31,13 @@ pub struct Pratt {
 }
 
 /// One operator of a Pratt rule: the trigger terminal, the node rule it produces, its
-/// fixity + binding power(s), and the roles its node exposes (operand sub-expressions
+/// position + binding power(s), and the roles its node exposes (operand sub-expressions
 /// and meaningful tokens — the strong-AST accessors).
 #[derive(Clone, Debug)]
 pub struct PrattOperator {
 	pub terminal: Terminal,
 	pub node: Rule,
-	pub fixity: Fixity,
+	pub operator_position: OperatorPosition,
 	pub roles: Vec<PrattRole>,
 }
 
@@ -80,10 +80,10 @@ fn operator_token() -> PrattRole {
 	}
 }
 
-/// An operator's fixity and binding power(s). Binding-power convention (matklad):
+/// An operator's position and binding power(s). Binding-power convention (matklad):
 /// an infix op's `left < right` is left-associative, `left > right` right-assoc.
 #[derive(Clone, Debug)]
-pub enum Fixity {
+pub enum OperatorPosition {
 	/// `op operand` — binds its operand with `right_bp`.
 	Prefix { right_bp: u8 },
 	/// `lhs op rhs` — `left_bp` gates continuation, `right_bp` is the recursion floor.
@@ -148,7 +148,7 @@ pub fn prefix(op: &Terminal, node: &Rule, right_bp: u8) -> PrattOperator {
 	PrattOperator {
 		terminal: op.clone(),
 		node: node.clone(),
-		fixity: Fixity::Prefix { right_bp },
+		operator_position: OperatorPosition::Prefix { right_bp },
 		roles: vec![operator_token(), operand("operand")],
 	}
 }
@@ -159,7 +159,7 @@ pub fn infix(op: &Terminal, node: &Rule, left_bp: u8, right_bp: u8) -> PrattOper
 	PrattOperator {
 		terminal: op.clone(),
 		node: node.clone(),
-		fixity: Fixity::Infix { left_bp, right_bp },
+		operator_position: OperatorPosition::Infix { left_bp, right_bp },
 		roles: vec![operand("lhs"), operator_token(), operand("rhs")],
 	}
 }
@@ -178,7 +178,7 @@ pub fn infix_rep(
 	PrattOperator {
 		terminal: op.clone(),
 		node: node.clone(),
-		fixity: Fixity::InfixRep {
+		operator_position: OperatorPosition::InfixRep {
 			left_bp,
 			right_bp,
 			extra: op.clone(),
@@ -205,7 +205,7 @@ pub fn infix_rep_trailing(
 	PrattOperator {
 		terminal: op.clone(),
 		node: node.clone(),
-		fixity: Fixity::InfixRep {
+		operator_position: OperatorPosition::InfixRep {
 			left_bp,
 			right_bp,
 			extra: op.clone(),
@@ -222,7 +222,7 @@ pub fn postfix(op: &Terminal, node: &Rule, left_bp: u8) -> PrattOperator {
 	PrattOperator {
 		terminal: op.clone(),
 		node: node.clone(),
-		fixity: Fixity::Postfix { left_bp, restricted: false },
+		operator_position: OperatorPosition::Postfix { left_bp, restricted: false },
 		roles: vec![operand("operand"), operator_token()],
 	}
 }
@@ -234,7 +234,7 @@ pub fn postfix_restricted(op: &Terminal, node: &Rule, left_bp: u8) -> PrattOpera
 	PrattOperator {
 		terminal: op.clone(),
 		node: node.clone(),
-		fixity: Fixity::Postfix { left_bp, restricted: true },
+		operator_position: OperatorPosition::Postfix { left_bp, restricted: true },
 		roles: vec![operand("operand"), operator_token()],
 	}
 }
@@ -242,7 +242,7 @@ pub fn postfix_restricted(op: &Terminal, node: &Rule, left_bp: u8) -> PrattOpera
 /// A ternary operator `lhs op mid sep rhs` (e.g. `?:`) producing a `node` node
 /// (roles `condition`, `consequent`, `alternate`). Right-associative when
 /// `left_bp > right_bp`. `mid` is the pratt rule for the middle operand (the consequent) —
-/// often the same rule, but distinct for `[+In]` consequents (see [`Fixity::Ternary`]).
+/// often the same rule, but distinct for `[+In]` consequents (see [`OperatorPosition::Ternary`]).
 pub fn ternary(
 	op: &Terminal,
 	separator: &Terminal,
@@ -254,7 +254,7 @@ pub fn ternary(
 	PrattOperator {
 		terminal: op.clone(),
 		node: node.clone(),
-		fixity: Fixity::Ternary {
+		operator_position: OperatorPosition::Ternary {
 			left_bp,
 			right_bp,
 			separator: separator.clone(),
@@ -274,7 +274,7 @@ pub fn index(op: &Terminal, close: &Terminal, node: &Rule, left_bp: u8) -> Pratt
 	PrattOperator {
 		terminal: op.clone(),
 		node: node.clone(),
-		fixity: Fixity::Index {
+		operator_position: OperatorPosition::Index {
 			left_bp,
 			close: close.clone(),
 		},
@@ -289,7 +289,7 @@ pub fn slice(op: &Terminal, close: &Terminal, node: &Rule, left_bp: u8) -> Pratt
 	PrattOperator {
 		terminal: op.clone(),
 		node: node.clone(),
-		fixity: Fixity::Slice {
+		operator_position: OperatorPosition::Slice {
 			left_bp,
 			close: close.clone(),
 		},
@@ -325,7 +325,7 @@ pub fn tail_led(
 	PrattOperator {
 		terminal: op.clone(),
 		node: node.clone(),
-		fixity: Fixity::Cast {
+		operator_position: OperatorPosition::Cast {
 			left_bp,
 			rule: tail_rule.clone(),
 		},
@@ -351,7 +351,7 @@ pub fn call(
 	PrattOperator {
 		terminal: op.clone(),
 		node: node.clone(),
-		fixity: Fixity::Call {
+		operator_position: OperatorPosition::Call {
 			left_bp,
 			separator: separator.clone(),
 			close: close.clone(),
@@ -372,7 +372,7 @@ pub fn member(op: &Terminal, name: &Terminal, node: &Rule, left_bp: u8) -> Pratt
 	PrattOperator {
 		terminal: op.clone(),
 		node: node.clone(),
-		fixity: Fixity::Member {
+		operator_position: OperatorPosition::Member {
 			left_bp,
 			name: name.clone(),
 		},

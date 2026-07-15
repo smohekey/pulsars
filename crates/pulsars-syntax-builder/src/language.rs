@@ -8,7 +8,7 @@ pub use language_builder::IsComplete;
 
 use crate::{
 	compile::{compile, compile_forking},
-	expression::Fixity,
+	expression::OperatorPosition,
 	Expression, LanguageError, Rule, ParseTable, Terminal, TriviaPolicy,
 };
 
@@ -141,36 +141,36 @@ fn collect(root: Rule) -> (Vec<Terminal>, Vec<Rule>, Vec<String>) {
 	(terminals, rules, undefined)
 }
 
-/// The tail terminals a Pratt operator's fixity carries (beyond its trigger): a
+/// The tail terminals a Pratt operator's position carries (beyond its trigger): a
 /// ternary's separator, a call's separator + closer, an index's closer, a member's
 /// name. They must be collected as reachable so they get parse-table columns.
-fn fixity_terminals(fixity: &Fixity) -> Vec<&Terminal> {
-	match fixity {
-		Fixity::Prefix { .. } | Fixity::Infix { .. } | Fixity::Postfix { .. } => Vec::new(),
-		Fixity::Ternary { separator, .. } => vec![separator],
-		Fixity::Index { close, .. } => vec![close],
-		Fixity::Slice { close, .. } => vec![close],
-		Fixity::Call {
+fn operator_position_terminals(operator_position: &OperatorPosition) -> Vec<&Terminal> {
+	match operator_position {
+		OperatorPosition::Prefix { .. } | OperatorPosition::Infix { .. } | OperatorPosition::Postfix { .. } => Vec::new(),
+		OperatorPosition::Ternary { separator, .. } => vec![separator],
+		OperatorPosition::Index { close, .. } => vec![close],
+		OperatorPosition::Slice { close, .. } => vec![close],
+		OperatorPosition::Call {
 			separator, close, ..
 		} => vec![separator, close],
-		Fixity::Member { name, .. } => vec![name],
-		Fixity::InfixRep { extra, trailing, .. } => {
+		OperatorPosition::Member { name, .. } => vec![name],
+		OperatorPosition::InfixRep { extra, trailing, .. } => {
 			let mut ts = vec![extra];
 			ts.extend(trailing.as_ref());
 			ts
 		}
-		// A cast's tail is a rule, not a terminal — collected via `fixity_rules`.
-		Fixity::Cast { .. } => Vec::new(),
+		// A cast's tail is a rule, not a terminal — collected via `operator_position_rules`.
+		OperatorPosition::Cast { .. } => Vec::new(),
 	}
 }
 
-/// The tail *rules* a Pratt operator's fixity references (a cast's `type` rule, a ternary's
+/// The tail *rules* a Pratt operator's position references (a cast's `type` rule, a ternary's
 /// middle-operand rule). They must be collected as reachable so they get rule ids and
 /// productions.
-fn fixity_rules(fixity: &Fixity) -> Vec<&Rule> {
-	match fixity {
-		Fixity::Cast { rule, .. } => vec![rule],
-		Fixity::Ternary { mid, .. } => vec![mid],
+fn operator_position_rules(operator_position: &OperatorPosition) -> Vec<&Rule> {
+	match operator_position {
+		OperatorPosition::Cast { rule, .. } => vec![rule],
+		OperatorPosition::Ternary { mid, .. } => vec![mid],
 		_ => Vec::new(),
 	}
 }
@@ -205,9 +205,9 @@ fn collect_expr(
 		Expression::Pratt(p) => {
 			collect_expr(&p.atom, terminals, terminal_seen, rules, rule_seen, pratt_nodes);
 			for op in &p.operators {
-				// The trigger terminal, plus any tail terminals living in the fixity
+				// The trigger terminal, plus any tail terminals living in the position
 				// (a ternary's `:`, a call's `,`/`)`, an index's `]`, a member's name).
-				for terminal in std::iter::once(&op.terminal).chain(fixity_terminals(&op.fixity)) {
+				for terminal in std::iter::once(&op.terminal).chain(operator_position_terminals(&op.operator_position)) {
 					if terminal_seen.insert(terminal.value().to_owned()) {
 						terminals.push(terminal.clone());
 					}
@@ -220,7 +220,7 @@ fn collect_expr(
 				pratt_nodes.insert(op.node.key());
 				// A cast operator's tail rule (the `type`) is referenced only here; add it
 				// to the worklist so it (and its body) becomes reachable.
-				for tail in fixity_rules(&op.fixity) {
+				for tail in operator_position_rules(&op.operator_position) {
 					if rule_seen.insert(tail.key()) {
 						rules.push(tail.clone());
 					}

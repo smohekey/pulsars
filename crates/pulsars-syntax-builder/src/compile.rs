@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use fxhash::FxHashMap;
 
 use crate::{
-	expression::{Fixity, Pratt},
+	expression::{OperatorPosition, Pratt},
 	terminal::DEFAULT_MODE,
 	Conflict, Expression, LanguageError, LedForm, Rule, ParseTable, PrattAtom, PrattLed,
 	PrattPrefix, PrattSpec, Symbol, Terminal, TriviaPolicy,
@@ -282,13 +282,13 @@ impl Compiler {
 			let terminal = self.terminal_idx[op.terminal.value()];
 			let node_rule = self.rule_idx[&op.node.key()];
 			let term = |t: &Terminal| self.terminal_idx[t.value()];
-			match &op.fixity {
-				Fixity::Prefix { right_bp } => prefix.push(PrattPrefix {
+			match &op.operator_position {
+				OperatorPosition::Prefix { right_bp } => prefix.push(PrattPrefix {
 					terminal,
 					right_bp: *right_bp,
 					node_rule,
 				}),
-				Fixity::Infix { left_bp, right_bp } => led.push(PrattLed {
+				OperatorPosition::Infix { left_bp, right_bp } => led.push(PrattLed {
 					terminal,
 					left_bp: *left_bp,
 					right_bp: *right_bp,
@@ -296,7 +296,7 @@ impl Compiler {
 					form: LedForm::Infix,
 					restricted: false,
 				}),
-				Fixity::Postfix { left_bp, restricted } => led.push(PrattLed {
+				OperatorPosition::Postfix { left_bp, restricted } => led.push(PrattLed {
 					terminal,
 					left_bp: *left_bp,
 					right_bp: 0,
@@ -304,7 +304,7 @@ impl Compiler {
 					form: LedForm::Postfix,
 					restricted: *restricted,
 				}),
-				Fixity::Ternary {
+				OperatorPosition::Ternary {
 					left_bp,
 					right_bp,
 					separator,
@@ -320,7 +320,7 @@ impl Compiler {
 					},
 					restricted: false,
 				}),
-				Fixity::Index { left_bp, close } => led.push(PrattLed {
+				OperatorPosition::Index { left_bp, close } => led.push(PrattLed {
 					terminal,
 					left_bp: *left_bp,
 					right_bp: 0,
@@ -328,7 +328,7 @@ impl Compiler {
 					form: LedForm::Index { close: term(close) },
 					restricted: false,
 				}),
-				Fixity::Call {
+				OperatorPosition::Call {
 					left_bp,
 					separator,
 					close,
@@ -343,7 +343,7 @@ impl Compiler {
 					},
 					restricted: false,
 				}),
-				Fixity::Member { left_bp, name } => led.push(PrattLed {
+				OperatorPosition::Member { left_bp, name } => led.push(PrattLed {
 					terminal,
 					left_bp: *left_bp,
 					right_bp: 0,
@@ -351,7 +351,7 @@ impl Compiler {
 					form: LedForm::Member { name: term(name) },
 					restricted: false,
 				}),
-				Fixity::Slice { left_bp, close } => led.push(PrattLed {
+				OperatorPosition::Slice { left_bp, close } => led.push(PrattLed {
 					terminal,
 					left_bp: *left_bp,
 					right_bp: 0,
@@ -359,7 +359,7 @@ impl Compiler {
 					form: LedForm::Slice { close: term(close) },
 					restricted: false,
 				}),
-				Fixity::Cast { left_bp, rule } => led.push(PrattLed {
+				OperatorPosition::Cast { left_bp, rule } => led.push(PrattLed {
 					terminal,
 					left_bp: *left_bp,
 					right_bp: 0,
@@ -369,7 +369,7 @@ impl Compiler {
 					},
 					restricted: false,
 				}),
-				Fixity::InfixRep {
+				OperatorPosition::InfixRep {
 					left_bp,
 					right_bp,
 					extra,

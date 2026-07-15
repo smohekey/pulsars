@@ -13,7 +13,7 @@ pub use self::{
 	expression::{
 		alt, call, cast, category, index, infix, infix_rep, infix_rep_trailing, member, named, opt,
 		postfix, postfix_restricted, pratt, prefix, repeat, repeat1, seq, slice, tail_led, ternary,
-		Expression, Fixity, Pratt, PrattOperator, PrattRole, RoleSlot,
+		Expression, OperatorPosition, Pratt, PrattOperator, PrattRole, RoleSlot,
 	},
 	language::Language,
 	language_error::{Conflict, LanguageError},
