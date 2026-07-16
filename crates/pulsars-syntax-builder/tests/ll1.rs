@@ -222,10 +222,48 @@ fn colliding_singularized_role_names_are_rejected() {
 
 	match result {
 		Err(LanguageError::RoleNameCollision(collisions)) => {
-			assert_eq!(collisions.len(), 1);
-			assert_eq!(collisions[0].rule, "list");
-			assert_eq!(collisions[0].mutator, "item");
-			assert_eq!(collisions[0].roles, vec!["item".to_owned(), "items".to_owned()]);
+			// The two roles collide on all three collection mutators.
+			assert!(collisions.iter().all(|c| c.rule == "list"));
+			assert!(
+				collisions
+					.iter()
+					.all(|c| c.roles == vec!["item".to_owned(), "items".to_owned()])
+			);
+			let methods: Vec<&str> = collisions.iter().map(|c| c.method.as_str()).collect();
+			assert_eq!(methods, vec!["push_item", "insert_item", "remove_item"]);
+		}
+		Err(other) => panic!("expected RoleNameCollision, got {other:?}"),
+		Ok(_) => panic!("expected RoleNameCollision, got Ok"),
+	}
+}
+
+#[test]
+fn mutator_colliding_with_another_accessor_is_rejected() {
+	// A `Many` role `items` generates `push_item`; a sibling role literally named
+	// `push-item` reads as an accessor `push_item`. Different role kinds, same
+	// generated method — the check must still catch it.
+	fn word() -> Terminal {
+		terminal("word", || named_regex("word", "[a-z]+"))
+	}
+	fn item() -> Rule {
+		rule("item", |_me| (&word()).into())
+	}
+	fn list() -> Rule {
+		rule("list", |_me| {
+			seq((
+				repeat(named("items", &item())),
+				named("push-item", &item()),
+			))
+		})
+	}
+
+	let result = Grammar::build((), |language| language.name("l").root(list()));
+
+	match result {
+		Err(LanguageError::RoleNameCollision(collisions)) => {
+			assert!(collisions.iter().any(|c| c.method == "push_item"
+				&& c.roles.contains(&"items".to_owned())
+				&& c.roles.contains(&"push-item".to_owned())));
 		}
 		Err(other) => panic!("expected RoleNameCollision, got {other:?}"),
 		Ok(_) => panic!("expected RoleNameCollision, got Ok"),

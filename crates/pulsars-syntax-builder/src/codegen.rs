@@ -13,7 +13,9 @@ use regex_automata::{
 use std::collections::HashMap;
 use std::fmt::Write as _;
 
-use crate::{compile::mode_layout, Cardinality, Language, LanguageError, ParseTable, RoleTarget};
+use crate::{
+	compile::mode_layout, Cardinality, Language, LanguageError, ParseTable, Role, RoleTarget,
+};
 
 impl Language {
 	/// Generate Rust source for this language: the `TokenKind` / `SyntaxKind`
@@ -1116,6 +1118,40 @@ pub(crate) fn singularize(name: &str) -> String {
 		Some(head) => format!("{head}_{singular}"),
 		None => singular,
 	}
+}
+
+/// Every Rust method name `generate_ast` emits for `role` inside its rule's `impl`
+/// block: the read accessor, plus any `set_`/`clear_`/`push_`/`insert_`/`remove_`
+/// mutators the role's target and cardinality produce. This is the single source
+/// of truth for the collision validator in `roles.rs` — keep it in step with the
+/// per-role `write!`s above. Names use the unescaped `raw` form (`type`, not
+/// `r#type`) since raw-identifier escaping does not change method identity.
+pub(crate) fn role_method_names(role: &Role) -> Vec<String> {
+	let raw = role.name.replace('-', "_");
+	let mut names = vec![raw.clone()]; // the read accessor
+	match &role.target {
+		RoleTarget::Rule(_) => match role.cardinality {
+			Cardinality::Many => {
+				let one = singularize(&raw);
+				names.push(format!("push_{one}"));
+				names.push(format!("insert_{one}"));
+				names.push(format!("remove_{one}"));
+			}
+			Cardinality::One => names.push(format!("set_{raw}")),
+			Cardinality::Optional => {
+				names.push(format!("set_{raw}"));
+				names.push(format!("clear_{raw}"));
+			}
+		},
+		// A `Many` terminal role has a read accessor only; a single one also gets `set_`.
+		RoleTarget::Terminal(_) => {
+			if role.cardinality != Cardinality::Many {
+				names.push(format!("set_{raw}"));
+			}
+		}
+		RoleTarget::AnyToken => names.push(format!("set_{raw}")),
+	}
+	names
 }
 
 /// `expr` → `Expr`, `lparen` / `l-paren` → `LParen`, `Number` → `Number`.

@@ -8,7 +8,7 @@
 //! sits inside an `opt`/`repeat`.
 
 use crate::{
-	codegen::singularize,
+	codegen::role_method_names,
 	expression::{PrattRole, RoleSlot},
 	language_error::RoleCollision,
 	Expression, Language, LanguageError,
@@ -92,34 +92,34 @@ impl Language {
 		out
 	}
 
-	/// Reject grammars where two `Many` roles in one rule singularize to the same
-	/// collection-mutator name — `push_<role>`/`insert_<role>`/`remove_<role>` are
-	/// generated from the singular of the role name, so `item` and `items` in the
-	/// same rule would both emit `push_item` and the AST would fail to compile.
-	/// Only rule-target `Many` roles get these mutators (terminal `Many` roles get a
-	/// read accessor only), so those are all that can collide.
+	/// Reject grammars where two roles in one rule generate the same AST method
+	/// name, which would emit duplicate methods and fail to compile. The usual
+	/// culprit is singularization — a `Many` role's `push_<singular>`/`insert_`/
+	/// `remove_` mutator (so `item` and `items` both yield `push_item`) — but a
+	/// singularized mutator can also clash with another role's accessor or mutator
+	/// (a role named `push-item` reads as `push_item`), so every generated method
+	/// name is checked, not just the `Many` bases.
 	pub(crate) fn check_role_name_collisions(&self) -> Result<(), LanguageError> {
 		let mut collisions = Vec::new();
 		for (rule, roles) in self.roles() {
-			// mutator base -> the role names that produced it, in first-seen order.
-			let mut by_base: Vec<(String, Vec<String>)> = Vec::new();
+			// generated method name -> the role names that produce it (first-seen order).
+			let mut by_method: Vec<(String, Vec<String>)> = Vec::new();
 			for role in &roles {
-				if role.cardinality != Cardinality::Many
-					|| !matches!(role.target, RoleTarget::Rule(_))
-				{
-					continue;
-				}
-				let base = singularize(&role.name.replace('-', "_"));
-				match by_base.iter_mut().find(|(b, _)| *b == base) {
-					Some((_, names)) => names.push(role.name.clone()),
-					None => by_base.push((base, vec![role.name.clone()])),
+				for method in role_method_names(role) {
+					match by_method.iter_mut().find(|(m, _)| *m == method) {
+						Some((_, names)) if !names.contains(&role.name) => {
+							names.push(role.name.clone());
+						}
+						Some(_) => {}
+						None => by_method.push((method, vec![role.name.clone()])),
+					}
 				}
 			}
-			for (mutator, names) in by_base {
+			for (method, names) in by_method {
 				if names.len() > 1 {
 					collisions.push(RoleCollision {
 						rule: rule.clone(),
-						mutator,
+						method,
 						roles: names,
 					});
 				}

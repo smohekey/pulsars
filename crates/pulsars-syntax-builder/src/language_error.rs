@@ -35,20 +35,20 @@ pub enum LanguageError {
 	#[error("lexer-mode mismatch: {}", .0.join("; "))]
 	ModeMismatch(Vec<String>),
 
-	/// Two or more `Many` roles in the same rule singularize to the same
-	/// collection-mutator name (e.g. `item` and `items` both yield `push_item`),
-	/// which would emit duplicate methods in the generated AST. Rename one of the
-	/// roles so their singular forms differ.
-	#[error("colliding collection-mutator names: {}", format_role_collisions(.0))]
+	/// Two or more roles in the same rule generate the same AST method name — most
+	/// often because a `Many` role's singularized mutator (`item` and `items` both
+	/// yield `push_item`) clashes with another role's mutator or accessor. That
+	/// would emit duplicate methods in the generated AST. Rename one of the roles.
+	#[error("colliding AST method names: {}", format_role_collisions(.0))]
 	RoleNameCollision(Vec<RoleCollision>),
 }
 
-/// Roles in one rule whose singularized names collide into the same `push_`/
-/// `insert_`/`remove_` mutator base.
+/// Roles in one rule that generate the same AST method name.
 #[derive(Debug, Clone)]
 pub struct RoleCollision {
 	pub rule: String,
-	pub mutator: String,
+	/// The generated method name they collide on (e.g. `push_item`, `set_name`).
+	pub method: String,
 	pub roles: Vec<String>,
 }
 
@@ -57,10 +57,10 @@ fn format_role_collisions(collisions: &[RoleCollision]) -> String {
 		.iter()
 		.map(|c| {
 			format!(
-				"rule `{}` roles [{}] all map to `push_{}`",
+				"rule `{}` roles [{}] all generate `{}`",
 				c.rule,
 				c.roles.join(", "),
-				c.mutator
+				c.method
 			)
 		})
 		.collect::<Vec<_>>()
