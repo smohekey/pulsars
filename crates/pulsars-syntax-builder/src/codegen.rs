@@ -564,19 +564,22 @@ impl Language {
 							// `call`'s `callee` then `argument`, both `Expr`) must skip the
 							// children those single roles already claim.
 							let offset = *ordinal.get(&format!("rule:{tty}")).unwrap_or(&0);
+							// The single-item mutators name one element, so they singularize the
+							// (plural) role name: a `commands` role yields `push_command`.
+							let one = singularize(&raw);
 							let _ = write!(
 								body,
 								"\tpub fn {accessor}(&self) -> impl Iterator<Item = {tty}> {{ children(&self.editor, self.handle).skip({offset}) }}\n\
-								 \tpub fn push_{raw}(&self, value: &{tty}) -> bool {{\n\
+								 \tpub fn push_{one}(&self, value: &{tty}) -> bool {{\n\
 								 \t\tlet Some(green) = green_of(value) else {{ return false; }};\n\
 								 \t\tlet count = self.editor.borrow().child_count(self.handle).unwrap_or(0);\n\
 								 \t\tself.editor.borrow_mut().insert_child_node(self.handle, count.saturating_sub(1), green).is_some()\n\t}}\n\
-								 \tpub fn insert_{raw}(&self, at: usize, value: &{tty}) -> bool {{\n\
+								 \tpub fn insert_{one}(&self, at: usize, value: &{tty}) -> bool {{\n\
 								 \t\tlet Some(green) = green_of(value) else {{ return false; }};\n\
 								 \t\tlet index = nth_child_index::<{tty}>(&self.editor, self.handle, at + {offset})\n\
 								 \t\t\t.unwrap_or_else(|| self.editor.borrow().child_count(self.handle).unwrap_or(1).saturating_sub(1));\n\
 								 \t\tself.editor.borrow_mut().insert_child_node(self.handle, index, green).is_some()\n\t}}\n\
-								 \tpub fn remove_{raw}(&self, at: usize) -> bool {{\n\
+								 \tpub fn remove_{one}(&self, at: usize) -> bool {{\n\
 								 \t\tmatch nth_child_index::<{tty}>(&self.editor, self.handle, at + {offset}) {{\n\
 								 \t\t\tSome(index) => self.editor.borrow_mut().remove_child(self.handle, index),\n\
 								 \t\t\tNone => false,\n\t\t}}\n\t}}\n"
@@ -1091,6 +1094,30 @@ fn wit_escape(case: &str) -> String {
 	}
 }
 
+/// Singularize the final word of a snake_cased role name, for the collection
+/// mutators of a `Many` role (`push_`/`insert_`/`remove_`): a role named
+/// `commands` yields `push_command`, `properties` → `push_property`. Only the
+/// last segment changes, so `type_arguments` → `type_argument`. The read
+/// accessor keeps the plural role name (it returns many).
+///
+/// The single-word singularization is delegated to the `pluralizer` crate, whose
+/// rule set (plus irregulars) handles the cases a naive suffix-strip gets wrong:
+/// `cases` → `case`, `status` → `status`, `cookies` → `cookie`, `children` →
+/// `child`. (`caches` → `cach` remains ambiguous — cf. `matches` → `match` — and
+/// no inflection library resolves it.)
+fn singularize(name: &str) -> String {
+	let (head, last) = match name.rsplit_once('_') {
+		Some((head, last)) => (Some(head), last),
+		None => (None, name),
+	};
+	// `count == 1` singularizes; `include_count == false` returns just the word.
+	let singular = pluralizer::pluralize(last, 1, false);
+	match head {
+		Some(head) => format!("{head}_{singular}"),
+		None => singular,
+	}
+}
+
 /// `expr` → `Expr`, `lparen` / `l-paren` → `LParen`, `Number` → `Number`.
 fn pascal_case(name: &str) -> String {
 	name
@@ -1104,4 +1131,32 @@ fn pascal_case(name: &str) -> String {
 			}
 		})
 		.collect()
+}
+
+#[cfg(test)]
+mod tests {
+	use super::singularize;
+
+	#[test]
+	fn singularizes_collection_mutator_names() {
+		assert_eq!(singularize("commands"), "command");
+		assert_eq!(singularize("arguments"), "argument");
+		assert_eq!(singularize("properties"), "property");
+		assert_eq!(singularize("classes"), "class");
+		assert_eq!(singularize("boxes"), "box");
+		assert_eq!(singularize("matches"), "match");
+		// Ambiguous suffixes a naive strip mangles (the codex-review cases).
+		assert_eq!(singularize("cases"), "case");
+		assert_eq!(singularize("sizes"), "size");
+		assert_eq!(singularize("cookies"), "cookie");
+		// Irregular plurals the crate knows.
+		assert_eq!(singularize("children"), "child");
+		assert_eq!(singularize("indices"), "index");
+		// Only the final word segment changes.
+		assert_eq!(singularize("type_arguments"), "type_argument");
+		// Already-singular / non-plural names are left alone.
+		assert_eq!(singularize("child"), "child");
+		assert_eq!(singularize("class"), "class");
+		assert_eq!(singularize("status"), "status");
+	}
 }
