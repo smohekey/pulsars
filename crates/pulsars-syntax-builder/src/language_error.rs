@@ -34,6 +34,37 @@ pub enum LanguageError {
 	/// The inner `Vec` lists each (terminal, rule, mode) mismatch.
 	#[error("lexer-mode mismatch: {}", .0.join("; "))]
 	ModeMismatch(Vec<String>),
+
+	/// Two or more `Many` roles in the same rule singularize to the same
+	/// collection-mutator name (e.g. `item` and `items` both yield `push_item`),
+	/// which would emit duplicate methods in the generated AST. Rename one of the
+	/// roles so their singular forms differ.
+	#[error("colliding collection-mutator names: {}", format_role_collisions(.0))]
+	RoleNameCollision(Vec<RoleCollision>),
+}
+
+/// Roles in one rule whose singularized names collide into the same `push_`/
+/// `insert_`/`remove_` mutator base.
+#[derive(Debug, Clone)]
+pub struct RoleCollision {
+	pub rule: String,
+	pub mutator: String,
+	pub roles: Vec<String>,
+}
+
+fn format_role_collisions(collisions: &[RoleCollision]) -> String {
+	collisions
+		.iter()
+		.map(|c| {
+			format!(
+				"rule `{}` roles [{}] all map to `push_{}`",
+				c.rule,
+				c.roles.join(", "),
+				c.mutator
+			)
+		})
+		.collect::<Vec<_>>()
+		.join("; ")
 }
 
 /// A single LL(1) parse-table conflict: rule `rule` has more than one

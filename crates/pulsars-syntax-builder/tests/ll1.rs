@@ -1,6 +1,6 @@
 use pulsars_syntax_builder::{
-	alt, named_regex, named_token, node, repeat, rule, seq, terminal, Event, Grammar, LanguageError,
-	ParseTable, Rule, Terminal,
+	alt, named, named_regex, named_token, node, repeat, rule, seq, terminal, Event, Grammar,
+	LanguageError, ParseTable, Rule, Terminal,
 };
 
 /// Build the classic calculator grammar:
@@ -195,6 +195,40 @@ fn undefined_rule_is_reported() {
 		Err(LanguageError::UndefinedRules(names)) => assert_eq!(names, vec!["b".to_owned()]),
 		Err(other) => panic!("expected UndefinedRules, got {other:?}"),
 		Ok(_) => panic!("expected UndefinedRules, got Ok"),
+	}
+}
+
+#[test]
+fn colliding_singularized_role_names_are_rejected() {
+	// A rule with two `Many` rule-roles `item` and `items`: both singularize to
+	// `item`, so the generated AST would emit `push_item` twice. That must be a
+	// grammar error, not a silent duplicate-method compile failure downstream.
+	fn word() -> Terminal {
+		terminal("word", || named_regex("word", "[a-z]+"))
+	}
+	fn item() -> Rule {
+		rule("item", |_me| (&word()).into())
+	}
+	fn list() -> Rule {
+		rule("list", |_me| {
+			seq((
+				repeat(named("item", &item())),
+				repeat(named("items", &item())),
+			))
+		})
+	}
+
+	let result = Grammar::build((), |language| language.name("l").root(list()));
+
+	match result {
+		Err(LanguageError::RoleNameCollision(collisions)) => {
+			assert_eq!(collisions.len(), 1);
+			assert_eq!(collisions[0].rule, "list");
+			assert_eq!(collisions[0].mutator, "item");
+			assert_eq!(collisions[0].roles, vec!["item".to_owned(), "items".to_owned()]);
+		}
+		Err(other) => panic!("expected RoleNameCollision, got {other:?}"),
+		Ok(_) => panic!("expected RoleNameCollision, got Ok"),
 	}
 }
 

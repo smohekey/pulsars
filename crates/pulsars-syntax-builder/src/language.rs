@@ -58,12 +58,16 @@ impl Language {
 		// identifier `function` are indistinguishable on a tie.
 		terminals.sort_by_key(|t| !t.is_exact());
 
-		Ok(Self {
+		let language = Self {
 			name,
 			terminals,
 			rules,
 			trivia_policy,
-		})
+		};
+		// Role names must singularize to distinct collection-mutator names within a
+		// rule, or the generated AST would emit duplicate `push_*`/`insert_*` methods.
+		language.check_role_name_collisions()?;
+		Ok(language)
 	}
 
 	pub fn name(&self) -> &str {

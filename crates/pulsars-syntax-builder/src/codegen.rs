@@ -1105,7 +1105,7 @@ fn wit_escape(case: &str) -> String {
 /// `cases` → `case`, `status` → `status`, `cookies` → `cookie`, `children` →
 /// `child`. (`caches` → `cach` remains ambiguous — cf. `matches` → `match` — and
 /// no inflection library resolves it.)
-fn singularize(name: &str) -> String {
+pub(crate) fn singularize(name: &str) -> String {
 	let (head, last) = match name.rsplit_once('_') {
 		Some((head, last)) => (Some(head), last),
 		None => (None, name),

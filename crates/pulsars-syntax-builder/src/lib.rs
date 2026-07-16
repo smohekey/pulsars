@@ -16,7 +16,7 @@ pub use self::{
 		Expression, OperatorPosition, Pratt, PrattOperator, PrattRole, RoleSlot,
 	},
 	language::Language,
-	language_error::{Conflict, LanguageError},
+	language_error::{Conflict, LanguageError, RoleCollision},
 	non_terminal::Rule,
 	roles::{Cardinality, Role, RoleTarget},
 	terminal::{
