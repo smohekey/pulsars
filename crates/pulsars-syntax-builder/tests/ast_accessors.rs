@@ -1,0 +1,101 @@
+//! The generated strong-AST accessors for `Many` roles: the collection mutators
+//! (`push_`/`insert_`/`remove_`) are named from the role's singular — the heuristic
+//! singular of the role name by default, or an explicit item name via `named_as`.
+
+use pulsars_syntax_builder::{
+	named, named_as, named_regex, repeat, rule, terminal, Grammar, Rule, Terminal,
+};
+
+fn word() -> Terminal {
+	terminal("word", || named_regex("word", "[a-z]+"))
+}
+
+fn generated_ast(make_root: impl Fn() -> Rule) -> String {
+	// Rule/terminal builders read an ambient grammar context, so the root must be
+	// constructed inside `Grammar::build`.
+	Grammar::build((), |language| language.name("d").root(make_root()))
+		.expect("valid grammar")
+		.generate_ast()
+}
+
+#[test]
+fn many_role_mutators_use_heuristic_singular() {
+	fn command() -> Rule {
+		rule("command", |_me| (&word()).into())
+	}
+	fn document() -> Rule {
+		rule("document", |_me| repeat(named("commands", &command())))
+	}
+
+	let ast = generated_ast(document);
+	assert!(ast.contains("fn commands("), "read accessor keeps the plural");
+	assert!(ast.contains("fn push_command("), "mutator singularizes: {ast}");
+	assert!(ast.contains("fn insert_command("));
+	assert!(ast.contains("fn remove_command("));
+}
+
+#[test]
+fn named_as_overrides_the_mutator_singular() {
+	// `axis` is corrupted to `axi` by heuristic singularization; `named_as` lets the
+	// author state the item name so the mutators read `push_axis`, not `push_axi`.
+	fn axis() -> Rule {
+		rule("axis", |_me| (&word()).into())
+	}
+	fn document() -> Rule {
+		rule("document", |_me| repeat(named_as("axes", "axis", &axis())))
+	}
+
+	let ast = generated_ast(document);
+	assert!(ast.contains("fn axes("), "read accessor keeps the role name");
+	assert!(ast.contains("fn push_axis("), "explicit item name is used: {ast}");
+	assert!(ast.contains("fn insert_axis("));
+	assert!(ast.contains("fn remove_axis("));
+	assert!(!ast.contains("push_axi("), "heuristic singular must not leak through");
+}
+
+#[test]
+fn mutator_names_are_fixed_at_grammar_construction() {
+	// The reason roles are resolved once in `Language::new` rather than re-derived in
+	// codegen: `pluralizer`'s inflection rules are a mutable *global*. If codegen
+	// re-ran inflection, a process that registered a rule after the grammar was
+	// validated would generate method names the collision check never saw — an AST
+	// that fails to compile, from a grammar that passed validation.
+	//
+	// Uses a nonsense word so mutating the global cannot disturb other tests sharing
+	// this process.
+	fn quux() -> Rule {
+		rule("quux", |_me| (&word()).into())
+	}
+	fn document() -> Rule {
+		rule("document", |_me| repeat(named("quuxen", &quux())))
+	}
+
+	let grammar =
+		Grammar::build((), |language| language.name("d").root(document())).expect("valid grammar");
+	let before = grammar.generate_ast();
+
+	// `quuxen` is not a plural anything knows about, so the heuristic leaves it alone.
+	assert!(
+		before.contains("fn push_quuxen("),
+		"expected the unresolved-by-heuristic name:\n{before}"
+	);
+
+	pluralizer::add_irregular_rule("quux".to_owned(), "quuxen".to_owned());
+
+	// Same grammar, re-generated after the global changed: names must not move.
+	assert_eq!(
+		grammar.generate_ast(),
+		before,
+		"generated AST changed after a global inflection rule was added"
+	);
+
+	// Non-vacuity control: the rule really did take effect, so the assertion above is
+	// about caching rather than about the rule having been ignored.
+	let after = Grammar::build((), |language| language.name("d").root(document()))
+		.expect("valid grammar")
+		.generate_ast();
+	assert!(
+		after.contains("fn push_quux("),
+		"a grammar built *after* the rule should pick it up:\n{after}"
+	);
+}

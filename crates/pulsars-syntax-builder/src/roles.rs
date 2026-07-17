@@ -8,10 +8,10 @@
 //! sits inside an `opt`/`repeat`.
 
 use crate::{
-	codegen::role_method_names,
+	codegen::{derive_mutator_base, role_method_names},
 	expression::{PrattRole, RoleSlot},
 	language_error::RoleCollision,
-	Expression, Language, LanguageError,
+	Expression, Language, LanguageError, Rule,
 };
 
 /// How many of a role a node has — drives the accessor's return type
@@ -39,97 +39,128 @@ pub struct Role {
 	pub name: String,
 	pub target: RoleTarget,
 	pub cardinality: Cardinality,
+	/// An explicit singular for a `Many` role's collection mutators (`push_<item>`
+	/// etc.), set via [`named_as`](crate::named_as). `None` means derive it from
+	/// `name` by heuristic singularization. Ignored for non-`Many` roles.
+	pub singular: Option<String>,
 }
 
 impl Language {
 	/// The named roles of every rule that declares any (via [`named`](crate::named)),
-	/// in rule order. Rules with no captures are omitted.
+	/// in rule order — computed once at construction and cached, with each `Many`
+	/// role's collection-mutator base already resolved into [`Role::singular`].
 	pub fn roles(&self) -> Vec<(String, Vec<Role>)> {
-		let mut out = Vec::new();
-		for rule in self.rules() {
-			let Some(expr) = rule.expression().clone() else {
-				continue;
-			};
-			let mut roles = Vec::new();
-			collect(&expr, false, false, &mut roles);
-			let roles = merge(roles);
-			if !roles.is_empty() {
-				out.push((rule.name().to_owned(), roles));
-			}
-		}
+		self.roles.clone()
+	}
+}
 
-		// A Pratt operator's node rule (`binary`/`unary`/`call`/…) has no body, so its
-		// roles are synthesized from the operator declarations: operand sub-expressions
-		// target the Pratt rule's *category* (its name), and token roles their terminal.
-		// Operators producing the same node merge by role name (e.g. every `+`/`*` →
-		// `binary { lhs, rhs }`).
-		for rule in self.rules() {
-			let expression = rule.expression();
-			let Some(Expression::Pratt(pratt)) = &*expression else {
-				continue;
-			};
-			let category = rule.name();
-			for op in &pratt.operators {
-				let node = op.node.name().to_owned();
-				let roles: Vec<Role> = op
-					.roles
-					.iter()
-					.map(|role| pratt_role(role, category))
-					.collect();
-				match out.iter_mut().find(|(name, _)| *name == node) {
-					Some((_, existing)) => {
-						for role in roles {
-							if !existing.iter().any(|r| r.name == role.name) {
-								existing.push(role);
-							}
-						}
-					}
-					None => out.push((node, roles)),
-				}
-			}
+/// Compute the named roles of every rule that declares any, in rule order. Rules
+/// with no captures are omitted. (Pre-resolution: `Many` roles carry only an
+/// explicit `named_as`/`PrattRole` singular, not the derived heuristic one.)
+pub(crate) fn compute_roles(rules: &[Rule]) -> Vec<(String, Vec<Role>)> {
+	let mut out = Vec::new();
+	for rule in rules {
+		let Some(expr) = rule.expression().clone() else {
+			continue;
+		};
+		let mut roles = Vec::new();
+		collect(&expr, false, false, &mut roles);
+		let roles = merge(roles);
+		if !roles.is_empty() {
+			out.push((rule.name().to_owned(), roles));
 		}
-
-		out
 	}
 
-	/// Reject grammars where two roles in one rule generate the same AST method
-	/// name, which would emit duplicate methods and fail to compile. The usual
-	/// culprit is singularization — a `Many` role's `push_<singular>`/`insert_`/
-	/// `remove_` mutator (so `item` and `items` both yield `push_item`) — but a
-	/// singularized mutator can also clash with another role's accessor or mutator
-	/// (a role named `push-item` reads as `push_item`), so every generated method
-	/// name is checked, not just the `Many` bases.
-	pub(crate) fn check_role_name_collisions(&self) -> Result<(), LanguageError> {
-		let mut collisions = Vec::new();
-		for (rule, roles) in self.roles() {
-			// generated method name -> the role names that produce it (first-seen order).
-			let mut by_method: Vec<(String, Vec<String>)> = Vec::new();
-			for role in &roles {
-				for method in role_method_names(role) {
-					match by_method.iter_mut().find(|(m, _)| *m == method) {
-						Some((_, names)) if !names.contains(&role.name) => {
-							names.push(role.name.clone());
+	// A Pratt operator's node rule (`binary`/`unary`/`call`/…) has no body, so its
+	// roles are synthesized from the operator declarations: operand sub-expressions
+	// target the Pratt rule's *category* (its name), and token roles their terminal.
+	// Operators producing the same node merge by role name (e.g. every `+`/`*` →
+	// `binary { lhs, rhs }`).
+	for rule in rules {
+		let expression = rule.expression();
+		let Some(Expression::Pratt(pratt)) = &*expression else {
+			continue;
+		};
+		let category = rule.name();
+		for op in &pratt.operators {
+			let node = op.node.name().to_owned();
+			let roles: Vec<Role> = op
+				.roles
+				.iter()
+				.map(|role| pratt_role(role, category))
+				.collect();
+			match out.iter_mut().find(|(name, _)| *name == node) {
+				Some((_, existing)) => {
+					for role in roles {
+						if !existing.iter().any(|r| r.name == role.name) {
+							existing.push(role);
 						}
-						Some(_) => {}
-						None => by_method.push((method, vec![role.name.clone()])),
 					}
 				}
+				None => out.push((node, roles)),
 			}
-			for (method, names) in by_method {
-				if names.len() > 1 {
-					collisions.push(RoleCollision {
-						rule: rule.clone(),
-						method,
-						roles: names,
-					});
+		}
+	}
+
+	out
+}
+
+/// [`compute_roles`], then eagerly resolve each `Many` rule-role's collection-mutator
+/// base (the explicit `singular` if given, else the heuristic) *into* `Role::singular`.
+/// After this, codegen reads a concrete singular and never re-runs inflection — so a
+/// grammar validated as collision-free stays collision-free even if the process later
+/// mutates `pluralizer`'s global rules.
+pub(crate) fn resolve_roles(rules: &[Rule]) -> Vec<(String, Vec<Role>)> {
+	let mut roles = compute_roles(rules);
+	for (_, rule_roles) in &mut roles {
+		for role in rule_roles {
+			if role.cardinality == Cardinality::Many && matches!(role.target, RoleTarget::Rule(_)) {
+				role.singular = Some(derive_mutator_base(role));
+			}
+		}
+	}
+	roles
+}
+
+/// Reject grammars where two roles in one rule generate the same AST method name,
+/// which would emit duplicate methods and fail to compile. The usual culprit is
+/// singularization — a `Many` role's `push_<singular>`/`insert_`/`remove_` mutator
+/// (so `item` and `items` both yield `push_item`) — but a singularized mutator can
+/// also clash with another role's accessor or mutator (a role named `push-item`
+/// reads as `push_item`), so every generated method name is checked, not just the
+/// `Many` bases. Operates on the resolved roles from [`resolve_roles`].
+pub(crate) fn check_role_name_collisions(
+	roles: &[(String, Vec<Role>)],
+) -> Result<(), LanguageError> {
+	let mut collisions = Vec::new();
+	for (rule, rule_roles) in roles {
+		// generated method name -> the role names that produce it (first-seen order).
+		let mut by_method: Vec<(String, Vec<String>)> = Vec::new();
+		for role in rule_roles {
+			for method in role_method_names(role) {
+				match by_method.iter_mut().find(|(m, _)| *m == method) {
+					Some((_, names)) if !names.contains(&role.name) => {
+						names.push(role.name.clone());
+					}
+					Some(_) => {}
+					None => by_method.push((method, vec![role.name.clone()])),
 				}
 			}
 		}
-		if collisions.is_empty() {
-			Ok(())
-		} else {
-			Err(LanguageError::RoleNameCollision(collisions))
+		for (method, names) in by_method {
+			if names.len() > 1 {
+				collisions.push(RoleCollision {
+					rule: rule.clone(),
+					method,
+					roles: names,
+				});
+			}
 		}
+	}
+	if collisions.is_empty() {
+		Ok(())
+	} else {
+		Err(LanguageError::RoleNameCollision(collisions))
 	}
 }
 
@@ -243,31 +274,38 @@ fn flatten_members(
 /// rule's name — the type an operand sub-expression points at (a category, resolved
 /// to its concrete member kinds by the strong-AST layer).
 fn pratt_role(role: &PrattRole, category: &str) -> Role {
+	// The built-in operand/token role names are already singular (`argument`, `index`);
+	// a custom `Operands` role can still carry an explicit item name via `PrattRole.singular`.
 	match &role.slot {
 		RoleSlot::Operand => Role {
 			name: role.name.clone(),
 			target: RoleTarget::Rule(category.to_owned()),
 			cardinality: Cardinality::One,
+			singular: None,
 		},
 		RoleSlot::Operands => Role {
 			name: role.name.clone(),
 			target: RoleTarget::Rule(category.to_owned()),
 			cardinality: Cardinality::Many,
+			singular: role.singular.clone(),
 		},
 		RoleSlot::Token(terminal) => Role {
 			name: role.name.clone(),
 			target: RoleTarget::Terminal(terminal.name().to_owned()),
 			cardinality: Cardinality::One,
+			singular: None,
 		},
 		RoleSlot::OperatorToken => Role {
 			name: role.name.clone(),
 			target: RoleTarget::AnyToken,
 			cardinality: Cardinality::One,
+			singular: None,
 		},
 		RoleSlot::Rule(rule) => Role {
 			name: role.name.clone(),
 			target: RoleTarget::Rule(rule.name().to_owned()),
 			cardinality: Cardinality::One,
+			singular: None,
 		},
 	}
 }
@@ -281,6 +319,10 @@ fn merge(roles: Vec<Role>) -> Vec<Role> {
 	for role in roles {
 		if let Some(existing) = merged.iter_mut().find(|r| r.name == role.name) {
 			existing.cardinality = Cardinality::Many;
+			// Adopt an explicit item name from whichever occurrence carries it.
+			if existing.singular.is_none() {
+				existing.singular = role.singular;
+			}
 		} else {
 			merged.push(role);
 		}
@@ -300,16 +342,18 @@ fn cardinality(in_opt: bool, in_repeat: bool) -> Cardinality {
 
 fn collect(expr: &Expression, in_opt: bool, in_repeat: bool, out: &mut Vec<Role>) {
 	match expr {
-		Expression::Named(name, inner) => match inner.as_ref() {
+		Expression::Named(name, singular, inner) => match inner.as_ref() {
 			Expression::Terminal(t) => out.push(Role {
 				name: name.clone(),
 				target: RoleTarget::Terminal(t.name().to_owned()),
 				cardinality: cardinality(in_opt, in_repeat),
+				singular: singular.clone(),
 			}),
 			Expression::Rule(r) => out.push(Role {
 				name: name.clone(),
 				target: RoleTarget::Rule(r.name().to_owned()),
 				cardinality: cardinality(in_opt, in_repeat),
+				singular: singular.clone(),
 			}),
 			// A capture around a compound expression: descend (the role name applies
 			// to the group; nested captures are what we record).

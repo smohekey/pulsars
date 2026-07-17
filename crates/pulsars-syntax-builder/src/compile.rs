@@ -402,7 +402,7 @@ impl Compiler {
 			Expression::Rule(r) => {
 				vec![vec![Symbol::NonTerminal(self.rule_idx[&r.key()])]]
 			}
-			Expression::Named(_, inner) => self.normalize(inner),
+			Expression::Named(_, _, inner) => self.normalize(inner),
 			Expression::Optional(inner) => {
 				// Introduce a synthetic rule:  O = inner | ε.
 				//

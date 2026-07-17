@@ -8,7 +8,8 @@
 
 use pulsars_syntax_builder::{
 	alt, call, infix, member, named_regex, named_token, node, prefix, pratt, rule, seq, terminal,
-	ternary, trivia_regex, Cardinality, Event, Grammar, Language, ParseTable, RoleTarget, Rule,
+	ternary, trivia_regex, Cardinality, Event, Grammar, Language, ParseTable, RoleSlot, RoleTarget,
+	Rule,
 	Terminal,
 };
 
@@ -261,4 +262,73 @@ fn the_value_view_wit_has_a_category_variant() {
 	// The per-kind records + casts are still there.
 	assert!(wit.contains("record binary {"));
 	assert!(wit.contains("as-binary: func(n: borrow<node>) -> option<binary>;"));
+}
+
+// ── Collection-mutator naming for `Operands` roles ───────────────────────────
+
+/// `expr = pratt(primary, call-like op with an `Operands` role named `name`)`,
+/// optionally carrying an explicit singular. Returns the generated AST source.
+fn generated_ast_with_operands(name: &str, singular: Option<&str>) -> String {
+	fn ident() -> Terminal {
+		terminal("Ident", || named_regex("Ident", "[A-Za-z_][A-Za-z0-9_]*"))
+	}
+	fn lparen() -> Terminal {
+		terminal("lparen", || named_token("lparen", "("))
+	}
+	fn comma() -> Terminal {
+		terminal("comma", || named_token("comma", ","))
+	}
+	fn rparen() -> Terminal {
+		terminal("rparen", || named_token("rparen", ")"))
+	}
+	fn call_node() -> Rule {
+		node("call")
+	}
+	fn primary() -> Rule {
+		rule("primary", |_me| (&ident()).into())
+	}
+
+	let name = name.to_owned();
+	let singular = singular.map(str::to_owned);
+
+	Grammar::build((), |language| {
+		let expr = rule("expr", |_me| {
+			// A hand-built call operator, so the `Operands` role can carry an explicit
+			// singular — the Pratt analogue of `named_as`.
+			let mut op = call(&lparen(), &comma(), &rparen(), &call_node(), 13);
+			for role in op.roles.iter_mut() {
+				if matches!(role.slot, RoleSlot::Operands) {
+					role.name = name.clone();
+					role.singular = singular.clone();
+				}
+			}
+			pratt(&primary(), [op])
+		});
+		language.name("d").root(expr)
+	})
+	.expect("valid grammar")
+	.generate_ast()
+}
+
+#[test]
+fn a_pratt_operands_role_singularizes_like_a_named_role() {
+	// The built-in `argument` is already singular — the heuristic must leave it alone
+	// rather than corrupting it (the claim `pratt_role` makes in its comment).
+	let ast = generated_ast_with_operands("argument", None);
+	assert!(ast.contains("fn push_argument("), "expected push_argument:\n{ast}");
+
+	// A plural role name is singularized, exactly as a `named()` role would be.
+	let ast = generated_ast_with_operands("arguments", None);
+	assert!(ast.contains("fn arguments("), "read accessor keeps the plural");
+	assert!(ast.contains("fn push_argument("), "mutator singularizes:\n{ast}");
+}
+
+#[test]
+fn an_explicit_pratt_singular_overrides_the_heuristic() {
+	// `axis` is corrupted to `axi` by heuristic singularization, so the author states
+	// the item name — `PrattRole::singular`, the Pratt analogue of `named_as`.
+	let ast = generated_ast_with_operands("axes", Some("axis"));
+	assert!(ast.contains("fn axes("), "read accessor keeps the role name");
+	assert!(ast.contains("fn push_axis("), "expected push_axis:\n{ast}");
+	assert!(!ast.contains("push_axi("), "heuristic singular must not leak through");
 }

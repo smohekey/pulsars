@@ -22,6 +22,11 @@ pub struct Language {
 	/// Reachable rules; `rules[0]` is the root / start symbol.
 	rules: Vec<Rule>,
 	trivia_policy: TriviaPolicy,
+	/// The named roles per rule, computed once at construction with each `Many`
+	/// role's collection-mutator base already resolved into `Role.singular`. Cached
+	/// so validation and codegen read identical data and never re-run inflection
+	/// (whose global rules are mutable) after the grammar is validated.
+	pub(crate) roles: Vec<(String, Vec<crate::Role>)>,
 }
 
 #[bon]
@@ -58,16 +63,20 @@ impl Language {
 		// identifier `function` are indistinguishable on a tie.
 		terminals.sort_by_key(|t| !t.is_exact());
 
-		let language = Self {
+		// Compute the roles once and resolve every `Many` role's collection-mutator base
+		// into `Role.singular`, so codegen never re-derives it (inflection rules are a
+		// mutable global). Then validate: role names must resolve to distinct mutator
+		// names within a rule, or the AST would emit duplicate `push_*`/`insert_*` methods.
+		let roles = crate::roles::resolve_roles(&rules);
+		crate::roles::check_role_name_collisions(&roles)?;
+
+		Ok(Self {
 			name,
 			terminals,
 			rules,
 			trivia_policy,
-		};
-		// Role names must singularize to distinct collection-mutator names within a
-		// rule, or the generated AST would emit duplicate `push_*`/`insert_*` methods.
-		language.check_role_name_collisions()?;
-		Ok(language)
+			roles,
+		})
 	}
 
 	pub fn name(&self) -> &str {
@@ -198,7 +207,7 @@ fn collect_expr(
 				rules.push(r.clone());
 			}
 		}
-		Expression::Named(_, inner) | Expression::Optional(inner) | Expression::Repeat(inner) => {
+		Expression::Named(_, _, inner) | Expression::Optional(inner) | Expression::Repeat(inner) => {
 			collect_expr(inner, terminals, terminal_seen, rules, rule_seen, pratt_nodes)
 		}
 		Expression::Alternate(items) | Expression::Sequence(items) | Expression::Category(items) => {

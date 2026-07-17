@@ -4,7 +4,9 @@ use crate::{Rule, Terminal};
 pub enum Expression {
 	Terminal(Terminal),
 	Rule(Rule),
-	Named(String, Box<Expression>),
+	/// A named capture: role name, an optional explicit singular for a `Many` role's
+	/// collection mutators (see [`named_as`]), and the captured sub-expression.
+	Named(String, Option<String>, Box<Expression>),
 	Optional(Box<Expression>),
 	Alternate(Vec<Expression>),
 	Sequence(Vec<Expression>),
@@ -18,8 +20,8 @@ pub enum Expression {
 	/// over `if-statement | while-statement | …`). Like a plain [`alt`] it compiles to
 	/// one production per member, but the rule is *transparent* — it emits no wrapper
 	/// node, so a `statement` in the tree *is* the concrete `if-statement` directly.
-	/// The strong-AST layer turns it into a genuine sum (`enum Statement { … }` / WIT
-	/// `variant`), the statement analogue of what `pratt` does for expressions.
+	/// The strong-AST layer turns it into a genuine sum (`enum Statement { … }`), the
+	/// statement analogue of what `pratt` does for expressions.
 	Category(Vec<Expression>),
 }
 
@@ -46,6 +48,10 @@ pub struct PrattOperator {
 pub struct PrattRole {
 	pub name: String,
 	pub slot: RoleSlot,
+	/// An explicit singular for an [`Operands`](RoleSlot::Operands) role's collection
+	/// mutators (`push_<item>` etc.), the Pratt analogue of [`named_as`]. `None` derives
+	/// it from `name` by heuristic singularization. Ignored for non-`Operands` slots.
+	pub singular: Option<String>,
 }
 
 /// What a Pratt-node role resolves to.
@@ -70,6 +76,7 @@ fn operand(name: &str) -> PrattRole {
 	PrattRole {
 		name: name.to_owned(),
 		slot: RoleSlot::Operand,
+		singular: None,
 	}
 }
 
@@ -77,6 +84,7 @@ fn operator_token() -> PrattRole {
 	PrattRole {
 		name: "operator".to_owned(),
 		slot: RoleSlot::OperatorToken,
+		singular: None,
 	}
 }
 
@@ -298,6 +306,7 @@ pub fn slice(op: &Terminal, close: &Terminal, node: &Rule, left_bp: u8) -> Pratt
 			PrattRole {
 				name: "index".to_owned(),
 				slot: RoleSlot::Operands,
+				singular: None,
 			},
 		],
 	}
@@ -334,6 +343,7 @@ pub fn tail_led(
 			PrattRole {
 				name: tail_role.to_owned(),
 				slot: RoleSlot::Rule(tail_rule.clone()),
+				singular: None,
 			},
 		],
 	}
@@ -361,6 +371,7 @@ pub fn call(
 			PrattRole {
 				name: "argument".to_owned(),
 				slot: RoleSlot::Operands,
+				singular: None,
 			},
 		],
 	}
@@ -381,6 +392,7 @@ pub fn member(op: &Terminal, name: &Terminal, node: &Rule, left_bp: u8) -> Pratt
 			PrattRole {
 				name: "property".to_owned(),
 				slot: RoleSlot::Token(name.clone()),
+				singular: None,
 			},
 		],
 	}
@@ -445,6 +457,22 @@ pub fn repeat1(v: impl Into<Expression>) -> Expression {
 	seq((v.clone(), repeat(v)))
 }
 
+/// Capture a sub-expression under a role `name`, driving the generated AST accessor.
+/// For a `Many` role, the collection mutators (`push_`/`insert_`/`remove_`) use the
+/// heuristic singular of `name`; use [`named_as`] to state the singular explicitly.
 pub fn named(name: impl Into<String>, expression: impl Into<Expression>) -> Expression {
-	Expression::Named(name.into(), Box::new(expression.into()))
+	Expression::Named(name.into(), None, Box::new(expression.into()))
+}
+
+/// Like [`named`], but with an explicit `singular` for a `Many` role's collection
+/// mutators — `named_as("axes", "axis", &axis)` yields the read accessor `axes()`
+/// and mutators `push_axis`/`insert_axis`/`remove_axis`, sidestepping heuristic
+/// singularization (which would mangle `axis`, `basis`, `lens`, …). `singular` is
+/// ignored for non-`Many` roles.
+pub fn named_as(
+	name: impl Into<String>,
+	singular: impl Into<String>,
+	expression: impl Into<Expression>,
+) -> Expression {
+	Expression::Named(name.into(), Some(singular.into()), Box::new(expression.into()))
 }

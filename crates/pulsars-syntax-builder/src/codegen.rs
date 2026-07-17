@@ -566,9 +566,10 @@ impl Language {
 							// `call`'s `callee` then `argument`, both `Expr`) must skip the
 							// children those single roles already claim.
 							let offset = *ordinal.get(&format!("rule:{tty}")).unwrap_or(&0);
-							// The single-item mutators name one element, so they singularize the
-							// (plural) role name: a `commands` role yields `push_command`.
-							let one = singularize(&raw);
+							// The single-item mutators name one element, so they use the role's
+							// singular: a `commands` role yields `push_command` (heuristic), or the
+							// author's explicit item name from `named_as`.
+							let one = mutator_base(role);
 							let _ = write!(
 								body,
 								"\tpub fn {accessor}(&self) -> impl Iterator<Item = {tty}> {{ children(&self.editor, self.handle).skip({offset}) }}\n\
@@ -1120,6 +1121,41 @@ pub(crate) fn singularize(name: &str) -> String {
 	}
 }
 
+/// Derive the base a `Many` role's collection mutators are named from (`push_<base>`,
+/// `insert_<base>`, `remove_<base>`): the author's explicit item name if one was given
+/// via [`named_as`](crate::named_as) or [`PrattRole::singular`](crate::PrattRole), else
+/// the heuristic singular of the role name. Normalized to a snake_case identifier.
+///
+/// Runs inflection, so it is called **once per role**, by
+/// [`resolve_roles`](crate::roles::resolve_roles) at grammar construction. Everything
+/// downstream reads the stored result via [`mutator_base`].
+pub(crate) fn derive_mutator_base(role: &Role) -> String {
+	match &role.singular {
+		Some(item) => item.replace('-', "_"),
+		None => singularize(&role.name.replace('-', "_")),
+	}
+}
+
+/// The collection-mutator base of an already-resolved `Many` rule-role.
+///
+/// Reads the value [`resolve_roles`](crate::roles::resolve_roles) stored at construction
+/// rather than re-deriving it. That matters because `pluralizer`'s inflection rules are a
+/// mutable global: re-running them here would let a process that adds a rule after
+/// validation generate method names the collision check never saw, silently producing an
+/// AST that does not compile.
+pub(crate) fn mutator_base(role: &Role) -> String {
+	debug_assert!(
+		role.singular.is_some(),
+		"role `{}` reached codegen unresolved — `Language::new` must run `resolve_roles`",
+		role.name
+	);
+
+	role
+		.singular
+		.clone()
+		.unwrap_or_else(|| derive_mutator_base(role))
+}
+
 /// Every Rust method name `generate_ast` emits for `role` inside its rule's `impl`
 /// block: the read accessor, plus any `set_`/`clear_`/`push_`/`insert_`/`remove_`
 /// mutators the role's target and cardinality produce. This is the single source
@@ -1132,7 +1168,7 @@ pub(crate) fn role_method_names(role: &Role) -> Vec<String> {
 	match &role.target {
 		RoleTarget::Rule(_) => match role.cardinality {
 			Cardinality::Many => {
-				let one = singularize(&raw);
+				let one = mutator_base(role);
 				names.push(format!("push_{one}"));
 				names.push(format!("insert_{one}"));
 				names.push(format!("remove_{one}"));
