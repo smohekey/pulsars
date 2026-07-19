@@ -218,3 +218,87 @@ fn both_parsers_agree_on_every_truncation_of_every_valid_input() {
 		"expected a substantial corpus, got {checked}"
 	);
 }
+
+/// Every single-edit mutation of `source`: delete, duplicate, or swap a character, and
+/// substitute each position with each character the grammar can lex.
+///
+/// Deterministic rather than random, so a failure is reproducible from the seed alone
+/// and the corpus does not drift between runs.
+fn mutations(source: &str) -> Vec<String> {
+	// Every character class the lexer recognises, plus a space. Substituting from this
+	// set produces inputs that *lex* cleanly and fail (or not) at the parser — which is
+	// where the two implementations can disagree. Random bytes would mostly be rejected
+	// by the lexer and test nothing.
+	const ALPHABET: &[char] = &[
+		'(', ')', '[', ']', '.', ',', '?', ':', '+', '-', '*', '/', '!', '~', '1', 'a', ' ',
+	];
+
+	let chars: Vec<char> = source.chars().collect();
+	let mut out = Vec::new();
+
+	for i in 0..chars.len() {
+		let mut deleted = chars.clone();
+		deleted.remove(i);
+		out.push(deleted.into_iter().collect());
+
+		let mut duplicated = chars.clone();
+		duplicated.insert(i, chars[i]);
+		out.push(duplicated.into_iter().collect());
+
+		if i + 1 < chars.len() {
+			let mut swapped = chars.clone();
+			swapped.swap(i, i + 1);
+			out.push(swapped.into_iter().collect());
+		}
+
+		for &c in ALPHABET {
+			if c != chars[i] {
+				let mut substituted = chars.clone();
+				substituted[i] = c;
+				out.push(substituted.into_iter().collect());
+			}
+		}
+	}
+
+	out
+}
+
+#[test]
+fn both_parsers_agree_across_single_edit_mutations() {
+	// The truncation sweep only ever removes a *suffix*. These edits perturb the middle:
+	// unbalanced brackets, doubled operators, transposed punctuation — the shapes a real
+	// broken file has. As with truncations, only malformed-ness is compared; recovery
+	// structure is implementation-defined.
+	let table = table();
+	let (mut clean, mut malformed) = (0, 0);
+
+	for source in VALID {
+		for mutant in mutations(source) {
+			let ((_, forking_bad), (_, deterministic_bad)) = both(&table, &mutant);
+
+			assert_eq!(
+				forking_bad, deterministic_bad,
+				"parsers disagree on whether {mutant:?} is malformed \
+				 (mutated from {source:?}; forking={forking_bad}, deterministic={deterministic_bad})"
+			);
+			if forking_bad {
+				malformed += 1;
+			} else {
+				clean += 1;
+			}
+		}
+	}
+
+	let checked = clean + malformed;
+	assert!(checked > 5_000, "expected a large corpus, got {checked}");
+
+	// Non-vacuity: a corpus of pure garbage would agree trivially, since both parsers
+	// would reject everything. The interesting cases are the edits that leave the input
+	// *valid* — those are where an over-eager diagnostic would show up. If a future
+	// change to the alphabet or seeds collapses either side, this fails rather than
+	// quietly becoming a no-op.
+	assert!(
+		clean > checked / 50 && malformed > checked / 50,
+		"corpus is degenerate: {clean} clean vs {malformed} malformed of {checked}"
+	);
+}

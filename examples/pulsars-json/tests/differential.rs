@@ -109,6 +109,12 @@ const VALID: &[&str] = &[
 	r#"[{"a": [1, {"b": 2}]}]"#,
 	r#"{"escaped": "a \"quoted\" word"}"#,
 	r#"{"mixed": [1, "two", true, null, {"three": 3}]}"#,
+	r#"{"a": [], "b": {}}"#,
+	r#"[[], {}, "", 0]"#,
+	r#"{"k": -0.5e-3}"#,
+	r#"[true, false, null]"#,
+	r#"{"one": {"two": {"three": [1, 2]}}}"#,
+	r#"[{"a": 1}, {"b": 2}]"#,
 ];
 
 const MALFORMED: &[&str] = &[
@@ -187,5 +193,83 @@ fn both_parsers_agree_on_every_truncation_of_every_valid_input() {
 	assert!(
 		checked > 100,
 		"expected a substantial corpus, got {checked}"
+	);
+}
+
+/// Every single-edit mutation of `source`, over the characters JSON can lex.
+/// Deterministic, so a failure reproduces from the seed alone.
+fn mutations(source: &str) -> Vec<String> {
+	// Includes `"` and `\` deliberately: mutating those crosses string boundaries and
+	// produces the unterminated-string and bad-escape cases that the tightened string
+	// terminal now rejects.
+	const ALPHABET: &[char] = &[
+		'{', '}', '[', ']', ',', ':', '"', '\\', '1', '-', '.', 'e', 't', 'n', ' ',
+	];
+
+	let chars: Vec<char> = source.chars().collect();
+	let mut out = Vec::new();
+
+	for i in 0..chars.len() {
+		let mut deleted = chars.clone();
+		deleted.remove(i);
+		out.push(deleted.into_iter().collect());
+
+		let mut duplicated = chars.clone();
+		duplicated.insert(i, chars[i]);
+		out.push(duplicated.into_iter().collect());
+
+		if i + 1 < chars.len() {
+			let mut swapped = chars.clone();
+			swapped.swap(i, i + 1);
+			out.push(swapped.into_iter().collect());
+		}
+
+		for &c in ALPHABET {
+			if c != chars[i] {
+				let mut substituted = chars.clone();
+				substituted[i] = c;
+				out.push(substituted.into_iter().collect());
+			}
+		}
+	}
+
+	out
+}
+
+#[test]
+fn both_parsers_agree_across_single_edit_mutations() {
+	// Perturbs the middle of a document rather than truncating it: unbalanced braces,
+	// doubled commas, a `"` dropped into a number, a `\` before the closing quote.
+	let table = table();
+	let (mut clean, mut malformed) = (0, 0);
+
+	for source in VALID {
+		for mutant in mutations(source) {
+			let ((_, forking_bad), (_, deterministic_bad)) = both(&table, &mutant);
+
+			assert_eq!(
+				forking_bad, deterministic_bad,
+				"parsers disagree on whether {mutant:?} is malformed \
+				 (mutated from {source:?}; forking={forking_bad}, deterministic={deterministic_bad})"
+			);
+			if forking_bad {
+				malformed += 1;
+			} else {
+				clean += 1;
+			}
+		}
+	}
+
+	let checked = clean + malformed;
+	assert!(checked > 5_000, "expected a large corpus, got {checked}");
+
+	// Non-vacuity: a corpus of pure garbage would agree trivially, since both parsers
+	// would reject everything. The interesting cases are the edits that leave the input
+	// *valid* — those are where an over-eager diagnostic would show up. If a future
+	// change to the alphabet or seeds collapses either side, this fails rather than
+	// quietly becoming a no-op.
+	assert!(
+		clean > checked / 50 && malformed > checked / 50,
+		"corpus is degenerate: {clean} clean vs {malformed} malformed of {checked}"
 	);
 }
