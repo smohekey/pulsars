@@ -1662,7 +1662,7 @@ where
 	let bytes = source.as_bytes();
 	let start = table.start();
 	let events = run::<L, _>(table, bytes, &token_id, start).unwrap_or_default();
-	crate::builder::replay(&src, &events, token_id, rule_kind)
+	crate::builder::replay(&src, table.trivia_policy(), &events, token_id, rule_kind)
 }
 
 /// Lex and parse `source` *as the rule `rule`*, returning its green node — the engine behind a
@@ -1683,6 +1683,7 @@ where
 {
 	let src = Source::from(source);
 	let events = run::<L, _>(table, source.as_bytes(), &token_id, rule).unwrap_or_default();
-	let (tree, diagnostics) = crate::builder::replay(&src, &events, token_id, rule_kind);
+	let (tree, diagnostics) =
+		crate::builder::replay(&src, table.trivia_policy(), &events, token_id, rule_kind);
 	(tree.root().clone(), diagnostics)
 }

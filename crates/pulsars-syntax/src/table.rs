@@ -60,40 +60,77 @@ pub enum Event {
 	Diagnostic(String),
 }
 
-/// How a run of trivia between two significant tokens is split between the
-/// preceding token (trailing) and the following one (leading).
+/// How a run of trivia between two significant tokens is divided between the node that
+/// ends before it (trailing) and the node that starts after it (leading).
 ///
-/// Per-grammar config: lives in the [`ParseTable`] (serialized), not on the `Language` trait.
-/// A trait method is fixed per language *type*, so it cannot vary for a language whose
-/// grammar is chosen or loaded at runtime; a table field can.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// Two independent choices: which way an *undivided* run goes, and whether a line break
+/// divides it at all.
+///
+/// | policy | `foo⏎\ttwo` | `foo /*c*/ two` |
+/// |---|---|---|
+/// | `Leading { split_at_newline: false }`  | all leads `two`         | all leads `two`  |
+/// | `Leading { split_at_newline: true }`   | `⏎` trails, `\t` leads  | all leads `two`  |
+/// | `Trailing { split_at_newline: false }` | all trails `foo`        | all trails `foo` |
+/// | `Trailing { split_at_newline: true }`  | `⏎` trails, `\t` leads  | all trails `foo` |
+///
+/// Only observable at a node boundary: within a node every policy places the same tokens
+/// in the same order, so the source always round-trips byte for byte. What changes is
+/// which node *owns* a line break or a comment — what a formatter or a
+/// comment-attachment pass needs to know.
+///
+/// Per-grammar config, held in the [`ParseTable`] (and serialized with it) rather than on
+/// the `Language` trait, so a grammar chooses it without changing the language's type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TriviaPolicy {
-	/// All trivia attaches as *leading* to the following token.
-	AllLeading,
-	/// Trivia up to and including the first newline attaches as *trailing* to
-	/// the preceding token; the rest attaches as leading to the following one.
-	/// (rust-analyzer's model.)
-	#[default]
-	NewlineAware,
+	/// An undivided run attaches as *leading* to the following node, so a node owns
+	/// nothing after its last significant token.
+	Leading {
+		/// Whether a line break divides the run: everything up to and including the first
+		/// break trails the preceding node, the rest leads the following one. A run with no
+		/// break is undivided and goes leading.
+		split_at_newline: bool,
+	},
+	/// An undivided run attaches as *trailing* to the preceding node — so a same-line
+	/// comment stays with what it follows.
+	Trailing {
+		/// As for [`Leading`](Self::Leading), but a run with no break goes trailing.
+		split_at_newline: bool,
+	},
+}
+
+impl Default for TriviaPolicy {
+	/// [`Leading`](Self::Leading) without splitting: a node owns nothing past its last
+	/// token, which is the least surprising thing for a grammar that has not thought
+	/// about trivia ownership.
+	fn default() -> Self {
+		TriviaPolicy::Leading {
+			split_at_newline: false,
+		}
+	}
 }
 
 impl TriviaPolicy {
+	/// Bit 0 is the direction, bit 1 whether a break divides the run.
 	fn tag(self) -> u8 {
 		match self {
-			TriviaPolicy::AllLeading => 0,
-			TriviaPolicy::NewlineAware => 1,
+			TriviaPolicy::Leading { split_at_newline } => u8::from(split_at_newline) << 1,
+			TriviaPolicy::Trailing { split_at_newline } => 1 | (u8::from(split_at_newline) << 1),
 		}
 	}
 
 	fn from_tag(tag: u8) -> Result<Self, DeserializeError> {
-		match tag {
-			0 => Ok(TriviaPolicy::AllLeading),
-			1 => Ok(TriviaPolicy::NewlineAware),
-			value => Err(DeserializeError::InvalidTag {
+		if tag > 0b11 {
+			return Err(DeserializeError::InvalidTag {
 				field: "TriviaPolicy",
-				value,
-			}),
+				value: tag,
+			});
 		}
+		let split_at_newline = tag & 0b10 != 0;
+		Ok(if tag & 0b1 == 0 {
+			TriviaPolicy::Leading { split_at_newline }
+		} else {
+			TriviaPolicy::Trailing { split_at_newline }
+		})
 	}
 }
 

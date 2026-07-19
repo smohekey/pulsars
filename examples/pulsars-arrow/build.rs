@@ -24,8 +24,8 @@
 use std::{env, fs, path::Path};
 
 use pulsars_syntax_builder::{
-	alt, infix, named, named_regex, named_token, node, pratt, rule, seq, terminal, trivia_regex,
-	Grammar, Language, Rule, Terminal,
+	alt, infix, named, named_regex, named_token, node, pratt, repeat, rule, seq, terminal,
+	trivia_regex, Grammar, Language, Rule, Terminal, TriviaPolicy,
 };
 
 fn number() -> Terminal {
@@ -96,9 +96,62 @@ fn arrow_language() -> Language {
 	.expect("the arrow grammar is well-formed (though not LL(1))")
 }
 
+/// A minimal `item*` grammar, generated once per [`TriviaPolicy`], so the three can be
+/// compared on identical input. Only the policy differs between them.
+fn items(policy: TriviaPolicy) -> Language {
+	Grammar::build((), |language| {
+		fn item() -> Rule {
+			rule("item", |_me| {
+				seq((&terminal("Ident", || named_regex("Ident", "[a-z]+")),))
+			})
+		}
+		fn doc() -> Rule {
+			rule("doc", |_me| repeat(&item()))
+		}
+		language
+			.name("items")
+			.root(doc())
+			.trivia_policy(policy)
+			.trivia(vec![whitespace()])
+	})
+	.expect("the items grammar is well-formed")
+}
+
 fn main() {
 	let out_dir = env::var("OUT_DIR").expect("OUT_DIR is set by cargo");
 	let out = Path::new(&out_dir);
+
+	// One language per trivia policy — the tests compare where a line break lands.
+	for (policy, stem) in [
+		(
+			TriviaPolicy::Leading {
+				split_at_newline: false,
+			},
+			"items_leading",
+		),
+		(
+			TriviaPolicy::Trailing {
+				split_at_newline: false,
+			},
+			"items_trailing",
+		),
+		(
+			TriviaPolicy::Leading {
+				split_at_newline: true,
+			},
+			"items_leading_split",
+		),
+		(
+			TriviaPolicy::Trailing {
+				split_at_newline: true,
+			},
+			"items_trailing_split",
+		),
+	] {
+		// Each is `include!`d into its own module, so identical type names do not collide.
+		let source = items(policy).generate().expect("LL(1)");
+		fs::write(out.join(format!("{stem}.rs")), source).expect("write generated language");
+	}
 
 	// The same `generate` the LL(1) examples call: it compiles conflicts rather than
 	// rejecting them, so a grammar that needs forking needs no special entry point.

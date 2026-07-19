@@ -8,7 +8,6 @@
 use pulsars_syntax::{Language, Node, ParseTable, SyntaxKind, SyntaxTree};
 use pulsars_syntax_builder::{
 	named_regex, named_token, repeat, rule, seq, terminal, trivia_regex, Grammar, Rule, Terminal,
-	TriviaPolicy,
 };
 
 // ── The language (lexer side: derived; tree side: hand-written) ──────────────
@@ -68,7 +67,12 @@ impl Language for Calc {
 // __rep = 1.
 
 fn calc_table() -> ParseTable {
-	calc_table_with(TriviaPolicy::default())
+	Grammar::build((), |language| {
+		language.name("calc").root(sum()).trivia(vec![whitespace()])
+	})
+	.expect("fully defined")
+	.compile()
+	.expect("LL(1)")
 }
 
 fn number() -> Terminal {
@@ -84,19 +88,6 @@ fn sum() -> Rule {
 	rule("sum", |_me| {
 		seq((&number(), repeat(seq((&plus(), &number())))))
 	})
-}
-
-fn calc_table_with(policy: TriviaPolicy) -> ParseTable {
-	Grammar::build((), |language| {
-		language
-			.name("calc")
-			.root(sum())
-			.trivia_policy(policy)
-			.trivia(vec![whitespace()])
-	})
-	.expect("fully defined")
-	.compile()
-	.expect("LL(1)")
 }
 
 // Hand-written maps the builder will later generate.
@@ -159,17 +150,6 @@ fn trivia_round_trips_losslessly() {
 		let (text, errors) = parse(&table, input);
 		assert_eq!(text, input, "trivia round trip failed for {input:?}");
 		assert_eq!(errors, 0, "unexpected diagnostics for {input:?}");
-	}
-}
-
-#[test]
-fn both_trivia_policies_are_lossless() {
-	// Different attachment, same lossless round trip.
-	for policy in [TriviaPolicy::AllLeading, TriviaPolicy::NewlineAware] {
-		let table = calc_table_with(policy);
-		let (text, errors) = parse(&table, "1 + 2\n+ 3");
-		assert_eq!(text, "1 + 2\n+ 3", "round trip failed for {policy:?}");
-		assert_eq!(errors, 0);
 	}
 }
 

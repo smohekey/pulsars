@@ -2,7 +2,7 @@ use std::rc::Rc;
 
 use crate::{
 	Cache, Event, Language, Node, Source, Syntax, SyntaxKind, SyntaxTree, Token, TokenKind,
-	TokenReader,
+	TokenReader, TriviaPolicy,
 };
 
 /// Lookahead id meaning "end of input" (matches the table's EOF sentinel).
@@ -109,6 +109,8 @@ where
 {
 	reader: TokenReader<'src, L>,
 	cache: Cache<L>,
+	/// How trivia at a node boundary is divided between the closing node and the next.
+	trivia_policy: TriviaPolicy,
 	token_id: FromKind,
 	rule_kind: ToKind,
 	children: Vec<Node<L>>,
@@ -134,10 +136,16 @@ where
 	FromKind: Fn(L::TokenKind) -> usize,
 	ToKind: Fn(usize) -> L::SyntaxKind,
 {
-	fn new(source: &'src Source<'src>, token_id: FromKind, rule_kind: ToKind) -> Self {
+	fn new(
+		source: &'src Source<'src>,
+		trivia_policy: TriviaPolicy,
+		token_id: FromKind,
+		rule_kind: ToKind,
+	) -> Self {
 		Self {
 			reader: TokenReader::new(source),
 			cache: Cache::new(),
+			trivia_policy,
 			token_id,
 			rule_kind,
 			children: Vec::new(),
@@ -305,10 +313,86 @@ where
 	}
 
 	fn close(&mut self) {
+		self.place_trailing_trivia();
 		let (start, kind) = self.nodes.pop().expect("close without a matching open");
 		let len = self.children.len();
 		let syntax = self.cache.syntax(kind, &mut self.children, start..len);
 		self.children.push(syntax.into());
+	}
+
+	/// Place the share of the pending trivia that belongs to the node about to close.
+	///
+	/// Runs before every `close`, the only point where "preceding node" and "following
+	/// node" are both determined.
+	fn place_trailing_trivia(&mut self) {
+		let (trailing, split_at_newline) = match self.trivia_policy {
+			TriviaPolicy::Leading { split_at_newline } => (false, split_at_newline),
+			TriviaPolicy::Trailing { split_at_newline } => (true, split_at_newline),
+		};
+		if !trailing && !split_at_newline {
+			return; // nothing can trail, so the run stays with the token that follows
+		}
+
+		// The run is only known once the next significant token has been lexed.
+		self.ensure_lexed(self.pending_mode);
+
+		// The token holding the first line break, when a break is what divides the run.
+		let break_at = split_at_newline
+			.then(|| {
+				self
+					.leading
+					.iter()
+					.position(|token| token.value().contains(['\n', '\r']))
+			})
+			.flatten();
+
+		match break_at {
+			// A break divides the run: everything before it trails whole, and the token
+			// holding it is split.
+			Some(at) => {
+				for token in self.leading.drain(..at).collect::<Vec<_>>() {
+					self.place(token);
+				}
+				self.place_through_break();
+			}
+			// Nothing divides the run, so it goes whichever way the base says.
+			None if trailing => {
+				for token in std::mem::take(&mut self.leading) {
+					self.place(token);
+				}
+			}
+			None => {}
+		}
+	}
+
+	/// Split the leading token at its first line break: the break and everything before it
+	/// is placed (trailing the closing node), the remainder goes back at the front of the
+	/// run to lead the next node.
+	///
+	/// This is the one place a lexed token is divided, so the tree can hold trivia tokens
+	/// the lexer would not emit as a single match. Concatenation is unchanged, so the
+	/// source still round-trips.
+	fn place_through_break(&mut self) {
+		let token = self.leading.remove(0);
+		let kind = token.kind();
+		let text = token.value();
+
+		let mut end = text
+			.find(['\n', '\r'])
+			.expect("only called for a token holding a break")
+			+ 1;
+		// `\r\n` is one break, not two.
+		if text[end - 1..].starts_with('\r') && text[end..].starts_with('\n') {
+			end += 1;
+		}
+
+		let (through_break, rest) = text.split_at(end);
+		let through_break = self.cache.token(kind, through_break);
+		if !rest.is_empty() {
+			let rest = self.cache.token(kind, rest);
+			self.leading.insert(0, rest);
+		}
+		self.place(through_break);
 	}
 
 	fn error(&mut self, message: &str) {
@@ -327,6 +411,7 @@ where
 /// checkpoint captured just before that event.
 pub(crate) fn replay<L, FromKind, ToKind>(
 	source: &Source,
+	trivia_policy: TriviaPolicy,
 	events: &[Event],
 	token_id: FromKind,
 	rule_kind: ToKind,
@@ -336,7 +421,7 @@ where
 	FromKind: Fn(L::TokenKind) -> usize,
 	ToKind: Fn(usize) -> L::SyntaxKind,
 {
-	let mut driver = LexDriver::new(source, token_id, rule_kind);
+	let mut driver = LexDriver::new(source, trivia_policy, token_id, rule_kind);
 	// `child_cp[i]` is the children checkpoint just before event `i` is played, so an
 	// `OpenAt(at, _)` (whose `at` is an event index) resolves to `child_cp[at]`.
 	let mut child_cp: Vec<usize> = Vec::with_capacity(events.len());

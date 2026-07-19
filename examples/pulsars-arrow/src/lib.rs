@@ -12,3 +12,20 @@ include!(concat!(env!("OUT_DIR"), "/arrow.rs"));
 pub mod ast {
 	include!(concat!(env!("OUT_DIR"), "/arrow_ast.rs"));
 }
+
+/// One tiny `item*` language per [`TriviaPolicy`](pulsars_syntax::TriviaPolicy), so a test
+/// can compare where a line break lands under each. Only the policy differs.
+pub mod trivia {
+	pub mod leading {
+		include!(concat!(env!("OUT_DIR"), "/items_leading.rs"));
+	}
+	pub mod trailing {
+		include!(concat!(env!("OUT_DIR"), "/items_trailing.rs"));
+	}
+	pub mod leading_split {
+		include!(concat!(env!("OUT_DIR"), "/items_leading_split.rs"));
+	}
+	pub mod trailing_split {
+		include!(concat!(env!("OUT_DIR"), "/items_trailing_split.rs"));
+	}
+}
