@@ -21,6 +21,7 @@ pub enum CalcToken {
 	#[literal("+")]
 	Plus,
 	#[regex(r"[ \t\n]+")]
+	#[trivia]
 	Whitespace,
 	#[eof]
 	Eof,
@@ -80,7 +81,9 @@ fn whitespace() -> Terminal {
 	terminal("Whitespace", || trivia_regex("Whitespace", r"[ \t\n]+"))
 }
 fn sum() -> Rule {
-	rule("sum", |_me| seq((&number(), repeat(seq((&plus(), &number()))))))
+	rule("sum", |_me| {
+		seq((&number(), repeat(seq((&plus(), &number())))))
+	})
 }
 
 fn calc_table_with(policy: TriviaPolicy) -> ParseTable {

@@ -6,7 +6,8 @@
 //! and lets the wrong one die, then replays the winner to build the tree.
 
 use pulsars_syntax::{
-	parse, token_ids, Cache, Language, Node, ParseTable, Source, SyntaxKind, SyntaxTree, TokenReader,
+	parse, token_ids, Cache, Language, Node, ParseTable, Source, SyntaxKind, SyntaxTree, TokenKind,
+	TokenReader,
 };
 use pulsars_syntax_builder::{
 	alt, named_regex, named_token, rule, seq, terminal, trivia_regex, Grammar, Rule, Terminal,
@@ -26,6 +27,7 @@ pub enum MiniToken {
 	#[regex("[a-z]+")]
 	Ident,
 	#[regex(r"[ \t]+")]
+	#[trivia]
 	Ws,
 	#[eof]
 	Eof,
@@ -319,9 +321,8 @@ fn byte_lexer_matches_the_token_reader() {
 		let mut cache = Cache::<Mini>::new();
 		let mut ids = Vec::new();
 		while let Ok(Some(tok)) = reader.next_in_mode(0, &mut cache) {
-			let id = token_id(tok.kind());
-			if !table.is_trivia(id) {
-				ids.push(id);
+			if !tok.kind().is_trivia() {
+				ids.push(token_id(tok.kind()));
 			}
 		}
 		ids
@@ -335,7 +336,7 @@ fn byte_lexer_matches_the_token_reader() {
 		"()",
 		"",
 	] {
-		let byte_ids = token_ids::<Mini, _>(&table, src, 0, &token_id);
+		let byte_ids = token_ids::<Mini, _>(src, 0, &token_id);
 		assert_eq!(
 			byte_ids,
 			reader_ids(src),

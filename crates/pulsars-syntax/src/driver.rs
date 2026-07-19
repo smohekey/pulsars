@@ -70,8 +70,17 @@ pub(crate) enum LexStep {
 	/// fork parks here until the lockstep scheduler reveals it.
 	Need(usize),
 	/// A token finalized: its terminal `id`, the byte it `start`ed at (after any leading trivia),
-	/// and the offset just past it (`end`). The lexer has reset to lex the next token at `end`.
-	Token { id: usize, start: usize, end: usize },
+	/// the offset just past it (`end`), and whether the kind is `trivia`. The lexer has reset to
+	/// lex the next token at `end`.
+	///
+	/// `trivia` is decided here, from [`TokenKind::is_trivia`], because this is where the kind is
+	/// known — the id alone cannot answer it without a second source of truth to disagree with.
+	Token {
+		id: usize,
+		start: usize,
+		end: usize,
+		trivia: bool,
+	},
 }
 
 impl<L: Language> ByteLexer<L> {
@@ -128,6 +137,7 @@ impl<L: Language> ByteLexer<L> {
 						id: EOF,
 						start: bytes.len(),
 						end: bytes.len(),
+						trivia: false,
 					};
 				}
 				return self.finalize(bytes, token_id);
@@ -177,24 +187,35 @@ impl<L: Language> ByteLexer<L> {
 		let matched = match self.last_match {
 			Some((pattern, end)) if end > self.token_start => {
 				let kind = <L::TokenKind as TokenKind>::mode_to_kind(self.mode, pattern);
-				(!kind.is_start_anchored() || self.token_start == 0).then_some((token_id(kind), end))
+				(!kind.is_start_anchored() || self.token_start == 0).then_some((
+					token_id(kind),
+					end,
+					kind.is_trivia(),
+				))
 			}
 			_ => None,
 		};
-		let (id, end) = match matched {
+		let (id, end, trivia) = match matched {
 			Some(hit) => hit,
 			// No terminal matched at the start: emit a 1-char error token so lexing stays lossless.
+			// An error token is never trivia — it must reach the parser to be reported.
 			None => {
 				let len = utf8_char_len(bytes[self.token_start]).min(bytes.len() - self.token_start);
 				(
 					token_id(<L::TokenKind as TokenKind>::error()),
 					self.token_start + len.max(1),
+					false,
 				)
 			}
 		};
 		let start = self.token_start;
 		self.restart(bytes, end);
-		LexStep::Token { id, start, end }
+		LexStep::Token {
+			id,
+			start,
+			end,
+			trivia,
+		}
 	}
 }
 
@@ -215,12 +236,7 @@ fn utf8_char_len(lead: u8) -> usize {
 /// revealed), returning the significant-token id stream — for diffing the byte-stepped DFA
 /// against the token-at-a-time [`TokenReader`](crate::TokenReader).
 #[doc(hidden)]
-pub fn token_ids<L, FromKind>(
-	table: &ParseTable,
-	source: &str,
-	mode: usize,
-	token_id: FromKind,
-) -> Vec<usize>
+pub fn token_ids<L, FromKind>(source: &str, mode: usize, token_id: FromKind) -> Vec<usize>
 where
 	L: Language,
 	FromKind: Fn(L::TokenKind) -> usize,
@@ -230,11 +246,11 @@ where
 	let mut ids = Vec::new();
 	loop {
 		match lexer.step(bytes, bytes.len(), &token_id) {
-			LexStep::Token { id, .. } => {
+			LexStep::Token { id, trivia, .. } => {
 				if id == EOF {
 					return ids;
 				}
-				if !table.is_trivia(id) {
+				if !trivia {
 					ids.push(id);
 				}
 			}
@@ -558,7 +574,6 @@ impl<L: Language> Fork<L> {
 		bytes: &[u8],
 		frontier: usize,
 		token_id: &FromKind,
-		table: &ParseTable,
 	) -> Result<(usize, usize, usize), usize>
 	where
 		FromKind: Fn(L::TokenKind) -> usize,
@@ -577,8 +592,13 @@ impl<L: Language> Fork<L> {
 		loop {
 			match self.lexer.step(bytes, frontier, token_id) {
 				LexStep::Need(p) => return Err(p),
-				LexStep::Token { id, start, end } => {
-					if id != EOF && table.is_trivia(id) {
+				LexStep::Token {
+					id,
+					start,
+					end,
+					trivia,
+				} => {
+					if id != EOF && trivia {
 						continue;
 					}
 					self.pending = Some((id, start, end, needed));
@@ -598,7 +618,6 @@ impl<L: Language> Fork<L> {
 		bytes: &[u8],
 		frontier: usize,
 		token_id: &FromKind,
-		table: &ParseTable,
 		mode: usize,
 	) -> Result<usize, usize>
 	where
@@ -608,8 +627,8 @@ impl<L: Language> Fork<L> {
 		loop {
 			match lexer.step(bytes, frontier, token_id) {
 				LexStep::Need(p) => return Err(p),
-				LexStep::Token { id, .. } => {
-					if id != EOF && table.is_trivia(id) {
+				LexStep::Token { id, trivia, .. } => {
+					if id != EOF && trivia {
 						continue;
 					}
 					return Ok(id);
@@ -808,7 +827,7 @@ where
 		loop {
 			macro_rules! look {
 				($needed:expr) => {
-					match fork.lookahead($needed, bytes, frontier, token_id, table) {
+					match fork.lookahead($needed, bytes, frontier, token_id) {
 						Ok(tok) => tok,
 						Err(p) => return Step::Parked(p),
 					}
@@ -867,8 +886,7 @@ where
 						if let Some(trigger) = table.assertion_trigger(t) {
 							let (cur, _, cur_end) = look!(mode);
 							if cur == trigger {
-								let second = match fork.peek_after(cur_end, bytes, frontier, token_id, table, mode)
-								{
+								let second = match fork.peek_after(cur_end, bytes, frontier, token_id, mode) {
 									Ok(tok) => tok,
 									Err(p) => return Step::Parked(p),
 								};
@@ -950,7 +968,11 @@ where
 									if t == id && !table.is_assertion(t) && table.contextual_fallback(t).is_none())
 						});
 					let selected: Vec<Vec<Symbol>> = if greedy {
-						prods.iter().filter(|p| !p.is_empty()).map(|p| p.to_vec()).collect()
+						prods
+							.iter()
+							.filter(|p| !p.is_empty())
+							.map(|p| p.to_vec())
+							.collect()
 					} else {
 						prods.iter().map(|p| p.to_vec()).collect()
 					};
@@ -965,12 +987,14 @@ where
 					let callpos = fork.pos;
 					let cont = pop_frame(gss, fork.stack);
 					let (callnode, is_new) = push_call(gss, cont, Frame::Close(a), callpos);
-					edge_state.entry((callnode, cont)).or_insert_with(|| CallerCont {
-						events: fork.events.clone(),
-						modes: fork.modes.clone(),
-						markers_open: fork.markers_open,
-						rank: fork.rank.clone(),
-					});
+					edge_state
+						.entry((callnode, cont))
+						.or_insert_with(|| CallerCont {
+							events: fork.events.clone(),
+							modes: fork.modes.clone(),
+							markers_open: fork.markers_open,
+							rank: fork.rank.clone(),
+						});
 					if is_new {
 						// First caller: seed the body once, on top of the shared call node. `call_base`
 						// records where the body delta begins (this caller's events/rank lengths).
@@ -1039,13 +1063,16 @@ where
 					// and re-climb the same operand position at the same `min_bp` across many forks.
 					let callpos = fork.pos;
 					let cont = pop_frame(gss, fork.stack);
-					let (callnode, is_new) = push_call(gss, cont, Frame::PrattClose { rule, min_bp }, callpos);
-					edge_state.entry((callnode, cont)).or_insert_with(|| CallerCont {
-						events: fork.events.clone(),
-						modes: fork.modes.clone(),
-						markers_open: fork.markers_open,
-						rank: fork.rank.clone(),
-					});
+					let (callnode, is_new) =
+						push_call(gss, cont, Frame::PrattClose { rule, min_bp }, callpos);
+					edge_state
+						.entry((callnode, cont))
+						.or_insert_with(|| CallerCont {
+							events: fork.events.clone(),
+							modes: fork.modes.clone(),
+							markers_open: fork.markers_open,
+							rank: fork.rank.clone(),
+						});
 					if !is_new {
 						if let Some(comps) = pops.get(&callnode) {
 							// Late caller: the climb already completed — resume from each recorded
@@ -1290,7 +1317,10 @@ where
 					min_bp: op.right_bp,
 				});
 				push(t(separator));
-				push(Frame::PrattExpr { rule: mid, min_bp: 0 });
+				push(Frame::PrattExpr {
+					rule: mid,
+					min_bp: 0,
+				});
 			}
 			LedForm::Index { close } => {
 				push(t(close));
@@ -1375,7 +1405,7 @@ where
 	{
 		let mode = fork.mode();
 		let (current, _, end) = fork
-			.lookahead(mode, bytes, bytes.len(), token_id, table)
+			.lookahead(mode, bytes, bytes.len(), token_id)
 			.expect("recovery reveals all bytes, so never parks");
 
 		// An expected terminal still on top: insert it when an ancestor anchors the current token.
@@ -1511,8 +1541,16 @@ where
 				continue;
 			}
 			match step_fork(
-				&mut fork, &mut gss, &mut seen, &mut edge_state, &mut pops, &mut call_base, table,
-				bytes, frontier, token_id,
+				&mut fork,
+				&mut gss,
+				&mut seen,
+				&mut edge_state,
+				&mut pops,
+				&mut call_base,
+				table,
+				bytes,
+				frontier,
+				token_id,
 			) {
 				Step::Parked(p) => {
 					fork.parked_at = p;
@@ -1624,7 +1662,7 @@ where
 	let bytes = source.as_bytes();
 	let start = table.start();
 	let events = run::<L, _>(table, bytes, &token_id, start).unwrap_or_default();
-	crate::builder::replay(table, &src, &events, token_id, rule_kind)
+	crate::builder::replay(&src, &events, token_id, rule_kind)
 }
 
 /// Lex and parse `source` *as the rule `rule`*, returning its green node — the engine behind a
@@ -1645,6 +1683,6 @@ where
 {
 	let src = Source::from(source);
 	let events = run::<L, _>(table, source.as_bytes(), &token_id, rule).unwrap_or_default();
-	let (tree, diagnostics) = crate::builder::replay(table, &src, &events, token_id, rule_kind);
+	let (tree, diagnostics) = crate::builder::replay(&src, &events, token_id, rule_kind);
 	(tree.root().clone(), diagnostics)
 }

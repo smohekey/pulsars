@@ -132,10 +132,6 @@ pub struct ParseTable {
 	/// recovery anchors for the rule (via `NonTerminal::recover_on`).  These act
 	/// as strong sync points anywhere inside the rule or its descendants.
 	recovery_sets: Vec<Vec<usize>>,
-	/// `terminal_trivia[terminal_id]` – whether the terminal is trivia
-	/// (whitespace / comments): lexed and kept in the tree, but filtered out of
-	/// the token stream the parser sees.
-	terminal_trivia: Vec<bool>,
 	/// `terminal_contextual[terminal_id]` – for a **contextual keyword**, the
 	/// fallback (identifier) terminal id; else `usize::MAX`. The token lexes as the
 	/// keyword but the parser also accepts it where the fallback is expected, so
@@ -210,7 +206,6 @@ impl ParseTable {
 		conflicts: Vec<(usize, Vec<usize>)>,
 		follow_sets: Vec<Vec<usize>>,
 		recovery_sets: Vec<Vec<usize>>,
-		terminal_trivia: Vec<bool>,
 		rule_transparent: Vec<bool>,
 		lex_mode: Vec<usize>,
 		mode_count: usize,
@@ -232,7 +227,6 @@ impl ParseTable {
 			conflicts,
 			follow_sets,
 			recovery_sets,
-			terminal_trivia,
 			terminal_contextual,
 			terminal_member_contextual,
 			terminal_assertion,
@@ -292,11 +286,6 @@ impl ParseTable {
 		self.pratt_specs.get(rule).and_then(Option::as_ref)
 	}
 
-	/// Whether the terminal with this id is trivia (whitespace / comments).
-	pub fn is_trivia(&self, terminal: usize) -> bool {
-		self.terminal_trivia.get(terminal).copied().unwrap_or(false)
-	}
-
 	/// Whether the terminal with this id is a zero-width `[no LineTerminator here]`
 	/// assertion (a `no_line_terminator` guard): never lexed, matches no bytes, and
 	/// succeeds only when no line terminator precedes the lookahead.
@@ -323,7 +312,11 @@ impl ParseTable {
 	/// `assertion_forbidden` set is then matched against the token *after* the current one,
 	/// and only when the current token is this trigger. `None` for one-token / plain assertions.
 	pub(crate) fn assertion_trigger(&self, terminal: usize) -> Option<usize> {
-		self.terminal_assertion_trigger.get(terminal).copied().flatten()
+		self
+			.terminal_assertion_trigger
+			.get(terminal)
+			.copied()
+			.flatten()
 	}
 
 	/// The forbidden lookahead set for a follow-gated or two-token assertion (the terminal ids
@@ -471,7 +464,6 @@ impl ParseTable {
 	pub(crate) fn is_recovery(&self, rule: usize, terminal: usize) -> bool {
 		self.recovery_sets[rule].binary_search(&terminal).is_ok()
 	}
-
 }
 
 /// Error returned by [`ParseTable::deserialize`].
@@ -514,7 +506,6 @@ pub enum DeserializeError {
 //   [1]  trivia_policy (u8 tag)
 //   array terminal_names    (u64 len, then for each: u64 byte_len, UTF-8 bytes)
 //   array rule_names        (same)
-//   array terminal_trivia   (u64 len, then for each: u8 bool)
 //   array rule_transparent  (u64 len, then for each: u8 bool)
 //   array lex_mode          (u64 len, then for each: u64 mode index)
 //   array entries           (u64 len, then for each: u8 tag + optional u64 index)
@@ -678,11 +669,6 @@ impl ParseTable {
 		w.strings(&self.terminal_names);
 		w.strings(&self.rule_names);
 
-		w.usize(self.terminal_trivia.len());
-		for &is_trivia in &self.terminal_trivia {
-			w.u8(is_trivia as u8);
-		}
-
 		w.usize(self.terminal_contextual.len());
 		for &fallback in &self.terminal_contextual {
 			w.usize(fallback);
@@ -810,12 +796,6 @@ impl ParseTable {
 
 		let terminal_names = r.strings()?;
 		let rule_names = r.strings()?;
-
-		let trivia_len = r.usize()?;
-		let mut terminal_trivia = Vec::with_capacity(trivia_len);
-		for _ in 0..trivia_len {
-			terminal_trivia.push(r.u8()? != 0);
-		}
 
 		let contextual_len = r.usize()?;
 		let mut terminal_contextual = Vec::with_capacity(contextual_len);
@@ -956,7 +936,6 @@ impl ParseTable {
 			conflicts,
 			follow_sets,
 			recovery_sets,
-			terminal_trivia,
 			terminal_contextual,
 			terminal_member_contextual,
 			terminal_assertion,
@@ -1120,4 +1099,3 @@ impl<'a> Reader<'a> {
 		})
 	}
 }
-

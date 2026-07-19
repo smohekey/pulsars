@@ -1,8 +1,8 @@
 use std::rc::Rc;
 
 use crate::{
-	Cache, Event, Language, Node, ParseTable, Source, Syntax, SyntaxKind, SyntaxTree, Token,
-	TokenKind, TokenReader,
+	Cache, Event, Language, Node, Source, Syntax, SyntaxKind, SyntaxTree, Token, TokenKind,
+	TokenReader,
 };
 
 /// Lookahead id meaning "end of input" (matches the table's EOF sentinel).
@@ -101,13 +101,12 @@ impl Drop for EventLog {
 /// produced only when the parser peeks or advances, so the lexer can run in the
 /// mode the parser is currently in (modes layer on top of this). Trivia attaches
 /// as leading to the following token.
-struct LexDriver<'src, 't, L, FromKind, ToKind>
+struct LexDriver<'src, L, FromKind, ToKind>
 where
 	L: Language,
 	FromKind: Fn(L::TokenKind) -> usize,
 	ToKind: Fn(usize) -> L::SyntaxKind,
 {
-	table: &'t ParseTable,
 	reader: TokenReader<'src, L>,
 	cache: Cache<L>,
 	token_id: FromKind,
@@ -129,20 +128,14 @@ where
 	pending_mode: usize,
 }
 
-impl<'src, 't, L, FromKind, ToKind> LexDriver<'src, 't, L, FromKind, ToKind>
+impl<'src, L, FromKind, ToKind> LexDriver<'src, L, FromKind, ToKind>
 where
 	L: Language,
 	FromKind: Fn(L::TokenKind) -> usize,
 	ToKind: Fn(usize) -> L::SyntaxKind,
 {
-	fn new(
-		table: &'t ParseTable,
-		source: &'src Source<'src>,
-		token_id: FromKind,
-		rule_kind: ToKind,
-	) -> Self {
+	fn new(source: &'src Source<'src>, token_id: FromKind, rule_kind: ToKind) -> Self {
 		Self {
-			table,
 			reader: TokenReader::new(source),
 			cache: Cache::new(),
 			token_id,
@@ -177,7 +170,7 @@ where
 			let next = self.reader.next_in_mode(mode, &mut self.cache);
 			match next {
 				Ok(Some(token)) => {
-					if self.table.is_trivia((self.token_id)(token.kind())) {
+					if token.kind().is_trivia() {
 						trivia.push(token);
 					} else {
 						break Some(token);
@@ -250,7 +243,7 @@ where
 	}
 }
 
-impl<L, FromKind, ToKind> LexDriver<'_, '_, L, FromKind, ToKind>
+impl<L, FromKind, ToKind> LexDriver<'_, L, FromKind, ToKind>
 where
 	L: Language,
 	FromKind: Fn(L::TokenKind) -> usize,
@@ -333,7 +326,6 @@ where
 /// token lexes identically), and `OpenAt(at, _)`'s event index is mapped to the children
 /// checkpoint captured just before that event.
 pub(crate) fn replay<L, FromKind, ToKind>(
-	table: &ParseTable,
 	source: &Source,
 	events: &[Event],
 	token_id: FromKind,
@@ -344,7 +336,7 @@ where
 	FromKind: Fn(L::TokenKind) -> usize,
 	ToKind: Fn(usize) -> L::SyntaxKind,
 {
-	let mut driver = LexDriver::new(table, source, token_id, rule_kind);
+	let mut driver = LexDriver::new(source, token_id, rule_kind);
 	// `child_cp[i]` is the children checkpoint just before event `i` is played, so an
 	// `OpenAt(at, _)` (whose `at` is an event index) resolves to `child_cp[at]`.
 	let mut child_cp: Vec<usize> = Vec::with_capacity(events.len());

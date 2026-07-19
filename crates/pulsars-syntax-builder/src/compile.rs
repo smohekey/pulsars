@@ -120,7 +120,6 @@ pub(crate) fn mode_layout(terminals: &[Terminal]) -> ModeLayout {
 struct Compiler {
 	terminal_idx: FxHashMap<String, usize>,
 	terminal_names: Vec<String>,
-	terminal_trivia: Vec<bool>,
 	trivia_policy: TriviaPolicy,
 	rule_idx: FxHashMap<usize, usize>,
 	rule_names: Vec<String>,
@@ -173,7 +172,6 @@ impl Compiler {
 
 		let mut terminal_idx = FxHashMap::default();
 		let mut terminal_names = Vec::new();
-		let mut terminal_trivia = Vec::new();
 		let mut terminal_assertion = Vec::new();
 		let mut terminal_assertion_adjacent = Vec::new();
 		let mut contextual_value: Vec<Option<String>> = Vec::new();
@@ -184,7 +182,6 @@ impl Compiler {
 			terminal_idx.entry(t.value().to_owned()).or_insert_with(|| {
 				let id = terminal_names.len();
 				terminal_names.push(t.name().to_owned());
-				terminal_trivia.push(t.is_trivia());
 				terminal_assertion.push(t.is_assertion());
 				terminal_assertion_adjacent.push(t.is_assertion_adjacent());
 				contextual_value.push(t.contextual_fallback().map(str::to_owned));
@@ -246,7 +243,6 @@ impl Compiler {
 		Self {
 			terminal_idx,
 			terminal_names,
-			terminal_trivia,
 			trivia_policy,
 			rule_idx,
 			rule_names,
@@ -771,7 +767,6 @@ impl Compiler {
 			conflict_cells,
 			follow_sets,
 			self.recovery_sets,
-			self.terminal_trivia,
 			self.rule_transparent,
 			lex_mode,
 			self.mode_count,

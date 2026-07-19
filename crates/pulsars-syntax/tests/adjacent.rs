@@ -20,6 +20,7 @@ pub enum AdjToken {
 	#[regex("[a-z]+")]
 	Word,
 	#[regex(r"[ \t]+")]
+	#[trivia]
 	Whitespace,
 	#[eof]
 	Eof,
@@ -76,10 +77,12 @@ fn s_plain() -> Rule {
 }
 
 fn table(root: fn() -> Rule) -> ParseTable {
-	Grammar::build((), |language| language.name("adj").root(root()).trivia(vec![ws()]))
-		.expect("fully defined")
-		.compile()
-		.expect("LL(1)")
+	Grammar::build((), |language| {
+		language.name("adj").root(root()).trivia(vec![ws()])
+	})
+	.expect("fully defined")
+	.compile()
+	.expect("LL(1)")
 }
 
 /// Map a lexed token kind to its builder terminal id by name, so the test is robust to
