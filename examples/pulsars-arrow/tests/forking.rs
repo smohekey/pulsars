@@ -42,9 +42,9 @@ fn shape_of(table: &ParseTable, source: &str) -> String {
 
 #[test]
 fn the_grammar_has_no_ll1_table() {
-	// The premise of this example, asserted rather than asserted-in-prose. `build.rs`
-	// calls `generate_forking`; plain `generate` would fail here, and if this grammar
-	// ever became LL(1) the example would stop testing what it claims to.
+	// The premise of this example, asserted rather than asserted-in-prose. If this
+	// grammar ever became LL(1) the example would stop testing what it claims to —
+	// and `generate` would no longer reject it, since it compiles conflicts.
 	//
 	// The grammar is rebuilt here rather than imported because a `Language` value lives
 	// in the build script — the crate itself only sees generated code.
@@ -91,12 +91,12 @@ fn the_grammar_has_no_ll1_table() {
 		.expect("the grammar is well-formed");
 
 	assert!(
-		grammar.compile().is_err(),
+		!grammar.is_ll1(),
 		"expected an LL(1) conflict on `(` — this example is pointless without one"
 	);
 	assert!(
 		grammar.compile_forking().is_ok(),
-		"the forking compiler must accept what the LL(1) one rejects"
+		"the forking compiler must accept what the LL(1) check rejects"
 	);
 }
 

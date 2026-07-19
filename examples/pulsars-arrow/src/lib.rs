@@ -1,4 +1,4 @@
-//! A deliberately non-LL(1) language, generated with `generate_forking`.
+//! A deliberately non-LL(1) language: one that needs the parser to fork.
 //!
 //! `(a)` and `(a) => b` are indistinguishable until the `=>`, so this grammar has no
 //! LL(1) table and exists to exercise the forking driver and its code-generation path.

@@ -440,3 +440,63 @@ fn forking_pda_disambiguates_by_running_both() {
 	assert_eq!(table.fork_parse([0]), None);
 	assert_eq!(table.fork_parse([0, 1, 2]), None);
 }
+
+#[test]
+fn is_ll1_reports_whether_the_grammar_forks() {
+	// `generate` compiles conflicts rather than rejecting them, so it no longer tells a
+	// grammar author whether their grammar stayed deterministic. `is_ll1` is that check,
+	// meant to live in a test for a grammar that is supposed to be LL(1).
+	fn ident() -> Terminal {
+		terminal("Ident", || named_regex("Ident", "[a-z]+"))
+	}
+	fn lparen() -> Terminal {
+		terminal("LParen", || named_token("LParen", "("))
+	}
+	fn rparen() -> Terminal {
+		terminal("RParen", || named_token("RParen", ")"))
+	}
+	fn arrow_tok() -> Terminal {
+		terminal("Arrow", || named_token("Arrow", "=>"))
+	}
+
+	// Distinct first tokens: one token of lookahead always decides.
+	let deterministic = Grammar::build((), |language| {
+		fn plain() -> Rule {
+			rule("plain", |_me| alt((&ident(), &lparen())))
+		}
+		language.name("d").root(plain())
+	})
+	.expect("valid grammar");
+	assert!(deterministic.is_ll1());
+
+	// `(a)` and `(a) => b` are identical until the `=>`, so `(` cannot be decided.
+	let ambiguous = Grammar::build((), |language| {
+		fn arrow() -> Rule {
+			rule("arrow", |_me| {
+				seq((&lparen(), &ident(), &rparen(), &arrow_tok(), &ident()))
+			})
+		}
+		fn paren() -> Rule {
+			rule("paren", |_me| seq((&lparen(), &ident(), &rparen())))
+		}
+		fn group() -> Rule {
+			rule("group", |_me| alt((&arrow(), &paren())))
+		}
+		language.name("a").root(group())
+	})
+	.expect("valid grammar");
+	assert!(!ambiguous.is_ll1());
+
+	// And the property that makes one entry point safe: when a grammar *is* LL(1),
+	// compiling with conflicts retained yields the same table as rejecting them — so
+	// routing `generate` through the forking compiler costs a deterministic grammar
+	// nothing.
+	assert_eq!(
+		deterministic.compile().expect("LL(1)").serialize(),
+		deterministic
+			.compile_forking()
+			.expect("compiles")
+			.serialize(),
+		"an LL(1) grammar must compile identically either way"
+	);
+}

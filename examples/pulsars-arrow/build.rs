@@ -1,5 +1,5 @@
 //! Build script for the **forking** example: a grammar that is deliberately *not*
-//! LL(1), generated with `generate_forking` rather than `generate`.
+//! LL(1), and relies on `generate` compiling conflicts rather than rejecting them.
 //!
 //! The conflict is the classic one, reduced to its bones:
 //!
@@ -9,8 +9,8 @@
 //! ```
 //!
 //! `(a)` and `(a) => b` are byte-identical until the `=>` arrives, or the input ends.
-//! One token of lookahead at `(` cannot choose, so no LL(1) table exists — `compile`
-//! rejects this grammar, and `tests/forking.rs` asserts that it does. The forking
+//! One token of lookahead at `(` cannot choose, so no LL(1) table exists — `is_ll1` is
+//! false here, and `tests/forking.rs` asserts that it is. The forking
 //! driver explores both readings in lockstep and keeps whichever survives.
 //!
 //! The extra twist is *where* the conflict sits: inside the Pratt rule's atom. The fork
@@ -100,11 +100,11 @@ fn main() {
 	let out_dir = env::var("OUT_DIR").expect("OUT_DIR is set by cargo");
 	let out = Path::new(&out_dir);
 
-	// `generate_forking`, not `generate`: the grammar has an LL(1) conflict by design,
-	// so it compiles only with conflicts allowed and parses only on the forking driver.
+	// The same `generate` the LL(1) examples call: it compiles conflicts rather than
+	// rejecting them, so a grammar that needs forking needs no special entry point.
 	let source = arrow_language()
-		.generate_forking()
-		.expect("the arrow grammar compiles with forking");
+		.generate()
+		.expect("the arrow grammar compiles");
 	fs::write(out.join("arrow.rs"), source).expect("write generated language");
 
 	let ast = arrow_language().generate_ast();

@@ -27,15 +27,16 @@ impl Language {
 	/// one grammar definition is the single source of truth for the lexer kinds,
 	/// the syntax kinds, the DFA, and the parse table. The generated code is
 	/// self-contained — it does not use `#[derive(TokenKind)]`.
+	///
+	/// Compiles via [`compile_forking`](Self::compile_forking), so a grammar that is
+	/// not LL(1) is generated the same way as one that is. That costs nothing when the
+	/// grammar *is* LL(1): the two compilers emit byte-identical tables in that case,
+	/// because retaining conflicts is a no-op when there are none, and the parser only
+	/// forks where a table cell holds more than one production.
+	///
+	/// It does mean an accidental ambiguity is generated rather than rejected. Use
+	/// [`is_ll1`](Self::is_ll1) in a test to assert a grammar stayed deterministic.
 	pub fn generate(&self) -> Result<String, LanguageError> {
-		self.generate_with(self.compile()?)
-	}
-
-	/// Like [`generate`](Self::generate), but compiles the table *allowing* LL(1)
-	/// conflicts (via [`compile_forking`](Self::compile_forking)) so the generated
-	/// language is parsed with the forking driver. Required for grammars that are
-	/// not LL(1) (e.g. JavaScript with arrow functions).
-	pub fn generate_forking(&self) -> Result<String, LanguageError> {
 		self.generate_with(self.compile_forking()?)
 	}
 

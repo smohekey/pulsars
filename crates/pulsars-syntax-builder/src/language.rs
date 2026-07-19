@@ -105,6 +105,21 @@ impl Language {
 	pub fn compile_forking(&self) -> Result<ParseTable, LanguageError> {
 		compile_forking(&self.terminals, &self.rules, self.trivia_policy)
 	}
+
+	/// Whether the grammar is LL(1) — i.e. one token of lookahead always picks a single
+	/// production, so the parser never forks.
+	///
+	/// [`generate`](Self::generate) does not require this: it compiles conflicts rather
+	/// than rejecting them, and emits an identical table either way when there are none.
+	/// This is the deliberate assertion for a grammar that is *meant* to stay
+	/// deterministic — put it in a test and an accidental ambiguity fails loudly instead
+	/// of silently costing forks at parse time.
+	///
+	/// `false` for a grammar with an LL(1) conflict, and also for one that does not
+	/// compile at all; [`compile`](Self::compile) reports which.
+	pub fn is_ll1(&self) -> bool {
+		self.compile().is_ok()
+	}
 }
 
 /// Walk the grammar from `root`, collecting reachable terminals (deduped by
