@@ -113,7 +113,8 @@ impl Language {
 	/// than rejecting them, and emits an identical table either way when there are none.
 	/// This is the deliberate assertion for a grammar that is *meant* to stay
 	/// deterministic — put it in a test and an accidental ambiguity fails loudly instead
-	/// of silently costing forks at parse time.
+	/// of silently costing forks at parse time. To enforce it at generation time
+	/// instead, build with [`generate_strict`](Self::generate_strict).
 	///
 	/// `false` for a grammar with an LL(1) conflict, and also for one that does not
 	/// compile at all; [`compile`](Self::compile) reports which.

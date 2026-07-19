@@ -500,3 +500,67 @@ fn is_ll1_reports_whether_the_grammar_forks() {
 		"an LL(1) grammar must compile identically either way"
 	);
 }
+
+#[test]
+fn generate_strict_rejects_a_grammar_that_forks() {
+	// The opt-in for a language that is meant to stay deterministic: same output as
+	// `generate` whenever it succeeds, but an LL(1) conflict is an error rather than
+	// something the parser silently absorbs at runtime.
+	fn ident() -> Terminal {
+		terminal("Ident", || named_regex("Ident", "[a-z]+"))
+	}
+	fn lparen() -> Terminal {
+		terminal("LParen", || named_token("LParen", "("))
+	}
+	fn rparen() -> Terminal {
+		terminal("RParen", || named_token("RParen", ")"))
+	}
+	fn arrow_tok() -> Terminal {
+		terminal("Arrow", || named_token("Arrow", "=>"))
+	}
+
+	let deterministic = Grammar::build((), |language| {
+		fn plain() -> Rule {
+			rule("plain", |_me| alt((&ident(), &lparen())))
+		}
+		language.name("d").root(plain())
+	})
+	.expect("valid grammar");
+
+	// Succeeding strictly must emit exactly what the permissive path emits.
+	assert_eq!(
+		deterministic.generate_strict().expect("LL(1)"),
+		deterministic.generate().expect("compiles"),
+		"strict and permissive generation must agree on an LL(1) grammar"
+	);
+
+	let ambiguous = Grammar::build((), |language| {
+		fn arrow() -> Rule {
+			rule("arrow", |_me| {
+				seq((&lparen(), &ident(), &rparen(), &arrow_tok(), &ident()))
+			})
+		}
+		fn paren() -> Rule {
+			rule("paren", |_me| seq((&lparen(), &ident(), &rparen())))
+		}
+		fn group() -> Rule {
+			rule("group", |_me| alt((&arrow(), &paren())))
+		}
+		language.name("a").root(group())
+	})
+	.expect("valid grammar");
+
+	assert!(
+		ambiguous.generate().is_ok(),
+		"the permissive path accepts it"
+	);
+	let message = match ambiguous.generate_strict() {
+		Err(error) => error.to_string(),
+		Ok(_) => panic!("generate_strict must reject a grammar that forks"),
+	};
+	// The error names the conflict, rather than merely saying "not LL(1)".
+	assert!(
+		message.to_lowercase().contains("conflict") || message.contains("LParen"),
+		"the error should identify what collides: {message}"
+	);
+}

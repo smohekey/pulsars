@@ -35,9 +35,22 @@ impl Language {
 	/// forks where a table cell holds more than one production.
 	///
 	/// It does mean an accidental ambiguity is generated rather than rejected. Use
-	/// [`is_ll1`](Self::is_ll1) in a test to assert a grammar stayed deterministic.
+	/// [`generate_strict`](Self::generate_strict) to fail instead, or
+	/// [`is_ll1`](Self::is_ll1) to assert it in a test.
 	pub fn generate(&self) -> Result<String, LanguageError> {
 		self.generate_with(self.compile_forking()?)
+	}
+
+	/// Like [`generate`](Self::generate), but **fails** when the grammar is not LL(1),
+	/// for a language that is meant to stay deterministic.
+	///
+	/// The generated code is identical whenever this succeeds — an LL(1) grammar
+	/// compiles to the same table either way — so the only difference is the rejection.
+	/// The error is the specific conflict from [`compile`](Self::compile) (which
+	/// productions collide, on which token), not a bare "not LL(1)": the point of
+	/// opting into strictness is to be told what broke it.
+	pub fn generate_strict(&self) -> Result<String, LanguageError> {
+		self.generate_with(self.compile()?)
 	}
 
 	fn generate_with(&self, table: ParseTable) -> Result<String, LanguageError> {
