@@ -11,9 +11,7 @@ use crate::{Cache, Language, Node, TokenKind};
 /// Strip every trivia token from `root`, returning a canonical trivia-free tree.
 ///
 /// Trivia is classified by [`TokenKind::is_trivia`], which the builder generates from the
-/// grammar's trivia terminals — so this needs no [`ParseTable`](crate::ParseTable). A language
-/// whose grammar is chosen or loaded at runtime, and so cannot classify trivia from a method
-/// fixed per type, should call [`strip_trivia_with`] instead and thread its own predicate.
+/// grammar's trivia terminals — so this needs no [`ParseTable`](crate::ParseTable).
 ///
 /// The transform is non-destructive: `root` is untouched and the result shares no allocation
 /// with it (widths and children change all the way up the spine).
@@ -35,26 +33,21 @@ pub fn strip_trivia<L>(root: &Node<L>) -> Node<L>
 where
 	L: Language,
 {
-	strip_trivia_with(root, &mut Cache::new(), |kind| kind.is_trivia())
+	strip_trivia_in(root, &mut Cache::new())
 }
 
-/// [`strip_trivia`] with both knobs exposed: an explicit trivia predicate, and a caller-owned
-/// [`Cache`] to intern the result into.
+/// [`strip_trivia`] into a caller-owned [`Cache`].
 ///
-/// Sharing one `Cache` across several strips is the point of the parameter — identical stripped
-/// subtrees then come back [`ptr_eq`](Node::ptr_eq), so a consumer memoizing on subtree identity
-/// gets that for free rather than by deep comparison.
-pub fn strip_trivia_with<L>(
-	root: &Node<L>,
-	cache: &mut Cache<L>,
-	is_trivia: impl Fn(L::TokenKind) -> bool,
-) -> Node<L>
+/// Sharing one `Cache` across several strips is the point: identical stripped subtrees then
+/// come back [`ptr_eq`](Node::ptr_eq), so a consumer memoizing on subtree identity gets that
+/// for free rather than by deep comparison.
+pub fn strip_trivia_in<L>(root: &Node<L>, cache: &mut Cache<L>) -> Node<L>
 where
 	L: Language,
 {
 	// A root that is itself trivia (an all-trivia input) has nowhere to be dropped to — there is
 	// no empty `Node` — so it survives. Only children are ever filtered.
-	strip(root, cache, &is_trivia).unwrap_or_else(|| root.clone())
+	strip(root, cache, &|kind: L::TokenKind| kind.is_trivia()).unwrap_or_else(|| root.clone())
 }
 
 /// Rebuild `node` without its trivia, or `None` if the node *is* trivia and should be dropped.

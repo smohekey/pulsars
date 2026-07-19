@@ -35,7 +35,7 @@ pub use self::{
 	pratt::{LedForm, PrattAtom, PrattLed, PrattPrefix, PrattSpec},
 	serialize::{deserialize_tree, serialize_tree, SerializeError},
 	source::Source,
-	strip::{strip_trivia, strip_trivia_with},
+	strip::{strip_trivia, strip_trivia_in},
 	symbol::Symbol,
 	syntax::Syntax,
 	syntax_kind::SyntaxKind,

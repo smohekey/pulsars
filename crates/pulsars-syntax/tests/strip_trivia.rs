@@ -13,7 +13,7 @@
 //! `different_tokens_serialize_differently` is the guard that the ids really do discriminate.
 
 use pulsars_syntax::{
-	serialize_tree, strip_trivia, strip_trivia_with, Cache, Language, Node, ParseTable, SyntaxKind,
+	serialize_tree, strip_trivia, strip_trivia_in, Cache, Language, Node, ParseTable, SyntaxKind,
 	SyntaxTree, TokenKind,
 };
 use pulsars_syntax_builder::{
@@ -232,35 +232,19 @@ fn stripping_is_idempotent_and_non_destructive() {
 
 #[test]
 fn a_shared_cache_makes_canonical_trees_pointer_equal() {
-	// The reason `strip_trivia_with` takes a cache: a consumer memoizing on subtree identity
+	// The reason `strip_trivia_in` takes a cache: a consumer memoizing on subtree identity
 	// gets `ptr_eq` rather than a deep compare.
 	let table = calc_table();
 	let mut cache = Cache::new();
 
-	let sparse = strip_trivia_with(build(&table, "1 + 2").root(), &mut cache, |k| k.is_trivia());
-	let dense = strip_trivia_with(build(&table, "1+2").root(), &mut cache, |k| k.is_trivia());
+	let sparse = strip_trivia_in(build(&table, "1 + 2").root(), &mut cache);
+	let dense = strip_trivia_in(build(&table, "1+2").root(), &mut cache);
 
 	assert!(
 		sparse.ptr_eq(&dense),
 		"identical canonical trees interned in one cache should share an allocation"
 	);
 }
-
-#[test]
-fn an_explicit_predicate_overrides_the_token_kind_default() {
-	// The escape hatch for a language that resolves trivia at runtime rather than from a
-	// generated `is_trivia`. Here it strips the `+` tokens, which are not trivia at all.
-	let table = calc_table();
-	let tree = build(&table, "1 + 2");
-
-	let stripped = strip_trivia_with(tree.root(), &mut Cache::new(), |kind| {
-		matches!(kind, CalcToken::Plus)
-	});
-
-	assert_eq!(tokens(&stripped), ["1", " ", " ", "2"]);
-}
-
-// ── Feature 2: the memoized structural hash ──────────────────────────────────
 
 #[test]
 fn structural_hash_tracks_structure_not_provenance() {
