@@ -563,10 +563,10 @@ impl<L: Language> Fork<L> {
 	where
 		FromKind: Fn(L::TokenKind) -> usize,
 	{
-		if let Some((id, start, end, m)) = self.pending {
-			if m == needed {
-				return Ok((id, start, end));
-			}
+		if let Some((id, start, end, m)) = self.pending
+			&& m == needed
+		{
+			return Ok((id, start, end));
 		}
 		// (Re)lex in `needed` unless the lexer is already mid-lexing this lookahead in that mode.
 		if self.pending.is_some() || self.look_mode != Some(needed) {
@@ -785,6 +785,10 @@ where
 	// until it parks (needs a byte), accepts, dies, or forks. On consuming a token it checks the
 	// `seen` set: if another reading already reached this exact `(stack, pos)` config, this one is
 	// **merged** away (returns `Dead`) — the GSS-backed dedup that keeps the fork count bounded.
+	// Ten parameters is the GSS scheduler's working state threaded explicitly. Bundling it
+	// into one struct would force a single `&mut` borrow across the whole call, which the
+	// body relies on splitting (it mutates `seen`, `pops` and `gss` in overlapping scopes).
+	#[allow(clippy::too_many_arguments)]
 	fn step_fork<L, FromKind>(
 		fork: &mut Fork<L>,
 		gss: &mut StackGss,
@@ -1501,10 +1505,10 @@ where
 		while let Some(Ranked(mut fork)) = work.pop() {
 			// Lazy deletion: a strictly higher-priority reading may have re-claimed this fork's config
 			// after it was queued (see [`claim`]); the stale, lower-priority entry is skipped here.
-			if let Some(best) = seen.get(&(fork.stack, fork.pos)) {
-				if *best < fork.rank {
-					continue;
-				}
+			if let Some(best) = seen.get(&(fork.stack, fork.pos))
+				&& *best < fork.rank
+			{
+				continue;
 			}
 			match step_fork(
 				&mut fork, &mut gss, &mut seen, &mut edge_state, &mut pops, &mut call_base, table,
@@ -1561,10 +1565,10 @@ where
 		// No live reading. Remember the furthest-progress casualty across *all* rounds as the
 		// terminal-drain seed (the per-round `casualties` is taken each round, so the running best
 		// would otherwise be lost). The first casualty is the highest-priority one at `casualty_pos`.
-		if let Some(best) = casualties.first() {
-			if fallback.as_ref().map_or(true, |f| best.pos >= f.pos) {
-				fallback = Some(best.clone());
-			}
+		if let Some(best) = casualties.first()
+			&& fallback.as_ref().is_none_or(|f| best.pos >= f.pos)
+		{
+			fallback = Some(best.clone());
 		}
 		// No casualty to recover, or the recovery budget is spent: rather than give up (a `None` that
 		// drops everything past the failure to a 1-token stub — a lossless-guarantee violation), do a

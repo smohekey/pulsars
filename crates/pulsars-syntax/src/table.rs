@@ -204,10 +204,10 @@ enum Frame {
 	Close(usize),
 }
 
-/// One thread of the forking parser: its own explicit stack + mode stack + output
-/// + input position. Forking is `clone()` — all plain data, which is exactly why
-/// the table-driven forker needs no continuation capture (the explicit stack
-/// stands in for the native call stack).
+/// One thread of the forking parser: its own explicit stack, mode stack, output, and
+/// input position. Forking is `clone()` — all plain data, which is exactly why the
+/// table-driven forker needs no continuation capture (the explicit stack stands in for
+/// the native call stack).
 #[derive(Clone)]
 struct ForkThread {
 	stack: Vec<Frame>,

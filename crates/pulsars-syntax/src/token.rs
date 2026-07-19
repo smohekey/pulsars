@@ -54,6 +54,12 @@ where
 	pub fn len(&self) -> usize {
 		self.0.slice.len()
 	}
+
+	/// Whether the token's text is empty — true only for a zero-width token (an
+	/// assertion), since every lexed token carries at least one byte.
+	pub fn is_empty(&self) -> bool {
+		self.0.slice.is_empty()
+	}
 }
 
 impl<L> Clone for Token<L>

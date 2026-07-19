@@ -59,6 +59,15 @@ where
 	syntax: HashMap<NoHash<Syntax<L>>, (), FxBuildHasher>,
 }
 
+impl<L> Default for Cache<L>
+where
+	L: Language + ?Sized,
+{
+	fn default() -> Self {
+		Self::new()
+	}
+}
+
 impl<L> Cache<L>
 where
 	L: Language + ?Sized,

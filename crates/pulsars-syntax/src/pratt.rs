@@ -125,7 +125,7 @@ impl PrattSpec {
 			.iter()
 			.filter(|op| op.terminal == t && op.left_bp >= min_bp)
 			.collect();
-		candidates.sort_by(|a, b| b.left_bp.cmp(&a.left_bp));
+		candidates.sort_by_key(|op| ::core::cmp::Reverse(op.left_bp));
 		candidates
 	}
 }

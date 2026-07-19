@@ -13,10 +13,7 @@ impl<L> Syntax<L>
 where
 	L: Language + ?Sized,
 {
-	pub fn new(
-		kind: L::SyntaxKind,
-		children: impl Iterator<Item = Node<L>> + ExactSizeIterator,
-	) -> Self {
+	pub fn new(kind: L::SyntaxKind, children: impl ExactSizeIterator<Item = Node<L>>) -> Self {
 		// Collect first: computing the width by folding consumes the iterator, so
 		// building the slice from it afterwards would yield a childless node.
 		let children: Vec<Node<L>> = children.collect();
@@ -27,7 +24,7 @@ where
 
 		Self(SliceWithHeader::new(
 			SyntaxHeader { kind, width, hash },
-			children.into_iter(),
+			children,
 		))
 	}
 

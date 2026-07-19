@@ -65,10 +65,10 @@ impl EventLog {
 		let mut out = Vec::with_capacity(self.len.saturating_sub(base.len));
 		let mut node = &self.tail;
 		while let Some(n) = node {
-			if let Some(b) = &base.tail {
-				if Rc::ptr_eq(n, b) {
-					break;
-				}
+			if let Some(b) = &base.tail
+				&& Rc::ptr_eq(n, b)
+			{
+				break;
 			}
 			out.push(n.event.clone());
 			node = &n.parent;
