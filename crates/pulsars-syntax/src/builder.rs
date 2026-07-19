@@ -363,6 +363,13 @@ where
 			}
 			None => {}
 		}
+
+		// The placed trivia is now in the tree, so the pending run starts after it. Without
+		// this, a `peek` in a different mode rewinds to `pending_start` and re-lexes what
+		// was just placed, emitting it twice — a rule closing immediately before a token
+		// from another mode turned `a ;` into `a  ;`. Re-lexing the *remainder* in the new
+		// mode is correct and still wanted; re-lexing the placed part is not.
+		self.pending_start = self.offset;
 	}
 
 	/// Split the leading token at its first line break: the break and everything before it

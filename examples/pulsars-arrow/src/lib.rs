@@ -51,3 +51,14 @@ pub mod contextual {
 pub mod mini_seq {
 	include!(concat!(env!("OUT_DIR"), "/mini_seq.rs"));
 }
+
+/// A rule pinned to its own lexer mode, closing immediately before a token from another
+/// mode — the case where trailing-trivia placement and mode re-lexing interact.
+pub mod mode_switch {
+	pub mod trailing {
+		include!(concat!(env!("OUT_DIR"), "/mode_switch_trailing.rs"));
+	}
+	pub mod split {
+		include!(concat!(env!("OUT_DIR"), "/mode_switch_split.rs"));
+	}
+}

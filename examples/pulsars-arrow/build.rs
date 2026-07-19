@@ -215,6 +215,41 @@ fn mini_sequence() -> Language {
 	.expect("the mini grammar is well-formed")
 }
 
+/// `doc = pinned ";"` where `pinned` is pinned to its own lexer mode: the rule closes
+/// immediately before a token lexed in a *different* mode. Under a policy that places
+/// trailing trivia, the close has to decide the split before the next token's mode is
+/// known, which is the case that can re-lex a run and emit it twice.
+fn mode_switch(policy: TriviaPolicy) -> Language {
+	Grammar::build((), |language| {
+		fn word() -> Terminal {
+			terminal("Word", || {
+				named_regex("Word", "[a-z]+").in_modes(["default", "inner"])
+			})
+		}
+		fn semi() -> Terminal {
+			// Default mode only, so the token after `pinned` closes needs a mode change.
+			terminal("Semi", || named_token("Semi", ";").in_modes(["default"]))
+		}
+		fn pinned() -> Rule {
+			let rule = rule("pinned", |_me| seq((&word(),)));
+			rule.in_mode("inner");
+			rule
+		}
+		fn doc() -> Rule {
+			rule("doc", |_me| seq((&pinned(), &semi())))
+		}
+		language
+			.name("modeswitch")
+			.root(doc())
+			.trivia_policy(policy)
+			.trivia(vec![terminal("Ws", || {
+				// Newlines included, so the split policy has a break to divide on.
+				trivia_regex("Ws", r"[ \t\r\n]+").in_modes(["default", "inner"])
+			})])
+	})
+	.expect("the mode-switch grammar is well-formed")
+}
+
 fn main() {
 	let out_dir = env::var("OUT_DIR").expect("OUT_DIR is set by cargo");
 	let out = Path::new(&out_dir);
@@ -266,6 +301,18 @@ fn main() {
 		(adjacency(false), "adjacency_plain"),
 		(contextual_keyword(), "contextual"),
 		(mini_sequence(), "mini_seq"),
+		(
+			mode_switch(TriviaPolicy::Trailing {
+				split_at_newline: false,
+			}),
+			"mode_switch_trailing",
+		),
+		(
+			mode_switch(TriviaPolicy::Trailing {
+				split_at_newline: true,
+			}),
+			"mode_switch_split",
+		),
 	] {
 		let source = language.generate().expect("LL(1)");
 		fs::write(out.join(format!("{stem}.rs")), source).expect("write generated language");

@@ -32,7 +32,7 @@ fn check(name: &str, source: &str, expected: &str) {
 
 #[test]
 fn the_generated_language_is_unchanged() {
-	check("arithmetic.rs", LANGUAGE, "237e5a256304585d");
+	check("arithmetic.rs", LANGUAGE, "62204814524fc8d0");
 }
 
 #[test]

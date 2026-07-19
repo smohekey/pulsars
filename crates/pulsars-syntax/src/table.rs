@@ -554,7 +554,11 @@ pub enum DeserializeError {
 //                              u64 prod_count, u64 prod indices…)
 
 const MAGIC: &[u8; 4] = b"LL1T";
-const VERSION: u8 = 13;
+/// Bumped whenever the layout below changes. 14 dropped the `terminal_trivia` array
+/// (trivia is a property of the token kind now, not the table) and re-encoded the
+/// trivia-policy tag as direction + splitting modifier. A v13 blob has a different layout
+/// from this byte on, so it must be rejected rather than misread.
+const VERSION: u8 = 14;
 
 struct Writer {
 	buf: Vec<u8>,
