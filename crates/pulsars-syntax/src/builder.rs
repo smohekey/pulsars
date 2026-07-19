@@ -1,8 +1,8 @@
 use std::rc::Rc;
 
 use crate::{
-	Cache, Event, Language, Node, ParseDriver, ParseTable, Source, Syntax, SyntaxKind, SyntaxTree,
-	Token, TokenKind, TokenReader,
+	Cache, Event, Language, Node, ParseTable, Source, Syntax, SyntaxKind, SyntaxTree, Token,
+	TokenKind, TokenReader,
 };
 
 /// Lookahead id meaning "end of input" (matches the table's EOF sentinel).
@@ -94,7 +94,7 @@ impl Drop for EventLog {
 	}
 }
 
-/// A [`ParseDriver`] that lexes on demand and builds an interned green tree in
+/// Lexes on demand and builds an interned green tree in
 /// one pass.
 ///
 /// Lexing is *lazy*: the next significant token (with its leading trivia) is
@@ -109,9 +109,6 @@ where
 {
 	table: &'t ParseTable,
 	reader: TokenReader<'src, L>,
-	/// Raw source bytes, for scanning leading trivia when evaluating
-	/// `[no LineTerminator here]` assertions.
-	src: &'src [u8],
 	cache: Cache<L>,
 	token_id: FromKind,
 	rule_kind: ToKind,
@@ -147,7 +144,6 @@ where
 		Self {
 			table,
 			reader: TokenReader::new(source),
-			src: source.value(),
 			cache: Cache::new(),
 			token_id,
 			rule_kind,
@@ -254,7 +250,7 @@ where
 	}
 }
 
-impl<L, FromKind, ToKind> ParseDriver for LexDriver<'_, '_, L, FromKind, ToKind>
+impl<L, FromKind, ToKind> LexDriver<'_, '_, L, FromKind, ToKind>
 where
 	L: Language,
 	FromKind: Fn(L::TokenKind) -> usize,
@@ -266,20 +262,6 @@ where
 			Some(token) => (self.token_id)(token.kind()),
 			None => EOF,
 		}
-	}
-
-	fn newline_before(&mut self, mode: usize) -> bool {
-		self.ensure_lexed(mode);
-		// Leading trivia occupies `[pending_start, pending_start + Σ lens)`.
-		let end = self.pending_start + self.leading.iter().map(Token::len).sum::<usize>();
-		let slice = &self.src[self.pending_start..end];
-		// ECMAScript LineTerminators (§12.3): LF, CR, and the LINE/PARAGRAPH SEPARATORs
-		// U+2028 (E2 80 A8) / U+2029 (E2 80 A9). The latter are whitespace trivia, so they
-		// must also count as line breaks for `[no LineTerminator here]` (ASI).
-		slice.iter().any(|&b| b == b'\n' || b == b'\r')
-			|| slice
-				.windows(3)
-				.any(|w| w == [0xE2, 0x80, 0xA8] || w == [0xE2, 0x80, 0xA9])
 	}
 
 	fn open(&mut self, rule: usize) {

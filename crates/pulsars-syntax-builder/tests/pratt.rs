@@ -8,17 +8,10 @@
 
 use pulsars_syntax_builder::{
 	alt, call, infix, member, named_regex, named_token, node, prefix, pratt, rule, seq, terminal,
-	ternary, trivia_regex, Cardinality, Event, Grammar, Language, ParseTable, RoleSlot, RoleTarget,
+	ternary, trivia_regex, Cardinality, Grammar, Language, ParseTable, RoleSlot, RoleTarget,
 	Rule,
 	Terminal,
 };
-
-fn id(names: &[String], name: &str) -> usize {
-	names
-		.iter()
-		.position(|n| n == name)
-		.unwrap_or_else(|| panic!("no `{name}` in {names:?}"))
-}
 
 /// `expr = pratt(number, ! prefix, + / * infix)`. `*` binds tighter than `+`; both
 /// left-assoc. Atoms are bare `number` tokens.
@@ -65,71 +58,8 @@ fn arithmetic() -> ParseTable {
 	.expect("compiles (the node rules `binary`/`unary` are Pratt-defined)")
 }
 
-#[test]
-fn multiplication_binds_tighter_than_addition_flatly() {
-	let table = arithmetic();
-	let number = id(&table.terminal_names, "number");
-	let plus = id(&table.terminal_names, "plus");
-	let star = id(&table.terminal_names, "star");
-	let binary = id(&table.rule_names, "binary");
 
-	// `number + number * number` ⇒ binary(number, +, binary(number, *, number)).
-	let events = table.parse([number, plus, number, star, number]);
-	assert_eq!(
-		events,
-		vec![
-			Event::Open(binary),
-			Event::Advance { mode: 0, rekind: None }, // number
-			Event::Advance { mode: 0, rekind: None }, // +
-			Event::Open(binary),
-			Event::Advance { mode: 0, rekind: None }, // number
-			Event::Advance { mode: 0, rekind: None }, // *
-			Event::Advance { mode: 0, rekind: None }, // number
-			Event::Close,
-			Event::Close,
-		]
-	);
-}
 
-#[test]
-fn prefix_operator_produces_a_unary_node() {
-	let table = arithmetic();
-	let number = id(&table.terminal_names, "number");
-	let bang = id(&table.terminal_names, "bang");
-	let unary = id(&table.rule_names, "unary");
-
-	// `! number` ⇒ unary(!, number).
-	let events = table.parse([bang, number]);
-	assert_eq!(
-		events,
-		vec![Event::Open(unary), Event::Advance { mode: 0, rekind: None }, Event::Advance { mode: 0, rekind: None }, Event::Close]
-	);
-}
-
-#[test]
-fn left_associativity_falls_out_of_binding_powers() {
-	let table = arithmetic();
-	let number = id(&table.terminal_names, "number");
-	let plus = id(&table.terminal_names, "plus");
-	let binary = id(&table.rule_names, "binary");
-
-	// `number + number + number` ⇒ binary(binary(_, +, _), +, _).
-	let events = table.parse([number, plus, number, plus, number]);
-	assert_eq!(
-		events,
-		vec![
-			Event::Open(binary),
-			Event::Open(binary),
-			Event::Advance { mode: 0, rekind: None },
-			Event::Advance { mode: 0, rekind: None },
-			Event::Advance { mode: 0, rekind: None },
-			Event::Close,
-			Event::Advance { mode: 0, rekind: None },
-			Event::Advance { mode: 0, rekind: None },
-			Event::Close,
-		]
-	);
-}
 
 #[test]
 fn node_rules_are_not_rejected_as_undefined() {

@@ -14,7 +14,7 @@
 
 use pulsars_syntax::{
 	serialize_tree, strip_trivia, strip_trivia_in, Cache, Language, Node, ParseTable, SyntaxKind,
-	SyntaxTree, TokenKind,
+	SyntaxTree,
 };
 use pulsars_syntax_builder::{
 	named_regex, named_token, repeat, rule, seq, terminal, trivia_regex, Grammar, Rule, Terminal,
