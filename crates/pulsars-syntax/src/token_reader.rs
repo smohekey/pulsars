@@ -41,14 +41,14 @@ where
 	}
 
 	/// Lex the next token in lexer `mode` (0 is the default mode), interning it
-	/// into `cache` as a green [`Token`] leaf (returned with its structural hash).
+	/// into `cache` as a green [`Token`] leaf.
 	/// The leaf owns its text, so the result is lifetime-free and identical tokens
 	/// share one `Arc` — the substrate incremental re-lexing diffs against.
 	pub fn next_in_mode(
 		&mut self,
 		mode: usize,
 		cache: &mut Cache<L>,
-	) -> Result<Option<(u64, Token<L>)>, MatchError> {
+	) -> Result<Option<Token<L>>, MatchError> {
 		let bytes = self.bytes;
 		let start = self.offset;
 
@@ -142,7 +142,7 @@ where
 	}
 
 	/// Lex the next token in the default mode.
-	pub fn next(&mut self, cache: &mut Cache<L>) -> Result<Option<(u64, Token<L>)>, MatchError> {
+	pub fn next(&mut self, cache: &mut Cache<L>) -> Result<Option<Token<L>>, MatchError> {
 		self.next_in_mode(0, cache)
 	}
 }

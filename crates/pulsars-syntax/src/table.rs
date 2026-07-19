@@ -1072,6 +1072,11 @@ pub enum DeserializeError {
 	/// A string field contained invalid UTF-8.
 	#[error("string field is not valid UTF-8")]
 	InvalidUtf8,
+	/// An id in the blob maps to no kind in this language — the data was written for a
+	/// different language, or is corrupt. Reported rather than decoded as an error node, so
+	/// a foreign blob fails loudly instead of yielding a plausible-looking tree of garbage.
+	#[error("no kind for {field} {value} in this language")]
+	UnknownId { field: &'static str, value: usize },
 	/// The magic bytes did not match `"LL1T"`.
 	#[error("magic bytes do not match \"LL1T\"")]
 	BadMagic,

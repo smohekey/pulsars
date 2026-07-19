@@ -16,7 +16,7 @@ pub(crate) use self::{
 	variant_kind::{get_variant_kind, VariantKind},
 };
 
-#[proc_macro_derive(TokenKind, attributes(language, regex, literal, error, eof))]
+#[proc_macro_derive(TokenKind, attributes(language, regex, literal, error, eof, trivia, terminal_id))]
 pub fn token_kind(input: TokenStream) -> TokenStream {
 	match token_kind::derive_token_kind(input.into()) {
 		Ok(tokens) => tokens,

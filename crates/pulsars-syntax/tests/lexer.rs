@@ -54,7 +54,7 @@ fn lex(input: &str) -> Vec<(CalcToken, String)> {
 	let mut cache = Cache::new();
 
 	let mut out = Vec::new();
-	while let Some((_, token)) = reader.next(&mut cache).expect("lexing should not error") {
+	while let Some(token) = reader.next(&mut cache).expect("lexing should not error") {
 		out.push((token.kind(), token.value().to_owned()));
 	}
 	out

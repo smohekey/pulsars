@@ -8,7 +8,7 @@ use regex_automata::{
 	nfa::thompson,
 	util::syntax,
 };
-use syn::{parse2, Error, Fields, Ident, ItemEnum, Path, Result};
+use syn::{parse2, Error, Fields, Ident, ItemEnum, LitInt, Path, Result};
 
 use crate::{get_variant_kind, VariantKind};
 
@@ -20,12 +20,37 @@ pub fn derive_token_kind(input: TokenStream) -> Result<TokenStream> {
 	let mut error_variant: Option<Ident> = None;
 	let mut mode_map = BTreeMap::<Ident, Vec<VariantKind>>::new();
 	let mut name_arms: Vec<TokenStream> = Vec::new();
+	let mut trivia_arms: Vec<TokenStream> = Vec::new();
+	let mut terminal_id_arms: Vec<TokenStream> = Vec::new();
+	let mut from_terminal_id_arms: Vec<TokenStream> = Vec::new();
 	let language = get_language(&item)?;
 
 	for variant in item.variants.iter() {
 		let variant_ident = &variant.ident;
 		let variant_name = variant_ident.to_string();
 		name_arms.push(quote! { Self::#variant_ident => #variant_name });
+
+		if variant
+			.attrs
+			.iter()
+			.any(|attr| attr.path().is_ident("trivia"))
+		{
+			trivia_arms.push(quote! { Self::#variant_ident => true });
+		}
+
+		// `#[terminal_id(N)]` — the parse-table terminal id this kind corresponds to.
+		// Ids are assigned when the grammar is compiled, so the derive cannot infer them;
+		// a hand-written language that wants to serialize must state them, and one that
+		// doesn't simply omits them and falls through to the `None` trait default.
+		if let Some(attr) = variant
+			.attrs
+			.iter()
+			.find(|attr| attr.path().is_ident("terminal_id"))
+		{
+			let id: LitInt = attr.parse_args()?;
+			terminal_id_arms.push(quote! { Self::#variant_ident => #id });
+			from_terminal_id_arms.push(quote! { #id => Self::#variant_ident });
+		}
 
 		match variant.fields {
 			Fields::Unit => {
@@ -116,6 +141,42 @@ pub fn derive_token_kind(input: TokenStream) -> Result<TokenStream> {
 	let error_variant =
 		error_variant.ok_or_else(|| Error::new_spanned(&item, "an `#[error]` variant is required"))?;
 
+	// Override `is_trivia` only when some variant is marked `#[trivia]`; otherwise the
+	// trait default (false) stands.
+	let is_trivia_fn = if trivia_arms.is_empty() {
+		quote! {}
+	} else {
+		quote! {
+			fn is_trivia(&self) -> bool {
+				match self {
+					#(#trivia_arms,)*
+					_ => false,
+				}
+			}
+		}
+	};
+
+	// Both directions of the id map, emitted only when some variant declares an id.
+	let terminal_id_fns = if terminal_id_arms.is_empty() {
+		quote! {}
+	} else {
+		quote! {
+			fn terminal_id(&self) -> ::core::option::Option<usize> {
+				::core::option::Option::Some(match self {
+					#(#terminal_id_arms,)*
+					_ => return ::core::option::Option::None,
+				})
+			}
+
+			fn from_terminal_id(id: usize) -> ::core::option::Option<Self> {
+				::core::option::Option::Some(match id {
+					#(#from_terminal_id_arms,)*
+					_ => return ::core::option::Option::None,
+				})
+			}
+		}
+	};
+
 	Ok(quote! {
 		#(#mode_structs)*
 
@@ -136,6 +197,10 @@ pub fn derive_token_kind(input: TokenStream) -> Result<TokenStream> {
 					#(#name_arms,)*
 				}
 			}
+
+			#is_trivia_fn
+
+			#terminal_id_fns
 		}
 	})
 }

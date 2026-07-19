@@ -318,7 +318,7 @@ fn byte_lexer_matches_the_token_reader() {
 		let mut reader = TokenReader::<Mini>::new(&source);
 		let mut cache = Cache::<Mini>::new();
 		let mut ids = Vec::new();
-		while let Ok(Some((_, tok))) = reader.next_in_mode(0, &mut cache) {
+		while let Ok(Some(tok)) = reader.next_in_mode(0, &mut cache) {
 			let id = token_id(tok.kind());
 			if !table.is_trivia(id) {
 				ids.push(id);

@@ -115,14 +115,14 @@ where
 	cache: Cache<L>,
 	token_id: FromKind,
 	rule_kind: ToKind,
-	children: Vec<(u64, Node<L>)>,
+	children: Vec<Node<L>>,
 	nodes: Vec<(usize, L::SyntaxKind)>,
 	diagnostics: Vec<Diagnostic>,
 	offset: usize,
 	/// Leading trivia for the pending significant token (lexed on demand).
-	leading: Vec<(u64, Token<L>)>,
+	leading: Vec<Token<L>>,
 	/// The pending significant token (`None` once input is exhausted).
-	lookahead: Option<(u64, Token<L>)>,
+	lookahead: Option<Token<L>>,
 	/// Whether `leading`/`lookahead` are current, or need (re)lexing.
 	lexed: bool,
 	/// Byte offset where the pending token starts, so we can rewind and re-lex
@@ -180,11 +180,11 @@ where
 		let lookahead = loop {
 			let next = self.reader.next_in_mode(mode, &mut self.cache);
 			match next {
-				Ok(Some((hash, token))) => {
+				Ok(Some(token)) => {
 					if self.table.is_trivia((self.token_id)(token.kind())) {
-						trivia.push((hash, token));
+						trivia.push(token);
 					} else {
-						break Some((hash, token));
+						break Some(token);
 					}
 				}
 				// End of input, or a lexer hard-stop (DFA quit): treat as EOF.
@@ -197,18 +197,18 @@ where
 		self.lexed = true;
 	}
 
-	fn place(&mut self, hash: u64, token: Token<L>) {
+	fn place(&mut self, token: Token<L>) {
 		self.offset += token.len();
-		self.children.push((hash, token.into()));
+		self.children.push(token.into());
 	}
 
 	/// Place the pending leading trivia and the significant token (if any).
 	fn place_pending(&mut self) {
-		for (hash, token) in std::mem::take(&mut self.leading) {
-			self.place(hash, token);
+		for token in std::mem::take(&mut self.leading) {
+			self.place(token);
 		}
-		if let Some((hash, token)) = self.lookahead.take() {
-			self.place(hash, token);
+		if let Some(token) = self.lookahead.take() {
+			self.place(token);
 		}
 	}
 
@@ -219,19 +219,19 @@ where
 		self.place_pending();
 
 		let trailing_trivia_only = self.children.len() > 1
-			&& matches!(self.children.first(), Some((_, Node::Syntax(_))))
+			&& matches!(self.children.first(), Some(Node::Syntax(_)))
 			&& self.children[1..]
 				.iter()
-				.all(|(_, n)| matches!(n, Node::Token(_)));
+				.all(|n| matches!(n, Node::Token(_)));
 
 		let root = if self.children.len() == 1 {
-			self.children.pop().expect("len == 1").1
+			self.children.pop().expect("len == 1")
 		} else if trailing_trivia_only {
 			// The top rule produced a single node followed only by trivia that had
 			// no subsequent token to lead (end of input). Fold that trivia into the
 			// root so the tree's root stays the grammar's start node, not an error
 			// wrapper. Built directly (not interned): the root is unique anyway.
-			let Some((_, Node::Syntax(root))) = self.children.first() else {
+			let Some(Node::Syntax(root)) = self.children.first() else {
 				unreachable!("checked by trailing_trivia_only");
 			};
 			let kind = root.kind();
@@ -239,14 +239,14 @@ where
 				.children()
 				.iter()
 				.cloned()
-				.chain(self.children[1..].iter().map(|(_, n)| n.clone()))
+				.chain(self.children[1..].iter().cloned())
 				.collect();
 			Syntax::new(kind, children.into_iter()).into()
 		} else {
 			// Content the top rule didn't enclose: wrap it so nothing is lost.
 			let kind = <L::SyntaxKind as SyntaxKind>::error();
 			let len = self.children.len();
-			let (_, syntax) = self.cache.syntax(kind, &mut self.children, 0..len);
+			let syntax = self.cache.syntax(kind, &mut self.children, 0..len);
 			syntax.into()
 		};
 
@@ -263,7 +263,7 @@ where
 	fn peek(&mut self, mode: usize) -> usize {
 		self.ensure_lexed(mode);
 		match &self.lookahead {
-			Some((_, token)) => (self.token_id)(token.kind()),
+			Some(token) => (self.token_id)(token.kind()),
 			None => EOF,
 		}
 	}
@@ -271,7 +271,7 @@ where
 	fn newline_before(&mut self, mode: usize) -> bool {
 		self.ensure_lexed(mode);
 		// Leading trivia occupies `[pending_start, pending_start + Σ lens)`.
-		let end = self.pending_start + self.leading.iter().map(|(_, t)| t.len()).sum::<usize>();
+		let end = self.pending_start + self.leading.iter().map(Token::len).sum::<usize>();
 		let slice = &self.src[self.pending_start..end];
 		// ECMAScript LineTerminators (§12.3): LF, CR, and the LINE/PARAGRAPH SEPARATORs
 		// U+2028 (E2 80 A8) / U+2029 (E2 80 A9). The latter are whitespace trivia, so they
@@ -316,8 +316,11 @@ where
 		// Re-kind the pending significant token to `terminal`'s kind (same text), so a
 		// contextual keyword accepted as its identifier fallback (`const from = 1`) is
 		// recorded as an identifier rather than the keyword. Leading trivia is untouched.
-		if let Some((_, token)) = self.lookahead.take() {
-			let kind = <L::TokenKind as TokenKind>::from_terminal_id(terminal);
+		if let Some(token) = self.lookahead.take() {
+			// `terminal` comes from the parse table, so the language always has a kind for
+			// it — unlike the deserialization path, where the id is untrusted input.
+			let kind = <L::TokenKind as TokenKind>::from_terminal_id(terminal)
+				.expect("parse-table terminal id has no kind in this language");
 			self.lookahead = Some(self.cache.token(kind, token.value()));
 		}
 		self.advance();
@@ -326,8 +329,8 @@ where
 	fn close(&mut self) {
 		let (start, kind) = self.nodes.pop().expect("close without a matching open");
 		let len = self.children.len();
-		let (hash, syntax) = self.cache.syntax(kind, &mut self.children, start..len);
-		self.children.push((hash, syntax.into()));
+		let syntax = self.cache.syntax(kind, &mut self.children, start..len);
+		self.children.push(syntax.into());
 	}
 
 	fn error(&mut self, message: &str) {

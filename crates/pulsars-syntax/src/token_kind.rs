@@ -35,10 +35,16 @@ pub trait TokenKind: Copy + Debug + PartialEq + Hash {
 	}
 
 	/// This kind's terminal id (the forward map; the same data as the generated free
-	/// `token_id`). Used to serialize a green tree compactly. The builder generates the
-	/// override; the default is the sentinel `usize::MAX`.
-	fn terminal_id(&self) -> usize {
-		usize::MAX
+	/// `token_id`). Used to serialize a green tree compactly.
+	///
+	/// `None` means this kind has no id in the language's parse table, and so cannot be
+	/// serialized — [`serialize_tree`](crate::serialize_tree) reports a
+	/// [`SerializeError`](crate::SerializeError) rather than writing a placeholder. The default
+	/// is `None` because the ids are assigned when the *grammar* is compiled, not derivable
+	/// from the enum: `#[derive(TokenKind)]` cannot know them, only the builder can generate
+	/// this override.
+	fn terminal_id(&self) -> Option<usize> {
+		None
 	}
 
 	/// Inclusive byte ranges that must **not** immediately follow a token of this kind —
@@ -60,15 +66,30 @@ pub trait TokenKind: Copy + Debug + PartialEq + Hash {
 		false
 	}
 
+	/// Whether this kind is trivia (whitespace / comments): lexed and kept in the tree, but
+	/// never fed to the parser. Mirrors [`ParseTable::is_trivia`](crate::ParseTable::is_trivia),
+	/// keyed on the kind rather than the terminal id, so a green tree is self-describing and
+	/// [`strip_trivia`](crate::strip_trivia) needs no parse table. False for almost every kind;
+	/// the builder generates the override for languages that declare trivia terminals.
+	fn is_trivia(&self) -> bool {
+		false
+	}
+
 	/// The token kind for terminal id `id` — the inverse of the generated `token_id`. Used
 	/// to re-kind a contextual keyword that the parser accepted as its identifier fallback
 	/// (`const from = 1`), so a keyword used as a name surfaces as an identifier token in
-	/// the tree. The builder generates the override; the default returns [`error`](Self::error).
-	fn from_terminal_id(_id: usize) -> Self
+	/// the tree, and to rebuild a green tree from its serialized form.
+	///
+	/// `None` for an id this language has no kind for — a blob written for a different
+	/// language, or a corrupt one. Returning `None` rather than [`error`](Self::error) is what
+	/// lets [`deserialize_tree`](crate::deserialize_tree) reject such input instead of
+	/// silently decoding it into a tree of error nodes. See [`terminal_id`](Self::terminal_id)
+	/// for why the default is `None`.
+	fn from_terminal_id(_id: usize) -> Option<Self>
 	where
 		Self: Sized,
 	{
-		Self::error()
+		None
 	}
 
 	fn reader<'source>(source: &'source Source<'source>) -> TokenReader<'source, Self::Language>

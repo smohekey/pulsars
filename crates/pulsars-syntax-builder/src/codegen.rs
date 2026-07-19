@@ -52,6 +52,10 @@ impl Language {
 		// The error-token id sits just past the real terminals; `lookup` rejects
 		// it, so the parser treats lexer error tokens as garbage to skip-and-wrap.
 		let error_id = terminals.len();
+		// Likewise for the error *rule*: error-recovery nodes are real nodes in a
+		// malformed parse, so `Error` needs an id of its own to round-trip through
+		// serialization rather than being an unmappable kind.
+		let error_rule_id = self.rules().len();
 
 		let mut token_variants = Vec::new();
 		let mut token_id_arms = Vec::new();
@@ -59,6 +63,7 @@ impl Language {
 		let mut from_terminal_id_arms = Vec::new();
 		let mut forbidden_following_arms = Vec::new();
 		let mut start_anchored_arms = Vec::new();
+		let mut trivia_arms = Vec::new();
 		for (id, terminal) in terminals.iter().enumerate() {
 			let variant = format_ident!("{}", pascal_case(terminal.name()));
 			let name = terminal.name();
@@ -73,6 +78,9 @@ impl Language {
 			}
 			if terminal.is_start_anchored() {
 				start_anchored_arms.push(quote! { #token::#variant => true });
+			}
+			if terminal.is_trivia() {
+				trivia_arms.push(quote! { #token::#variant => true });
 			}
 		}
 
@@ -148,6 +156,21 @@ impl Language {
 			}
 		};
 
+		// Override `is_trivia` only when the language declares trivia terminals
+		// (`trivia_regex`); otherwise the trait default (false) stands.
+		let is_trivia_fn = if trivia_arms.is_empty() {
+			quote! {}
+		} else {
+			quote! {
+				fn is_trivia(&self) -> bool {
+					match self {
+						#(#trivia_arms,)*
+						_ => false,
+					}
+				}
+			}
+		};
+
 		let code = quote! {
 			#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 			pub enum #token {
@@ -185,18 +208,19 @@ impl Language {
 					}
 				}
 
-				fn rule_id(&self) -> usize {
-					match self {
+				fn rule_id(&self) -> ::core::option::Option<usize> {
+					::core::option::Option::Some(match self {
 						#(#rule_id_arms,)*
-						#syntax::Error => ::core::primitive::usize::MAX,
-					}
+						#syntax::Error => #error_rule_id,
+					})
 				}
 
-				fn from_rule_id(id: usize) -> Self {
-					match id {
+				fn from_rule_id(id: usize) -> ::core::option::Option<Self> {
+					::core::option::Option::Some(match id {
 						#(#rule_kind_arms,)*
-						_ => #syntax::Error,
-					}
+						#error_rule_id => #syntax::Error,
+						_ => return ::core::option::Option::None,
+					})
 				}
 			}
 
@@ -222,12 +246,14 @@ impl Language {
 					}
 				}
 
-				fn terminal_id(&self) -> usize {
-					match self {
+				fn terminal_id(&self) -> ::core::option::Option<usize> {
+					::core::option::Option::Some(match self {
 						#(#token_id_arms,)*
-						#token::Eof => ::core::primitive::usize::MAX,
+						// Eof is synthetic — it never appears in a green tree, so it has
+						// nothing to serialize.
+						#token::Eof => return ::core::option::Option::None,
 						#token::Error => #error_id,
-					}
+					})
 				}
 
 				fn mode_dfa(
@@ -246,16 +272,19 @@ impl Language {
 					}
 				}
 
-				fn from_terminal_id(id: usize) -> Self {
-					match id {
+				fn from_terminal_id(id: usize) -> ::core::option::Option<Self> {
+					::core::option::Option::Some(match id {
 						#(#from_terminal_id_arms,)*
-						_ => #token::Error,
-					}
+						#error_id => #token::Error,
+						_ => return ::core::option::Option::None,
+					})
 				}
 
 				#forbidden_following_fn
 
 				#is_start_anchored_fn
+
+				#is_trivia_fn
 			}
 
 			/// Map a lexed token kind to its terminal id (for the parser).

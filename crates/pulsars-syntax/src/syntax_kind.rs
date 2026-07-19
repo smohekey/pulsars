@@ -13,19 +13,27 @@ pub trait SyntaxKind: Copy + Clone + Debug + PartialEq + Hash {
 	fn name(&self) -> &'static str;
 
 	/// This kind's rule id (the forward map; inverse of [`from_rule_id`](Self::from_rule_id)).
-	/// Used to serialize a green tree compactly. The builder generates the override; the
-	/// default is the sentinel `usize::MAX`.
-	fn rule_id(&self) -> usize {
-		usize::MAX
+	/// Used to serialize a green tree compactly.
+	///
+	/// `None` means this kind has no id in the language's parse table, and so cannot be
+	/// serialized — [`serialize_tree`](crate::serialize_tree) reports a
+	/// [`SerializeError`](crate::SerializeError) rather than writing a placeholder. The default
+	/// is `None` because the ids are assigned when the *grammar* is compiled: only the builder
+	/// can generate this override.
+	fn rule_id(&self) -> Option<usize> {
+		None
 	}
 
 	/// The syntax kind for rule id `id` — the same map as the generated free `rule_kind`,
-	/// used to rebuild a green tree from its serialized form. Default returns
-	/// [`error`](Self::error).
-	fn from_rule_id(_id: usize) -> Self
+	/// used to rebuild a green tree from its serialized form.
+	///
+	/// `None` for an id this language has no kind for, so
+	/// [`deserialize_tree`](crate::deserialize_tree) can reject a foreign or corrupt blob
+	/// instead of silently decoding it into a tree of error nodes.
+	fn from_rule_id(_id: usize) -> Option<Self>
 	where
 		Self: Sized,
 	{
-		Self::error()
+		None
 	}
 }

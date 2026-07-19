@@ -22,6 +22,15 @@ where
 		}
 	}
 
+	/// This node's memoized structural hash — see [`Syntax::structural_hash`] and
+	/// [`Token::structural_hash`]. A fingerprint for narrowing, never proof of equality.
+	pub fn structural_hash(&self) -> u64 {
+		match self {
+			Node::Token(token) => token.structural_hash(),
+			Node::Syntax(syntax) => syntax.structural_hash(),
+		}
+	}
+
 	/// Whether these two nodes share the same green allocation — i.e. they are the
 	/// *same* interned subtree, not merely structurally equal. After an edit, an
 	/// untouched off-spine subtree is `ptr_eq` to its pre-edit self: rebuilding only

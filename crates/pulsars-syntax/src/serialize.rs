@@ -15,33 +15,67 @@ use crate::{Cache, DeserializeError, Language, Node, SyntaxKind, TokenKind};
 const TAG_TOKEN: u8 = 0;
 const TAG_SYNTAX: u8 = 1;
 
-/// Serialize a green tree rooted at `node` into a compact byte blob. Pair with
-/// [`deserialize_tree`] for the same language `L`.
-pub fn serialize_tree<L: Language>(node: &Node<L>) -> Vec<u8> {
-	let mut out = Vec::new();
-	write_node(&mut out, node);
-	out
+/// Why a green tree could not be serialized.
+///
+/// Both variants mean the same thing: a kind in the tree has no numeric id, so there is
+/// nothing to write. That is a property of the *language*, not of the tree — a language whose
+/// kinds are hand-written (via `#[derive(TokenKind)]`, say) rather than generated from a
+/// compiled grammar has no id map, and cannot participate in serialization at all.
+#[derive(Debug, thiserror::Error)]
+pub enum SerializeError {
+	/// [`TokenKind::terminal_id`] returned `None` for a token in the tree.
+	#[error("token kind `{name}` has no terminal id, so it cannot be serialized")]
+	UnmappedTokenKind { name: &'static str },
+	/// [`SyntaxKind::rule_id`] returned `None` for a node in the tree.
+	#[error("syntax kind `{name}` has no rule id, so it cannot be serialized")]
+	UnmappedSyntaxKind { name: &'static str },
 }
 
-fn write_node<L: Language>(out: &mut Vec<u8>, node: &Node<L>) {
+/// Serialize a green tree rooted at `node` into a compact byte blob. Pair with
+/// [`deserialize_tree`] for the same language `L`.
+///
+/// Fails if any kind in the tree has no id ([`SerializeError`]). This is deliberately not a
+/// placeholder-and-continue: a tree written with unmapped kinds would decode back as
+/// undifferentiated error nodes, and — because every such kind writes the *same* bytes — two
+/// structurally unrelated trees would serialize identically. For a content-addressed consumer
+/// that means two different artifacts sharing one address, silently.
+pub fn serialize_tree<L: Language>(node: &Node<L>) -> Result<Vec<u8>, SerializeError> {
+	let mut out = Vec::new();
+	write_node(&mut out, node)?;
+	Ok(out)
+}
+
+fn write_node<L: Language>(out: &mut Vec<u8>, node: &Node<L>) -> Result<(), SerializeError> {
 	match node {
 		Node::Token(token) => {
+			let kind = token.kind();
+			let id = kind
+				.terminal_id()
+				.ok_or(SerializeError::UnmappedTokenKind { name: kind.name() })?;
+
 			out.push(TAG_TOKEN);
-			write_usize(out, token.kind().terminal_id());
+			write_usize(out, id);
 			let text = token.value();
 			write_usize(out, text.len());
 			out.extend_from_slice(text.as_bytes());
 		}
 		Node::Syntax(syntax) => {
+			let kind = syntax.kind();
+			let id = kind
+				.rule_id()
+				.ok_or(SerializeError::UnmappedSyntaxKind { name: kind.name() })?;
+
 			out.push(TAG_SYNTAX);
-			write_usize(out, syntax.kind().rule_id());
+			write_usize(out, id);
 			let children = syntax.children();
 			write_usize(out, children.len());
 			for child in children {
-				write_node(out, child);
+				write_node(out, child)?;
 			}
 		}
 	}
+
+	Ok(())
 }
 
 /// Rebuild a green tree from [`serialize_tree`] output, re-interning through a fresh
@@ -49,33 +83,40 @@ fn write_node<L: Language>(out: &mut Vec<u8>, node: &Node<L>) {
 pub fn deserialize_tree<L: Language>(bytes: &[u8]) -> Result<Node<L>, DeserializeError> {
 	let mut reader = Reader { bytes, pos: 0 };
 	let mut cache = Cache::new();
-	let (_, node) = read_node(&mut reader, &mut cache)?;
-	Ok(node)
+	read_node(&mut reader, &mut cache)
 }
 
 fn read_node<L: Language>(
 	reader: &mut Reader,
 	cache: &mut Cache<L>,
-) -> Result<(u64, Node<L>), DeserializeError> {
+) -> Result<Node<L>, DeserializeError> {
 	match reader.u8()? {
 		TAG_TOKEN => {
 			let id = reader.usize()?;
 			let text = reader.str()?;
-			let kind = <L::TokenKind as TokenKind>::from_terminal_id(id);
-			let (hash, token) = cache.token(kind, text);
-			Ok((hash, Node::Token(token)))
+			let kind = <L::TokenKind as TokenKind>::from_terminal_id(id).ok_or(
+				DeserializeError::UnknownId {
+					field: "terminal id",
+					value: id,
+				},
+			)?;
+			Ok(Node::Token(cache.token(kind, text)))
 		}
 		TAG_SYNTAX => {
 			let id = reader.usize()?;
 			let count = reader.usize()?;
-			let mut children: Vec<(u64, Node<L>)> = Vec::with_capacity(count);
+			let mut children: Vec<Node<L>> = Vec::with_capacity(count);
 			for _ in 0..count {
 				children.push(read_node(reader, cache)?);
 			}
-			let kind = <L::SyntaxKind as SyntaxKind>::from_rule_id(id);
+			let kind = <L::SyntaxKind as SyntaxKind>::from_rule_id(id).ok_or(
+				DeserializeError::UnknownId {
+					field: "rule id",
+					value: id,
+				},
+			)?;
 			let len = children.len();
-			let (hash, syntax) = cache.syntax(kind, &mut children, 0..len);
-			Ok((hash, Node::Syntax(syntax)))
+			Ok(Node::Syntax(cache.syntax(kind, &mut children, 0..len)))
 		}
 		value => Err(DeserializeError::InvalidTag {
 			field: "Node",
