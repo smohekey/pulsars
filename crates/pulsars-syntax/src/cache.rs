@@ -77,7 +77,7 @@ where
 			token.0 .0.header.kind == kind && token.0.value() == value
 		});
 
-		let token = match entry {
+		match entry {
 			RawEntryMut::Occupied(entry) => entry.key().0.clone(),
 			RawEntryMut::Vacant(entry) => {
 				// Reuse the hash already computed for the probe: `Token::new` would
@@ -88,9 +88,7 @@ where
 
 				token
 			}
-		};
-
-		token
+		}
 	}
 
 	pub fn syntax(
@@ -120,7 +118,7 @@ where
 					})
 		});
 
-		let syntax = match entry {
+		match entry {
 			RawEntryMut::Occupied(entry) => {
 				let syntax = entry.key().0.clone();
 				// Discard the buffered children: the deduped node already holds
@@ -136,8 +134,6 @@ where
 
 				syntax
 			}
-		};
-
-		syntax
+		}
 	}
 }

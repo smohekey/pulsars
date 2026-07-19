@@ -232,7 +232,7 @@ fn get_language(item: &ItemEnum) -> syn::Result<Path> {
 
 fn derive_mode_dfa(
 	item: &ItemEnum,
-	kinds: &Vec<VariantKind>,
+	kinds: &[VariantKind],
 ) -> syn::Result<(Vec<u8>, Vec<TokenStream>)> {
 	let ident = &item.ident;
 	let mut patterns: Vec<String> = Vec::new();

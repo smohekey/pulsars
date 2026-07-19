@@ -23,7 +23,7 @@ impl Modes {
 }
 
 fn include_default(mut modes: Vec<Ident>) -> Vec<Ident> {
-	if modes.len() == 0 || !modes.iter().any(|v| v.to_string().as_str() == "Default") {
+	if modes.is_empty() || !modes.iter().any(|v| v.to_string().as_str() == "Default") {
 		modes.push(format_ident!("Default"));
 	}
 
