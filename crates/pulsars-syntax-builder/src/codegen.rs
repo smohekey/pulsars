@@ -497,7 +497,7 @@ impl Language {
 			let Some(rule_roles) = role_map.get(name) else {
 				continue;
 			};
-			let _ = write!(body, "impl {ty} {{\n");
+			let _ = writeln!(body, "impl {ty} {{");
 			// Ordinal per (target) for single-cardinality roles, so two roles with the
 			// same target (`consequent`/`alternate`) read the 0th and 1st such child.
 			let mut ordinal: HashMap<String, usize> = HashMap::new();
@@ -566,18 +566,18 @@ impl Language {
 								 \t\t\tNone => false,\n\t\t}}\n\t}}\n"
 							);
 							if role.cardinality == Cardinality::Optional {
-								let _ = write!(
+								let _ = writeln!(
 									body,
-									"\tpub fn clear_{raw}(&self) -> bool {{ clear_optional::<{tty}>(&self.editor, self.handle, {idx}) }}\n"
+									"\tpub fn clear_{raw}(&self) -> bool {{ clear_optional::<{tty}>(&self.editor, self.handle, {idx}) }}"
 								);
 							}
 						}
 					}
 					RoleTarget::Terminal(kind) => {
 						if role.cardinality == Cardinality::Many {
-							let _ = write!(
+							let _ = writeln!(
 								body,
-								"\tpub fn {accessor}(&self) -> impl Iterator<Item = String> {{ all_tokens(&self.editor, self.handle, {kind:?}).into_iter() }}\n"
+								"\tpub fn {accessor}(&self) -> impl Iterator<Item = String> {{ all_tokens(&self.editor, self.handle, {kind:?}).into_iter() }}"
 							);
 						} else {
 							let n = ordinal.entry(format!("tok:{kind}")).or_insert(0);
@@ -610,7 +610,7 @@ impl Language {
 					}
 				}
 			}
-			let _ = write!(body, "}}\n");
+			let _ = writeln!(body, "}}");
 		}
 
 		// Category enums: one variant per member newtype. `cast` tries each member;
@@ -913,7 +913,7 @@ pub(crate) fn role_method_names(role: &Role) -> Vec<String> {
 /// `expr` → `Expr`, `lparen` / `l-paren` → `LParen`, `Number` → `Number`.
 fn pascal_case(name: &str) -> String {
 	name
-		.split(|c: char| c == '_' || c == '-' || c == ' ')
+		.split(['_', '-', ' '])
 		.filter(|word| !word.is_empty())
 		.map(|word| {
 			let mut chars = word.chars();

@@ -213,10 +213,10 @@ impl Language {
 							Expression::Sequence(parts) => guarded_member_nonterminal(parts),
 							_ => None,
 						};
-						if let Some(name) = name {
-							if !members.contains(&name) {
-								members.push(name);
-							}
+						if let Some(name) = name
+							&& !members.contains(&name)
+						{
+							members.push(name);
 						}
 					}
 				}

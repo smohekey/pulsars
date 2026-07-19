@@ -301,7 +301,9 @@ struct Inner {
 }
 
 impl Inner {
-	fn new(value: String, name: Option<String>, trivia: bool, exact: bool) -> Terminal {
+	/// Build the public [`Terminal`] handle around a fresh `Inner`. Deliberately not
+	/// called `new`: it does not return `Self`.
+	fn terminal(value: String, name: Option<String>, trivia: bool, exact: bool) -> Terminal {
 		Terminal(Rc::new(Inner {
 			value,
 			name,
@@ -321,16 +323,16 @@ impl Inner {
 }
 
 pub fn token(value: impl AsRef<str>) -> Terminal {
-	Inner::new(regex::escape(value.as_ref()), None, false, true)
+	Inner::terminal(regex::escape(value.as_ref()), None, false, true)
 }
 
 pub fn regex(value: impl AsRef<str>) -> Terminal {
-	Inner::new(value.as_ref().to_owned(), None, false, false)
+	Inner::terminal(value.as_ref().to_owned(), None, false, false)
 }
 
 /// Like [`token`], but with an explicit display name for diagnostics.
 pub fn named_token(name: impl AsRef<str>, value: impl AsRef<str>) -> Terminal {
-	Inner::new(
+	Inner::terminal(
 		regex::escape(value.as_ref()),
 		Some(name.as_ref().to_owned()),
 		false,
@@ -340,7 +342,7 @@ pub fn named_token(name: impl AsRef<str>, value: impl AsRef<str>) -> Terminal {
 
 /// Like [`regex`], but with an explicit display name for diagnostics.
 pub fn named_regex(name: impl AsRef<str>, value: impl AsRef<str>) -> Terminal {
-	Inner::new(
+	Inner::terminal(
 		value.as_ref().to_owned(),
 		Some(name.as_ref().to_owned()),
 		false,
@@ -351,7 +353,7 @@ pub fn named_regex(name: impl AsRef<str>, value: impl AsRef<str>) -> Terminal {
 /// A trivia terminal matched by a raw regex (e.g. whitespace, comments). Lexed
 /// and kept in the tree, but never fed to the parser.
 pub fn trivia_regex(name: impl AsRef<str>, value: impl AsRef<str>) -> Terminal {
-	Inner::new(
+	Inner::terminal(
 		value.as_ref().to_owned(),
 		Some(name.as_ref().to_owned()),
 		true,

@@ -281,28 +281,28 @@ fn forking_error_does_not_cascade_into_next_element() {
 /// On a Pratt-free grammar that stream is already complete, so replaying the winning thread's
 /// events must rebuild the same tree the decision-path `parse` builds — for both the
 /// arrow (`=>` follows) and the group (no `=>`) readings the `e/(` conflict disambiguates.
-
+///
 /// Phase-2 slice 2.2: the GLL slot-based driver (over a graph-structured stack, deduping by
 /// descriptor identity instead of hashing whole stacks) must build the *same* tree as the
 /// stack-cloning `parse` on these non-Pratt grammars — both the single `start = e`
 /// (`mini_table`, with the `e/(` fork) and the two-element `start = e e` (`mini_seq_table`,
 /// which exercises a *shared* GSS return: both `e`s call the same rules at distinct offsets).
-
+///
 /// Phase-2 slice 3: zero-width assertions in the GLL driver. `restricted = ( [no LT here] )`
 /// vs `plain = ( ident )`, both forked on `(`. The assertion consumes no token and emits no
 /// event — it just kills the `restricted` reading when a line terminator precedes the `)`.
-
+///
 /// Phase-2 slice 4 step 1: the marker-relative climb wrap (`Marker` / `OpenAtMarker` /
 /// `MarkerEnd`) must replay to the *same* tree as the absolute `OpenAt` it replaces. This is the
 /// piece the GLL Pratt slice needs — it lets a wrap resolve to "the start of this climb level"
 /// without an absolute event index, so shared climb activations (different event histories, same
 /// future) stay mergeable. Validated against `OpenAt` in isolation, over `mini_table`'s tokens.
-
+///
 /// Phase-2 slice 4 step 2: the GLL Pratt-as-recursion driver must build the *same* tree as the
 /// reference driver on precedence-climb expressions. `expr = pratt(primary, infix(=>))` left-
 /// associative, so `a => b => c` nests as `[[a => b] => c]` — exercising the led loop (repeated
 /// Wrap from one Marker), the nested `Expr` call for each rhs, and the marker stack.
-
+///
 /// The byte-level lockstep machine's innermost piece: the regex DFA driven **one byte at a
 /// time**, its state held in a cloneable struct ([`ByteLexer`]). It must produce the exact same
 /// significant-token stream as the token-at-a-time `TokenReader` — proving the byte-incremental
@@ -348,7 +348,7 @@ fn byte_lexer_matches_the_token_reader() {
 /// byte lexer + parse stack), the machine reveals one byte per round, and at the `e = arrow |
 /// group` conflict the fork is literally `fork.clone()`. It must build the same tree as the
 /// token-level `parse` — proving fork-by-clone + per-byte lockstep on the real grammar.
-
+///
 /// The byte-lockstep machine with the **precedence climb on the stack**. `expr = pratt(primary,
 /// infix(=>))` left-assoc, atom `primary = ident | paren | unit` forking on `(`. Must build the
 /// same tree as `parse` — proving Pratt-as-stack-frames (with absolute `OpenAt`, sound

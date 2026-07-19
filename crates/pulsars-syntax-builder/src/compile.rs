@@ -45,8 +45,8 @@ fn compile_inner(
 	// Normalize each original rule into flat productions — except a Pratt rule
 	// (compiled to a `PrattSpec`, no productions, transparent) and the node rules a
 	// Pratt operator produces (no body; the climbing loop builds them).
-	for i in 0..rules.len() {
-		match rules[i].expression().clone() {
+	for (i, rule) in rules.iter().enumerate() {
+		match rule.expression().clone() {
 			Some(Expression::Pratt(spec)) => {
 				c.rule_transparent[i] = true;
 				c.pratt_specs[i] = Some(c.build_pratt_spec(&spec));
@@ -383,7 +383,7 @@ impl Compiler {
 					form: LedForm::InfixRep {
 						extra: term(extra),
 						count: *count,
-						trailing: trailing.as_ref().map(|t| term(t)),
+						trailing: trailing.as_ref().map(term),
 					},
 					restricted: false,
 				}),
@@ -728,9 +728,9 @@ impl Compiler {
 		// and so are exempt. A violation means an inherited rule reaches a mode that can't
 		// lex one of its tokens; the fix is `in_modes` on the terminal or a pin on the rule.
 		let mut mode_errors: Vec<String> = Vec::new();
-		for r in 0..rule_count {
+		for (r, first) in first_tokens.iter().enumerate().take(rule_count) {
 			let modes = body_mode(&entry, r);
-			let mut needed: HashSet<usize> = first_tokens[r]
+			let mut needed: HashSet<usize> = first
 				.iter()
 				.copied()
 				.filter(|&t| t < terminal_count)
