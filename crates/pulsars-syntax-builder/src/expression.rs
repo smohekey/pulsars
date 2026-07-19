@@ -230,7 +230,10 @@ pub fn postfix(op: &Terminal, node: &Rule, left_bp: u8) -> PrattOperator {
 	PrattOperator {
 		terminal: op.clone(),
 		node: node.clone(),
-		operator_position: OperatorPosition::Postfix { left_bp, restricted: false },
+		operator_position: OperatorPosition::Postfix {
+			left_bp,
+			restricted: false,
+		},
 		roles: vec![operand("operand"), operator_token()],
 	}
 }
@@ -242,7 +245,10 @@ pub fn postfix_restricted(op: &Terminal, node: &Rule, left_bp: u8) -> PrattOpera
 	PrattOperator {
 		terminal: op.clone(),
 		node: node.clone(),
-		operator_position: OperatorPosition::Postfix { left_bp, restricted: true },
+		operator_position: OperatorPosition::Postfix {
+			left_bp,
+			restricted: true,
+		},
 		roles: vec![operand("operand"), operator_token()],
 	}
 }
@@ -477,5 +483,9 @@ pub fn named_as(
 	singular: impl Into<String>,
 	expression: impl Into<Expression>,
 ) -> Expression {
-	Expression::Named(name.into(), Some(singular.into()), Box::new(expression.into()))
+	Expression::Named(
+		name.into(),
+		Some(singular.into()),
+		Box::new(expression.into()),
+	)
 }

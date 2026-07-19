@@ -137,7 +137,10 @@ impl Terminal {
 			assertion_adjacent: self.0.assertion_adjacent,
 			assertion_forbidden: self.0.assertion_forbidden.clone(),
 			assertion_trigger: self.0.assertion_trigger.clone(),
-			not_followed_by: ranges.iter().map(|&(lo, hi)| (lo as u8, hi as u8)).collect(),
+			not_followed_by: ranges
+				.iter()
+				.map(|&(lo, hi)| (lo as u8, hi as u8))
+				.collect(),
 			start_anchored: self.0.start_anchored,
 		}))
 	}

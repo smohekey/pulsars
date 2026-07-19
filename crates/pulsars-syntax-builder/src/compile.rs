@@ -5,8 +5,8 @@ use fxhash::FxHashMap;
 use crate::{
 	expression::{OperatorPosition, Pratt},
 	terminal::DEFAULT_MODE,
-	Conflict, Expression, LanguageError, LedForm, Rule, ParseTable, PrattAtom, PrattLed,
-	PrattPrefix, PrattSpec, Symbol, Terminal, TriviaPolicy,
+	Conflict, Expression, LanguageError, LedForm, ParseTable, PrattAtom, PrattLed, PrattPrefix,
+	PrattSpec, Rule, Symbol, Terminal, TriviaPolicy,
 };
 
 /// Compile a validated set of terminals + rules into an LL(1) [`ParseTable`].
@@ -292,7 +292,10 @@ impl Compiler {
 					form: LedForm::Infix,
 					restricted: false,
 				}),
-				OperatorPosition::Postfix { left_bp, restricted } => led.push(PrattLed {
+				OperatorPosition::Postfix {
+					left_bp,
+					restricted,
+				} => led.push(PrattLed {
 					terminal,
 					left_bp: *left_bp,
 					right_bp: 0,
@@ -492,8 +495,12 @@ impl Compiler {
 			changed = false;
 			for r in 0..rule_count {
 				for alt in &self.rule_prods[r] {
-					let (null, tokens) =
-						first_of_prod(alt, &first_nullable, &first_tokens, &self.terminal_assertion);
+					let (null, tokens) = first_of_prod(
+						alt,
+						&first_nullable,
+						&first_tokens,
+						&self.terminal_assertion,
+					);
 					if null && !first_nullable[r] {
 						first_nullable[r] = true;
 						changed = true;
@@ -595,8 +602,8 @@ impl Compiler {
 					for led in &spec.led {
 						if let LedForm::Tail { rule: tail } = led.form {
 							for &t in &seeds {
-								let mode_ok = t >= terminal_count
-									|| self.terminal_modes.get(t).is_some_and(|m| m.contains(&0));
+								let mode_ok =
+									t >= terminal_count || self.terminal_modes.get(t).is_some_and(|m| m.contains(&0));
 								if mode_ok && follow[tail].insert(t) {
 									changed = true;
 								}
@@ -627,8 +634,12 @@ impl Compiler {
 		for r in 0..rule_count {
 			for alt in &self.rule_prods[r] {
 				let prod_idx = productions.len();
-				let (null, first_of_alt) =
-					first_of_prod(alt, &first_nullable, &first_tokens, &self.terminal_assertion);
+				let (null, first_of_alt) = first_of_prod(
+					alt,
+					&first_nullable,
+					&first_tokens,
+					&self.terminal_assertion,
+				);
 
 				// The slots this production claims: FIRST(alt), plus FOLLOW(r) when
 				// the production can derive ε. A set, so a slot in both is claimed once.
@@ -708,7 +719,10 @@ impl Compiler {
 			changed = false;
 			for a in 0..rule_count {
 				let modes = body_mode(&entry, a);
-				for b in rule_refs(&self.rule_prods[a], self.pratt_specs.get(a).and_then(Option::as_ref)) {
+				for b in rule_refs(
+					&self.rule_prods[a],
+					self.pratt_specs.get(a).and_then(Option::as_ref),
+				) {
 					for &m in &modes {
 						if entry[b].insert(m) {
 							changed = true;
@@ -846,7 +860,9 @@ fn pratt_operand_followers(spec: &PrattSpec) -> Vec<usize> {
 				out.push(close);
 			}
 			LedForm::Member { name } => out.push(name),
-			LedForm::InfixRep { extra, trailing, .. } => {
+			LedForm::InfixRep {
+				extra, trailing, ..
+			} => {
 				out.push(extra);
 				out.extend(trailing);
 			}
@@ -916,7 +932,9 @@ fn direct_terminals(prods: &[Vec<Symbol>], pratt: Option<&PrattSpec>) -> Vec<usi
 					terms.push(close);
 				}
 				LedForm::Member { name } => terms.push(name),
-				LedForm::InfixRep { extra, trailing, .. } => {
+				LedForm::InfixRep {
+					extra, trailing, ..
+				} => {
 					terms.push(extra);
 					terms.extend(trailing);
 				}

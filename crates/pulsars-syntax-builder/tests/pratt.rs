@@ -7,9 +7,8 @@
 //! generated language.
 
 use pulsars_syntax_builder::{
-	alt, call, infix, member, named_regex, named_token, node, prefix, pratt, rule, seq, terminal,
-	ternary, trivia_regex, Cardinality, Grammar, Language, ParseTable, RoleSlot, RoleTarget,
-	Rule,
+	alt, call, infix, member, named_regex, named_token, node, pratt, prefix, rule, seq, terminal,
+	ternary, trivia_regex, Cardinality, Grammar, Language, ParseTable, RoleSlot, RoleTarget, Rule,
 	Terminal,
 };
 
@@ -57,9 +56,6 @@ fn arithmetic() -> ParseTable {
 	.compile_forking()
 	.expect("compiles (the node rules `binary`/`unary` are Pratt-defined)")
 }
-
-
-
 
 #[test]
 fn node_rules_are_not_rejected_as_undefined() {
@@ -229,12 +225,21 @@ fn a_pratt_operands_role_singularizes_like_a_named_role() {
 	// The built-in `argument` is already singular — the heuristic must leave it alone
 	// rather than corrupting it (the claim `pratt_role` makes in its comment).
 	let ast = generated_ast_with_operands("argument", None);
-	assert!(ast.contains("fn push_argument("), "expected push_argument:\n{ast}");
+	assert!(
+		ast.contains("fn push_argument("),
+		"expected push_argument:\n{ast}"
+	);
 
 	// A plural role name is singularized, exactly as a `named()` role would be.
 	let ast = generated_ast_with_operands("arguments", None);
-	assert!(ast.contains("fn arguments("), "read accessor keeps the plural");
-	assert!(ast.contains("fn push_argument("), "mutator singularizes:\n{ast}");
+	assert!(
+		ast.contains("fn arguments("),
+		"read accessor keeps the plural"
+	);
+	assert!(
+		ast.contains("fn push_argument("),
+		"mutator singularizes:\n{ast}"
+	);
 }
 
 #[test]
@@ -242,7 +247,13 @@ fn an_explicit_pratt_singular_overrides_the_heuristic() {
 	// `axis` is corrupted to `axi` by heuristic singularization, so the author states
 	// the item name — `PrattRole::singular`, the Pratt analogue of `named_as`.
 	let ast = generated_ast_with_operands("axes", Some("axis"));
-	assert!(ast.contains("fn axes("), "read accessor keeps the role name");
+	assert!(
+		ast.contains("fn axes("),
+		"read accessor keeps the role name"
+	);
 	assert!(ast.contains("fn push_axis("), "expected push_axis:\n{ast}");
-	assert!(!ast.contains("push_axi("), "heuristic singular must not leak through");
+	assert!(
+		!ast.contains("push_axi("),
+		"heuristic singular must not leak through"
+	);
 }

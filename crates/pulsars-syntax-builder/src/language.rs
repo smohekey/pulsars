@@ -9,7 +9,7 @@ pub use language_builder::IsComplete;
 use crate::{
 	compile::{compile, compile_forking},
 	expression::OperatorPosition,
-	Expression, LanguageError, Rule, ParseTable, Terminal, TriviaPolicy,
+	Expression, LanguageError, ParseTable, Rule, Terminal, TriviaPolicy,
 };
 
 /// A validated grammar: a start rule plus every terminal and non-terminal
@@ -175,7 +175,9 @@ fn collect(root: Rule) -> (Vec<Terminal>, Vec<Rule>, Vec<String>) {
 /// name. They must be collected as reachable so they get parse-table columns.
 fn operator_position_terminals(operator_position: &OperatorPosition) -> Vec<&Terminal> {
 	match operator_position {
-		OperatorPosition::Prefix { .. } | OperatorPosition::Infix { .. } | OperatorPosition::Postfix { .. } => Vec::new(),
+		OperatorPosition::Prefix { .. }
+		| OperatorPosition::Infix { .. }
+		| OperatorPosition::Postfix { .. } => Vec::new(),
 		OperatorPosition::Ternary { separator, .. } => vec![separator],
 		OperatorPosition::Index { close, .. } => vec![close],
 		OperatorPosition::Slice { close, .. } => vec![close],
@@ -183,7 +185,9 @@ fn operator_position_terminals(operator_position: &OperatorPosition) -> Vec<&Ter
 			separator, close, ..
 		} => vec![separator, close],
 		OperatorPosition::Member { name, .. } => vec![name],
-		OperatorPosition::InfixRep { extra, trailing, .. } => {
+		OperatorPosition::InfixRep {
+			extra, trailing, ..
+		} => {
 			let mut ts = vec![extra];
 			ts.extend(trailing.as_ref());
 			ts
@@ -224,19 +228,42 @@ fn collect_expr(
 			}
 		}
 		Expression::Named(_, _, inner) | Expression::Optional(inner) | Expression::Repeat(inner) => {
-			collect_expr(inner, terminals, terminal_seen, rules, rule_seen, pratt_nodes)
+			collect_expr(
+				inner,
+				terminals,
+				terminal_seen,
+				rules,
+				rule_seen,
+				pratt_nodes,
+			)
 		}
 		Expression::Alternate(items) | Expression::Sequence(items) | Expression::Category(items) => {
 			for item in items {
-				collect_expr(item, terminals, terminal_seen, rules, rule_seen, pratt_nodes);
+				collect_expr(
+					item,
+					terminals,
+					terminal_seen,
+					rules,
+					rule_seen,
+					pratt_nodes,
+				);
 			}
 		}
 		Expression::Pratt(p) => {
-			collect_expr(&p.atom, terminals, terminal_seen, rules, rule_seen, pratt_nodes);
+			collect_expr(
+				&p.atom,
+				terminals,
+				terminal_seen,
+				rules,
+				rule_seen,
+				pratt_nodes,
+			);
 			for op in &p.operators {
 				// The trigger terminal, plus any tail terminals living in the position
 				// (a ternary's `:`, a call's `,`/`)`, an index's `]`, a member's name).
-				for terminal in std::iter::once(&op.terminal).chain(operator_position_terminals(&op.operator_position)) {
+				for terminal in
+					std::iter::once(&op.terminal).chain(operator_position_terminals(&op.operator_position))
+				{
 					if terminal_seen.insert(terminal.value().to_owned()) {
 						terminals.push(terminal.clone());
 					}

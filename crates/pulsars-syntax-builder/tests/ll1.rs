@@ -26,10 +26,14 @@ fn number() -> Terminal {
 	terminal("Number", || named_regex("Number", r"\d+"))
 }
 fn expr() -> Rule {
-	rule("expr", |_me| seq((&term(), repeat(seq((&plus(), &term()))))))
+	rule("expr", |_me| {
+		seq((&term(), repeat(seq((&plus(), &term())))))
+	})
 }
 fn term() -> Rule {
-	rule("term", |_me| alt((&number(), seq((&lparen(), &expr(), &rparen())))))
+	rule("term", |_me| {
+		alt((&number(), seq((&lparen(), &expr(), &rparen()))))
+	})
 }
 
 fn calc_table() -> ParseTable {
@@ -39,12 +43,8 @@ fn calc_table() -> ParseTable {
 		.expect("calc grammar should be LL(1)")
 }
 
-
-
-
 /// The lossless invariant: every input terminal is consumed by exactly one
 /// `Advance` (in a normal node or an error node), so no source is ever dropped.
-
 
 #[test]
 fn bad_magic_is_rejected() {
@@ -111,11 +111,9 @@ fn colliding_singularized_role_names_are_rejected() {
 		Err(LanguageError::RoleNameCollision(collisions)) => {
 			// The two roles collide on all three collection mutators.
 			assert!(collisions.iter().all(|c| c.rule == "list"));
-			assert!(
-				collisions
-					.iter()
-					.all(|c| c.roles == vec!["item".to_owned(), "items".to_owned()])
-			);
+			assert!(collisions
+				.iter()
+				.all(|c| c.roles == vec!["item".to_owned(), "items".to_owned()]));
 			let methods: Vec<&str> = collisions.iter().map(|c| c.method.as_str()).collect();
 			assert_eq!(methods, vec!["push_item", "insert_item", "remove_item"]);
 		}
@@ -137,10 +135,7 @@ fn mutator_colliding_with_another_accessor_is_rejected() {
 	}
 	fn list() -> Rule {
 		rule("list", |_me| {
-			seq((
-				repeat(named("items", &item())),
-				named("push-item", &item()),
-			))
+			seq((repeat(named("items", &item())), named("push-item", &item())))
 		})
 	}
 
@@ -156,7 +151,6 @@ fn mutator_colliding_with_another_accessor_is_rejected() {
 		Ok(_) => panic!("expected RoleNameCollision, got Ok"),
 	}
 }
-
 
 #[test]
 fn first_first_conflict_is_reported() {
@@ -223,7 +217,6 @@ fn forking_compile_retains_conflicts_as_multi_cells() {
 	assert!(restored.has_conflicts());
 	assert_eq!(restored.lookup_all(0, 0).len(), 2);
 }
-
 
 #[test]
 fn is_ll1_reports_whether_the_grammar_forks() {

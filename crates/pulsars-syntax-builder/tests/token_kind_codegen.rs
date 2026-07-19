@@ -19,7 +19,9 @@ fn whitespace() -> Terminal {
 	terminal("Whitespace", || trivia_regex("Whitespace", r"[ \t\n]+"))
 }
 fn sum() -> Rule {
-	rule("sum", |_me| seq((&number(), repeat(seq((&plus(), &number()))))))
+	rule("sum", |_me| {
+		seq((&number(), repeat(seq((&plus(), &number())))))
+	})
 }
 
 /// Generate the language, asserting the output is well-formed Rust before returning it.
