@@ -128,6 +128,10 @@ where
 	pending_start: usize,
 	/// The lexer mode the pending token was lexed in.
 	pending_mode: usize,
+	/// Whether the run at the current boundary has already been divided by a close, so
+	/// ancestors closing at the same point leave the remainder alone. Cleared once a
+	/// significant token moves past the boundary.
+	boundary_divided: bool,
 }
 
 impl<'src, L, FromKind, ToKind> LexDriver<'src, L, FromKind, ToKind>
@@ -157,6 +161,7 @@ where
 			lexed: false,
 			pending_start: 0,
 			pending_mode: 0,
+			boundary_divided: false,
 		}
 	}
 
@@ -293,6 +298,7 @@ where
 		// peek, in whatever mode the parser has moved into by then.
 		self.place_pending();
 		self.lexed = false;
+		self.boundary_divided = false;
 	}
 
 	fn advance_as(&mut self, terminal: usize) {
@@ -312,8 +318,13 @@ where
 		self.advance();
 	}
 
-	fn close(&mut self) {
-		self.place_trailing_trivia();
+	/// `next_mode` is the mode of the upcoming `Advance`, which the replay knows from the
+	/// event stream. The run at this boundary has to be lexed the way the parser will
+	/// actually read it — trivia can be mode-specific (`Terminal::in_modes`), so lexing it
+	/// in the *previous* token's mode can classify it as significant, or consume bytes the
+	/// parser recorded differently.
+	fn close(&mut self, next_mode: usize) {
+		self.place_trailing_trivia(next_mode);
 		let (start, kind) = self.nodes.pop().expect("close without a matching open");
 		let len = self.children.len();
 		let syntax = self.cache.syntax(kind, &mut self.children, start..len);
@@ -324,7 +335,7 @@ where
 	///
 	/// Runs before every `close`, the only point where "preceding node" and "following
 	/// node" are both determined.
-	fn place_trailing_trivia(&mut self) {
+	fn place_trailing_trivia(&mut self, next_mode: usize) {
 		let (trailing, split_at_newline) = match self.trivia_policy {
 			TriviaPolicy::Leading { split_at_newline } => (false, split_at_newline),
 			TriviaPolicy::Trailing { split_at_newline } => (true, split_at_newline),
@@ -332,9 +343,17 @@ where
 		if !trailing && !split_at_newline {
 			return; // nothing can trail, so the run stays with the token that follows
 		}
+		if self.boundary_divided {
+			// A nested close already divided this run. Under a splitting policy it left the
+			// remainder for the *next* node deliberately, and an ancestor closing at the same
+			// point must not drain it — that put the indentation after a line break inside the
+			// outer node instead of leading the following sibling.
+			return;
+		}
 
-		// The run is only known once the next significant token has been lexed.
-		self.ensure_lexed(self.pending_mode);
+		// The run is only known once the next significant token has been lexed, and it must
+		// be lexed in the mode that token will use.
+		self.ensure_lexed(next_mode);
 
 		// The token holding the first line break, when a break is what divides the run.
 		let break_at = split_at_newline
@@ -363,6 +382,8 @@ where
 			}
 			None => {}
 		}
+
+		self.boundary_divided = true;
 
 		// The placed trivia is now in the tree, so the pending run starts after it. Without
 		// this, a `peek` in a different mode rewinds to `pending_start` and re-lexes what
@@ -437,7 +458,21 @@ where
 	// climbs left-associatively), and `MarkerEnd` pops. The marker-relative alternative to
 	// `OpenAt`'s absolute event index (see `Event::Marker`).
 	let mut markers: Vec<usize> = Vec::new();
-	for event in events {
+
+	/// The mode of the next `Advance` at or after `from`, which is the mode the trivia run
+	/// at a close will actually be read in. Trivia can be mode-specific, so a close must
+	/// lex the run the way the parser did rather than in the previous token's mode. Falls
+	/// back to the default mode when no token follows — there is no run left to divide.
+	fn upcoming_mode(events: &[Event], from: usize) -> usize {
+		events[from..]
+			.iter()
+			.find_map(|event| match event {
+				Event::Advance { mode, .. } => Some(*mode),
+				_ => None,
+			})
+			.unwrap_or(0)
+	}
+	for (index, event) in events.iter().enumerate() {
 		child_cp.push(driver.checkpoint());
 		match event {
 			Event::Open(rule) => driver.open(*rule),
@@ -451,7 +486,7 @@ where
 				markers.pop().expect("MarkerEnd without an open Marker");
 			}
 			Event::OpenError => driver.open_error(),
-			Event::Close => driver.close(),
+			Event::Close => driver.close(upcoming_mode(events, index)),
 			Event::Advance { mode, rekind } => {
 				driver.peek(*mode);
 				match rekind {

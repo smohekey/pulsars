@@ -250,6 +250,34 @@ fn mode_switch(policy: TriviaPolicy) -> Language {
 	.expect("the mode-switch grammar is well-formed")
 }
 
+/// `doc = outer item*`, `outer = inner`, `inner = Word` — two nested closes at the same
+/// point, so a run divided by the innermost close is seen again by its ancestors.
+fn nested(policy: TriviaPolicy) -> Language {
+	Grammar::build((), |language| {
+		fn word() -> Terminal {
+			terminal("Word", || named_regex("Word", "[a-z]+"))
+		}
+		fn inner() -> Rule {
+			rule("inner", |_me| seq((&word(),)))
+		}
+		fn outer() -> Rule {
+			rule("outer", |_me| seq((&inner(),)))
+		}
+		fn item() -> Rule {
+			rule("item", |_me| seq((&word(),)))
+		}
+		fn doc() -> Rule {
+			rule("doc", |_me| seq((&outer(), repeat(&item()))))
+		}
+		language
+			.name("nested")
+			.root(doc())
+			.trivia_policy(policy)
+			.trivia(vec![whitespace()])
+	})
+	.expect("the nested grammar is well-formed")
+}
+
 fn main() {
 	let out_dir = env::var("OUT_DIR").expect("OUT_DIR is set by cargo");
 	let out = Path::new(&out_dir);
@@ -312,6 +340,12 @@ fn main() {
 				split_at_newline: true,
 			}),
 			"mode_switch_split",
+		),
+		(
+			nested(TriviaPolicy::Trailing {
+				split_at_newline: true,
+			}),
+			"nested_split",
 		),
 	] {
 		let source = language.generate().expect("LL(1)");

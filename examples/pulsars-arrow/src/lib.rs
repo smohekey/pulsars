@@ -62,3 +62,8 @@ pub mod mode_switch {
 		include!(concat!(env!("OUT_DIR"), "/mode_switch_split.rs"));
 	}
 }
+
+/// Two nested closes at one point, so a divided run is seen again by ancestors.
+pub mod nested {
+	include!(concat!(env!("OUT_DIR"), "/nested_split.rs"));
+}
