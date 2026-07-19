@@ -1241,6 +1241,16 @@ where
 						};
 						fork.stack = push_frame(gss, fork.stack, next);
 						fork.stack = push_frame(gss, fork.stack, Frame::Sym(Symbol::Terminal(separator)));
+					} else if tok == EOF {
+						// The argument list never closed (`f(1`). Diagnose *here* rather than
+						// dying: this arm has already popped its own frame, so a casualty would
+						// reach recovery with only the enclosing `PrattWrap` on top and nothing
+						// left to say the list was unterminated. Continuing with the frame
+						// dropped closes the call node and keeps the tree balanced.
+						fork.events.push(Event::Diagnostic(format!(
+							"expected '{}'",
+							table.terminal_names.get(close).map_or("?", String::as_str)
+						)));
 					} else {
 						return Step::Dead;
 					}
@@ -1395,13 +1405,16 @@ where
 				}
 				// An *obligation* the grammar still had when the input ran out: a member name,
 				// or a sub-rule (an operand's atom) never entered. Draining these silently is
-				// what let `1 +` and `f(` report a successful parse — the tree stayed lossless,
-				// but nothing recorded that the expression was truncated. Diagnose, then drain
-				// as before.
+				// what let `1 +` report a successful parse — the tree stayed lossless, but
+				// nothing recorded that the expression was truncated.
 				//
-				// `PrattLed` (the climb simply ended) and `PrattClose` (a shared-call return
-				// marker) are *not* obligations — reaching EOF at either is a complete parse, so
-				// they keep falling through to the silent drain below.
+				// Only frames that *survive* to recovery can be caught here. An arm that pops
+				// itself before failing (`PrattArgs`) has to diagnose at the point of decision
+				// instead — see its step arm.
+				//
+				// `PrattLed` (the climb simply ended), `PrattClose` (a shared-call return
+				// marker) and `SliceTail` (which re-pushes its close as a terminal frame, caught
+				// by the arm above) are not obligations, and fall through to the silent drain.
 				Some(Frame::MemberName { name }) => {
 					fork.stack = pop_frame(gss, fork.stack);
 					fork.events.push(Event::Diagnostic(format!(
