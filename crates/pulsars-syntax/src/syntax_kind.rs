@@ -7,9 +7,9 @@ pub trait SyntaxKind: Copy + Clone + Debug + PartialEq + Hash {
 
 	fn error() -> Self;
 
-	/// A stable, human-readable name for this kind (e.g. `"program"`). This is the
-	/// string the type-erased (weak) WIT layer exposes, so any language — built-in
-	/// or plugin-provided — presents a uniform kind vocabulary across the boundary.
+	/// A stable, human-readable name for this kind (e.g. `"program"`). This is the string the
+	/// type-erased layer ([`ErasedNode::kind`](crate::ErasedNode::kind)) reports, so every
+	/// language presents its kinds in one uniform vocabulary.
 	fn name(&self) -> &'static str;
 
 	/// This kind's rule id (the forward map; inverse of [`from_rule_id`](Self::from_rule_id)).

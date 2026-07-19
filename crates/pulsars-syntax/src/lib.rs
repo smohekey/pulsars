@@ -9,7 +9,6 @@ mod language;
 mod node;
 mod parse_driver;
 mod pratt;
-mod runtime_role;
 mod serialize;
 mod source;
 mod strip;
@@ -34,7 +33,6 @@ pub use self::{
 	node::Node,
 	parse_driver::ParseDriver,
 	pratt::{LedForm, PrattAtom, PrattLed, PrattPrefix, PrattSpec},
-	runtime_role::{RoleArity, RoleSpec},
 	serialize::{deserialize_tree, serialize_tree, SerializeError},
 	source::Source,
 	strip::{strip_trivia, strip_trivia_with},

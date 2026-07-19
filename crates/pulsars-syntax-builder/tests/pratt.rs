@@ -248,22 +248,6 @@ fn operator_nodes_get_synthesized_roles() {
 	assert!(matches!(&property.target, RoleTarget::Terminal(t) if t == "Ident"));
 }
 
-#[test]
-fn the_value_view_wit_has_a_category_variant() {
-	let wit = with_mixfix().generate_value_view_wit("pulsars:test");
-
-	// The `expr` category is a WIT `variant` over its members: a member with roles
-	// carries its record, an atom (`primary`, no roles) carries the weak `node`.
-	assert!(wit.contains("variant expr {"), "expr variant:\n{wit}");
-	assert!(wit.contains("primary(node),"), "atom arm carries node");
-	assert!(wit.contains("binary(binary),"), "record arm carries the record");
-	assert!(wit.contains("call(call),"));
-	assert!(wit.contains("as-expr: func(n: borrow<node>) -> option<expr>;"));
-	// The per-kind records + casts are still there.
-	assert!(wit.contains("record binary {"));
-	assert!(wit.contains("as-binary: func(n: borrow<node>) -> option<binary>;"));
-}
-
 // ── Collection-mutator naming for `Operands` roles ───────────────────────────
 
 /// `expr = pratt(primary, call-like op with an `Operands` role named `name`)`,

@@ -15,8 +15,7 @@ use crate::{Language, Node, Syntax, SyntaxKind, TokenKind};
 /// position-within-a-tree: reaching the same green node by the same path yields an
 /// equivalent cursor. Because the green tree is a sum of `Token | Syntax`, a
 /// cursor is *uniform* — there is no separate token cursor type. A cursor over a
-/// token simply has no children and carries text; this mirrors the type-erased
-/// (weak) WIT layer, where a single `node` resource is discriminated by its string
+/// token simply has no children and carries text, discriminated by its string
 /// [`kind`](Cursor::kind).
 pub struct Cursor<L>(Arc<CursorData<L>>)
 where
@@ -68,7 +67,7 @@ where
 
 	/// The type-erased, string kind of this node — a rule name like `"program"`
 	/// for a syntax node, a terminal name like `"Word"` for a token. This is the
-	/// kind the weak WIT layer exposes.
+	/// kind [`ErasedNode`](crate::ErasedNode) reports.
 	pub fn kind(&self) -> &'static str {
 		match &self.0.green {
 			Node::Syntax(syntax) => syntax.kind().name(),

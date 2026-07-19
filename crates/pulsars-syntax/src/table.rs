@@ -63,9 +63,9 @@ pub enum Event {
 /// How a run of trivia between two significant tokens is split between the
 /// preceding token (trailing) and the following one (leading).
 ///
-/// Per-grammar config: lives in the [`ParseTable`] (serialized), not on the
-/// `Language` trait, so the single dynamic plugin language can vary it per
-/// loaded grammar.
+/// Per-grammar config: lives in the [`ParseTable`] (serialized), not on the `Language` trait.
+/// A trait method is fixed per language *type*, so it cannot vary for a language whose
+/// grammar is chosen or loaded at runtime; a table field can.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TriviaPolicy {
 	/// All trivia attaches as *leading* to the following token.

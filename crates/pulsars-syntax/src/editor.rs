@@ -1,5 +1,4 @@
-//! A mutable, handle-based view of a syntax tree — the backing store for the
-//! type-erased WIT `node` resource.
+//! A mutable, handle-based view of a syntax tree.
 //!
 //! [`SyntaxEditor`] holds a green root plus a table of **stable handles**, each a
 //! *path* of child indices from the root (decision 5: path + rebasing). A handle
@@ -10,9 +9,7 @@
 //! [`parse_fragment`](crate::parse_fragment) and splice through [`Cursor`] edits,
 //! so unchanged subtrees keep their `Arc` identity.
 //!
-//! This is the generic counterpart of pulsars-core's oxc-fed `SyntaxTree`/`Handle`
-//! — the piece that lets a host serve the WIT `node` resource from *any*
-//! pulsars-syntax language.
+//! It is generic over the language, so one editor implementation serves every grammar.
 
 use crate::{parse_fragment, Cursor, Language, Node, ParseTable, Token};
 
@@ -117,7 +114,7 @@ where
 	}
 
 	/// Whether the node is a leaf token (vs. an interior syntax node) — the
-	/// discriminant for the strong WIT's `node = syntax | token`.
+	/// discriminant of the green `Node = Syntax | Token` sum.
 	pub fn is_token(&self, handle: Handle) -> Option<bool> {
 		Some(self.resolve(handle)?.is_token())
 	}
@@ -174,9 +171,8 @@ where
 		self.replace_with_node(handle, fragment)
 	}
 
-	/// Set a token's text, keeping its kind — the strong WIT's `token.set-text`
-	/// (e.g. renaming an identifier). Structure-preserving. Returns false if stale
-	/// or the node is not a token.
+	/// Set a token's text, keeping its kind (e.g. renaming an identifier).
+	/// Structure-preserving. Returns false if stale or the node is not a token.
 	pub fn set_token_text(&mut self, handle: Handle, text: &str) -> bool {
 		let Some(cursor) = self.resolve(handle) else {
 			return false;

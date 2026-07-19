@@ -1,5 +1,15 @@
-//! Compact (de)serialization of a green tree ([`Node`]) — the form the kernel caches
-//! for a parsed module so plugins can rebuild the tree without re-parsing.
+//! Compact, deterministic (de)serialization of a green tree ([`Node`]) — a parsed tree
+//! reduced to bytes and back, for caching a parse, comparing two trees, or deriving a
+//! durable content address from one.
+//!
+//! **The determinism is a contract, not an accident.** The bytes are a pure function of the
+//! tree's structure — tags, ids, lengths and UTF-8 text in preorder, with fixed-width
+//! little-endian integers — carrying no pointers, no hashes, and no dependence on interning
+//! history or allocation layout. Two structurally identical trees always serialize to
+//! identical bytes, however each was built. That is what lets a caller hash
+//! `serialize_tree(&strip_trivia(root))` and get a stable address for a parsed artifact:
+//! this module guarantees the encoding is reproducible, [`strip_trivia`](crate::strip_trivia)
+//! guarantees the input is canonical, and the choice of hash stays with the caller.
 //!
 //! The encoding is a preorder walk. Each node is a one-byte tag plus its payload:
 //! a **token** carries its terminal id (via [`TokenKind::terminal_id`]) and UTF-8 text;

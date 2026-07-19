@@ -2,21 +2,16 @@ use crate::{Cursor, Language};
 
 /// The type-erased view of a node, with no `L` in sight.
 ///
-/// This is the Rust side of the **weak** (general-purpose) WIT tier: a single
-/// `node` surface that works for *any* language — built-in or plugin-provided —
-/// by speaking in string kinds and byte offsets rather than a language's typed
-/// `SyntaxKind` / `TokenKind`. A host serving the `node` WIT resource holds a
-/// `Box<dyn ErasedNode>` as the resource's representation, so one set of resource
-/// methods covers every grammar.
+/// A single read-only surface that works for *any* language, by speaking in string kinds and
+/// byte offsets rather than a language's typed `SyntaxKind` / `TokenKind`. Code that must
+/// handle trees from more than one grammar — or from a grammar not known at compile time —
+/// works against `Box<dyn ErasedNode>` instead of being generic over `L`.
 ///
-/// Erasure is *free*: any [`Cursor<L>`] is an `ErasedNode` via the blanket impl
-/// below, so the grammar code-generator emits nothing for this tier. A language's
-/// optional **strong**, typed WIT tier is generated separately and is not modelled
-/// here.
+/// Erasure is *free*: any [`Cursor<L>`] is an `ErasedNode` via the blanket impl below, so a
+/// language pays nothing for it and the code generator emits nothing.
 pub trait ErasedNode {
 	/// The string kind — a rule name (`"program"`) for a node, a terminal name
-	/// (`"Word"`) for a token. The kernel maps this onto the curated WIT
-	/// `node-kind` variant set, falling back to `other(name)`.
+	/// (`"Word"`) for a token.
 	fn kind(&self) -> &'static str;
 
 	/// Whether this is a leaf token (vs. an interior syntax node).

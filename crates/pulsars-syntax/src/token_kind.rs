@@ -14,8 +14,8 @@ pub trait TokenKind: Copy + Debug + PartialEq + Hash {
 	/// lexing stays lossless. The parser treats it as garbage to skip-and-wrap.
 	fn error() -> Self;
 
-	/// A stable, human-readable name for this kind (e.g. `"Word"`). This is the
-	/// string the type-erased (weak) WIT layer exposes for token cursors, mirroring
+	/// A stable, human-readable name for this kind (e.g. `"Word"`). This is the string
+	/// the type-erased layer reports for token cursors, mirroring
 	/// [`SyntaxKind::name`](crate::SyntaxKind::name) for nodes.
 	fn name(&self) -> &'static str;
 
