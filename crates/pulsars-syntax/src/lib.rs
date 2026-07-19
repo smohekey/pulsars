@@ -45,8 +45,6 @@ pub use self::{
 	token_reader::TokenReader,
 };
 
-pub use pulsars_syntax_macros::TokenKind;
-
 #[doc(hidden)]
 pub mod __reexported {
 	pub use flate2;

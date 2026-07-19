@@ -29,3 +29,25 @@ pub mod trivia {
 		include!(concat!(env!("OUT_DIR"), "/items_trailing_split.rs"));
 	}
 }
+
+/// The zero-width adjacency guard: the same grammar with and without it, so a test can
+/// attribute a rejected gap to the guard rather than to the token stream.
+pub mod adjacency {
+	pub mod guarded {
+		include!(concat!(env!("OUT_DIR"), "/adjacency_guarded.rs"));
+	}
+	pub mod plain {
+		include!(concat!(env!("OUT_DIR"), "/adjacency_plain.rs"));
+	}
+}
+
+/// A contextual keyword — lexes as itself, accepted where an identifier is expected.
+pub mod contextual {
+	include!(concat!(env!("OUT_DIR"), "/contextual.rs"));
+}
+
+/// `start = e e` over the same conflict, with no Pratt rule involved — the shape that
+/// makes error containment between two elements observable.
+pub mod mini_seq {
+	include!(concat!(env!("OUT_DIR"), "/mini_seq.rs"));
+}

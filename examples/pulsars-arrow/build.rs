@@ -24,7 +24,7 @@
 use std::{env, fs, path::Path};
 
 use pulsars_syntax_builder::{
-	alt, infix, named, named_regex, named_token, node, pratt, repeat, rule, seq, terminal,
+	adjacent, alt, infix, named, named_regex, named_token, node, pratt, repeat, rule, seq, terminal,
 	trivia_regex, Grammar, Language, Rule, Terminal, TriviaPolicy,
 };
 
@@ -117,6 +117,104 @@ fn items(policy: TriviaPolicy) -> Language {
 	.expect("the items grammar is well-formed")
 }
 
+/// `s = Word adjacent()? Colon Word` — the same grammar with and without the
+/// zero-width adjacency guard, so a test can show the guard is what rejects a gap
+/// rather than anything in the token stream.
+fn adjacency(guarded: bool) -> Language {
+	Grammar::build((), |language| {
+		fn word() -> Terminal {
+			terminal("Word", || named_regex("Word", "[a-z]+"))
+		}
+		fn colon() -> Terminal {
+			terminal("Colon", || named_token("Colon", ":"))
+		}
+		let s = rule("s", move |_me| {
+			if guarded {
+				seq((&word(), &adjacent(), &colon(), &word()))
+			} else {
+				seq((&word(), &colon(), &word()))
+			}
+		});
+		language
+			.name("adjacency")
+			.root(s)
+			.trivia(vec![whitespace()])
+	})
+	.expect("the adjacency grammar is well-formed")
+}
+
+/// `stmt = From Word | Let Word` where `from` is a **contextual keyword**: it lexes as
+/// itself but is accepted where an identifier is expected, so `let from` parses.
+fn contextual_keyword() -> Language {
+	Grammar::build((), |language| {
+		fn word() -> Terminal {
+			terminal("Word", || named_regex("Word", "[a-z]+"))
+		}
+		fn from_kw() -> Terminal {
+			terminal("From", || named_token("From", "from").contextual(&word()))
+		}
+		fn let_kw() -> Terminal {
+			terminal("Let", || named_token("Let", "let"))
+		}
+		fn binding() -> Rule {
+			rule("binding", |_me| seq((&let_kw(), &word())))
+		}
+		fn import() -> Rule {
+			rule("import", |_me| seq((&from_kw(), &word())))
+		}
+		fn stmt() -> Rule {
+			rule("stmt", |_me| alt((&binding(), &import())))
+		}
+		language
+			.name("contextual")
+			.root(stmt())
+			.trivia(vec![whitespace()])
+	})
+	.expect("the contextual grammar is well-formed")
+}
+
+/// `start = e e` over the same `(a)` / `(a) => b` conflict, without a Pratt rule in the
+/// way. Two elements is the shape that makes error *containment* observable: a broken
+/// first element must not force a reading onto the second.
+fn mini_sequence() -> Language {
+	Grammar::build((), |language| {
+		fn ident() -> Terminal {
+			terminal("Ident", || named_regex("Ident", "[a-z]+"))
+		}
+		fn lparen() -> Terminal {
+			terminal("LParen", || named_token("LParen", "("))
+		}
+		fn rparen() -> Terminal {
+			terminal("RParen", || named_token("RParen", ")"))
+		}
+		fn fat() -> Terminal {
+			terminal("FatArrow", || named_token("FatArrow", "=>"))
+		}
+		fn e() -> Rule {
+			rule("e", |_me| alt((&ident(), &group())))
+		}
+		fn group() -> Rule {
+			rule("group", |_me| alt((&mini_arrow(), &paren())))
+		}
+		fn mini_arrow() -> Rule {
+			rule("arrow", |_me| {
+				seq((&lparen(), &ident(), &rparen(), &fat(), &e()))
+			})
+		}
+		fn paren() -> Rule {
+			rule("paren", |_me| seq((&lparen(), &e(), &rparen())))
+		}
+		fn start() -> Rule {
+			rule("start", |_me| seq((&e(), &e())))
+		}
+		language
+			.name("mini")
+			.root(start())
+			.trivia(vec![whitespace()])
+	})
+	.expect("the mini grammar is well-formed")
+}
+
 fn main() {
 	let out_dir = env::var("OUT_DIR").expect("OUT_DIR is set by cargo");
 	let out = Path::new(&out_dir);
@@ -162,6 +260,16 @@ fn main() {
 
 	let ast = arrow_language().generate_ast();
 	fs::write(out.join("arrow_ast.rs"), ast).expect("write generated AST");
+
+	for (language, stem) in [
+		(adjacency(true), "adjacency_guarded"),
+		(adjacency(false), "adjacency_plain"),
+		(contextual_keyword(), "contextual"),
+		(mini_sequence(), "mini_seq"),
+	] {
+		let source = language.generate().expect("LL(1)");
+		fs::write(out.join(format!("{stem}.rs")), source).expect("write generated language");
+	}
 
 	println!("cargo::rerun-if-changed=build.rs");
 }
