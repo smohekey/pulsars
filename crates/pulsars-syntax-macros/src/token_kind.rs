@@ -35,7 +35,7 @@ pub fn derive_token_kind(input: TokenStream) -> Result<TokenStream> {
 			.iter()
 			.any(|attr| attr.path().is_ident("trivia"))
 		{
-			trivia_arms.push(quote! { Self::#variant_ident => true });
+			trivia_arms.push(quote! { Self::#variant_ident });
 		}
 
 		// `#[terminal_id(N)]` — the parse-table terminal id this kind corresponds to.
@@ -148,10 +148,7 @@ pub fn derive_token_kind(input: TokenStream) -> Result<TokenStream> {
 	} else {
 		quote! {
 			fn is_trivia(&self) -> bool {
-				match self {
-					#(#trivia_arms,)*
-					_ => false,
-				}
+				::core::matches!(self, #(#trivia_arms)|*)
 			}
 		}
 	};

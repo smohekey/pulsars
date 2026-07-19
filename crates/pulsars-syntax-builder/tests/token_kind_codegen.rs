@@ -48,7 +48,7 @@ fn trivia_terminals_generate_an_is_trivia_override() {
 		"expected an is_trivia override, got:\n{source}"
 	);
 	assert!(
-		source.contains("CalcToken::Whitespace => true"),
+		source.contains("::core::matches!(self, CalcToken::Whitespace)"),
 		"expected Whitespace to be classified as trivia, got:\n{source}"
 	);
 }

@@ -77,10 +77,10 @@ impl Language {
 				forbidden_following_arms.push(quote! { #token::#variant => &[#(#pairs),*] });
 			}
 			if terminal.is_start_anchored() {
-				start_anchored_arms.push(quote! { #token::#variant => true });
+				start_anchored_arms.push(quote! { #token::#variant });
 			}
 			if terminal.is_trivia() {
-				trivia_arms.push(quote! { #token::#variant => true });
+				trivia_arms.push(quote! { #token::#variant });
 			}
 		}
 
@@ -148,10 +148,7 @@ impl Language {
 		} else {
 			quote! {
 				fn is_start_anchored(&self) -> bool {
-					match self {
-						#(#start_anchored_arms,)*
-						_ => false,
-					}
+					::core::matches!(self, #(#start_anchored_arms)|*)
 				}
 			}
 		};
@@ -163,10 +160,7 @@ impl Language {
 		} else {
 			quote! {
 				fn is_trivia(&self) -> bool {
-					match self {
-						#(#trivia_arms,)*
-						_ => false,
-					}
+					::core::matches!(self, #(#trivia_arms)|*)
 				}
 			}
 		};
@@ -523,24 +517,38 @@ impl Language {
 							// `call`'s `callee` then `argument`, both `Expr`) must skip the
 							// children those single roles already claim.
 							let offset = *ordinal.get(&format!("rule:{tty}")).unwrap_or(&0);
+							// Emit the `.skip` only when it does something: `.skip(0)` is a
+							// deny-level clippy lint, and generated code has to lint clean in
+							// its consumer's build.
+							let skip = if offset == 0 {
+								String::new()
+							} else {
+								format!(".skip({offset})")
+							};
+							// Likewise `at + 0` trips `clippy::identity_op`.
+							let shift = if offset == 0 {
+								String::new()
+							} else {
+								format!(" + {offset}")
+							};
 							// The single-item mutators name one element, so they use the role's
 							// singular: a `commands` role yields `push_command` (heuristic), or the
 							// author's explicit item name from `named_as`.
 							let one = mutator_base(role);
 							let _ = write!(
 								body,
-								"\tpub fn {accessor}(&self) -> impl Iterator<Item = {tty}> {{ children(&self.editor, self.handle).skip({offset}) }}\n\
+								"\tpub fn {accessor}(&self) -> impl Iterator<Item = {tty}> {{ children(&self.editor, self.handle){skip} }}\n\
 								 \tpub fn push_{one}(&self, value: &{tty}) -> bool {{\n\
 								 \t\tlet Some(green) = green_of(value) else {{ return false; }};\n\
 								 \t\tlet count = self.editor.borrow().child_count(self.handle).unwrap_or(0);\n\
 								 \t\tself.editor.borrow_mut().insert_child_node(self.handle, count.saturating_sub(1), green).is_some()\n\t}}\n\
 								 \tpub fn insert_{one}(&self, at: usize, value: &{tty}) -> bool {{\n\
 								 \t\tlet Some(green) = green_of(value) else {{ return false; }};\n\
-								 \t\tlet index = nth_child_index::<{tty}>(&self.editor, self.handle, at + {offset})\n\
+								 \t\tlet index = nth_child_index::<{tty}>(&self.editor, self.handle, at{shift})\n\
 								 \t\t\t.unwrap_or_else(|| self.editor.borrow().child_count(self.handle).unwrap_or(1).saturating_sub(1));\n\
 								 \t\tself.editor.borrow_mut().insert_child_node(self.handle, index, green).is_some()\n\t}}\n\
 								 \tpub fn remove_{one}(&self, at: usize) -> bool {{\n\
-								 \t\tmatch nth_child_index::<{tty}>(&self.editor, self.handle, at + {offset}) {{\n\
+								 \t\tmatch nth_child_index::<{tty}>(&self.editor, self.handle, at{shift}) {{\n\
 								 \t\t\tSome(index) => self.editor.borrow_mut().remove_child(self.handle, index),\n\
 								 \t\t\tNone => false,\n\t\t}}\n\t}}\n"
 							);
