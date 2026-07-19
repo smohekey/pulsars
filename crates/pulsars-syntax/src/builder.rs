@@ -317,10 +317,13 @@ where
 		// contextual keyword accepted as its identifier fallback (`const from = 1`) is
 		// recorded as an identifier rather than the keyword. Leading trivia is untouched.
 		if let Some(token) = self.lookahead.take() {
-			// `terminal` comes from the parse table, so the language always has a kind for
-			// it — unlike the deserialization path, where the id is untrusted input.
-			let kind = <L::TokenKind as TokenKind>::from_terminal_id(terminal)
-				.expect("parse-table terminal id has no kind in this language");
+			// Re-kinding is a refinement, not a requirement: a language that does not map
+			// terminal ids (`from_terminal_id` at its `None` default — every hand-written
+			// `#[derive(TokenKind)]` language without `#[terminal_id]`) simply keeps the
+			// keyword kind. Less precise, still lossless, and reachable on *valid* input,
+			// so it must not be an assertion.
+			let kind =
+				<L::TokenKind as TokenKind>::from_terminal_id(terminal).unwrap_or_else(|| token.kind());
 			self.lookahead = Some(self.cache.token(kind, token.value()));
 		}
 		self.advance();

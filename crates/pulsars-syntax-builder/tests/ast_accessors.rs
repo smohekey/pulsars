@@ -28,8 +28,14 @@ fn many_role_mutators_use_heuristic_singular() {
 	}
 
 	let ast = generated_ast(document);
-	assert!(ast.contains("fn commands("), "read accessor keeps the plural");
-	assert!(ast.contains("fn push_command("), "mutator singularizes: {ast}");
+	assert!(
+		ast.contains("fn commands("),
+		"read accessor keeps the plural"
+	);
+	assert!(
+		ast.contains("fn push_command("),
+		"mutator singularizes: {ast}"
+	);
 	assert!(ast.contains("fn insert_command("));
 	assert!(ast.contains("fn remove_command("));
 }
@@ -46,11 +52,20 @@ fn named_as_overrides_the_mutator_singular() {
 	}
 
 	let ast = generated_ast(document);
-	assert!(ast.contains("fn axes("), "read accessor keeps the role name");
-	assert!(ast.contains("fn push_axis("), "explicit item name is used: {ast}");
+	assert!(
+		ast.contains("fn axes("),
+		"read accessor keeps the role name"
+	);
+	assert!(
+		ast.contains("fn push_axis("),
+		"explicit item name is used: {ast}"
+	);
 	assert!(ast.contains("fn insert_axis("));
 	assert!(ast.contains("fn remove_axis("));
-	assert!(!ast.contains("push_axi("), "heuristic singular must not leak through");
+	assert!(
+		!ast.contains("push_axi("),
+		"heuristic singular must not leak through"
+	);
 }
 
 #[test]
@@ -97,5 +112,31 @@ fn mutator_names_are_fixed_at_grammar_construction() {
 	assert!(
 		after.contains("fn push_quux("),
 		"a grammar built *after* the rule should pick it up:\n{after}"
+	);
+}
+
+#[test]
+fn a_role_colliding_with_its_own_mutator_is_rejected() {
+	// A role generates several methods, and they can collide with *each other*:
+	// `named_as("push_item", "item", ..)` names the read accessor `push_item` and the
+	// `Many` collection mutator `push_item` too. Attributing collisions by distinct role
+	// name missed this — the grammar validated and the generated AST then failed to
+	// compile with two `fn push_item`.
+	fn item() -> Rule {
+		rule("item", |_me| (&word()).into())
+	}
+	fn document() -> Rule {
+		rule("document", |_me| {
+			repeat(named_as("push_item", "item", &item()))
+		})
+	}
+
+	let message = match Grammar::build((), |language| language.name("d").root(document())) {
+		Err(error) => error.to_string(),
+		Ok(_) => panic!("a role must not collide with its own mutator"),
+	};
+	assert!(
+		message.contains("push_item"),
+		"the message should name the colliding method: {message}"
 	);
 }

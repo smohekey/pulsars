@@ -134,21 +134,30 @@ pub(crate) fn check_role_name_collisions(
 ) -> Result<(), LanguageError> {
 	let mut collisions = Vec::new();
 	for (rule, rule_roles) in roles {
-		// generated method name -> the role names that produce it (first-seen order).
-		let mut by_method: Vec<(String, Vec<String>)> = Vec::new();
+		// generated method name -> how many methods emit it, and which roles they came
+		// from (deduplicated, first-seen order, for the message).
+		let mut by_method: Vec<(String, usize, Vec<String>)> = Vec::new();
 		for role in rule_roles {
 			for method in role_method_names(role) {
-				match by_method.iter_mut().find(|(m, _)| *m == method) {
-					Some((_, names)) if !names.contains(&role.name) => {
-						names.push(role.name.clone());
+				match by_method.iter_mut().find(|(m, _, _)| *m == method) {
+					Some((_, count, names)) => {
+						// Count every emission, including a second one from the *same* role.
+						// A role emits an accessor and its mutators, and those can collide with
+						// each other: `named_as("push_item", "item", ..)` names the accessor
+						// `push_item` and the `Many` mutator `push_item` too. Attributing by
+						// distinct role name missed that, so the grammar validated and the
+						// generated AST then failed to compile with a duplicate method.
+						*count += 1;
+						if !names.contains(&role.name) {
+							names.push(role.name.clone());
+						}
 					}
-					Some(_) => {}
-					None => by_method.push((method, vec![role.name.clone()])),
+					None => by_method.push((method, 1, vec![role.name.clone()])),
 				}
 			}
 		}
-		for (method, names) in by_method {
-			if names.len() > 1 {
+		for (method, count, names) in by_method {
+			if count > 1 {
 				collisions.push(RoleCollision {
 					rule: rule.clone(),
 					method,
@@ -220,9 +229,12 @@ impl Language {
 		// kinds, so a category lists exactly the node kinds that can appear in its
 		// position (e.g. `expression` inlines `primary`'s members). This keeps category
 		// membership a single level for role resolution — no nested-category recursion.
-		let raw_map: std::collections::HashMap<&str, &[String]> =
-			raw.iter().map(|(n, m)| (n.as_str(), m.as_slice())).collect();
-		raw.iter()
+		let raw_map: std::collections::HashMap<&str, &[String]> = raw
+			.iter()
+			.map(|(n, m)| (n.as_str(), m.as_slice()))
+			.collect();
+		raw
+			.iter()
 			.map(|(name, _)| {
 				let mut concrete = Vec::new();
 				let mut seen = std::collections::HashSet::new();

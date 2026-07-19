@@ -89,3 +89,33 @@ fn whitespace_is_trivia_and_the_generated_kind_says_so() {
 	assert!(!JsonToken::Number.is_trivia());
 	assert!(!JsonToken::LBrace.is_trivia());
 }
+
+#[test]
+fn strings_follow_rfc_8259_rather_than_almost() {
+	// An example that quietly accepts non-JSON is worse than no example. The string
+	// terminal permits only the defined escapes and forbids raw control characters, so
+	// `"\q"` and a literal newline inside a string are rejected, not shrugged at.
+	let table = table();
+
+	for source in [
+		r#""ok""#,
+		r#""a \" b""#,
+		r#""\\""#,
+		r#""\/\b\f\n\r\t""#,
+		r#""é""#,
+		r#""é — non-ASCII is fine""#,
+	] {
+		let (_, errors) = parse(&table, source);
+		assert_eq!(errors, 0, "{source:?} is valid JSON but was rejected");
+	}
+
+	for source in [
+		r#""\q""#,          // not a defined escape
+		"\"raw\nnewline\"", // unescaped control character
+		"\"tab\there\"",
+		r#""\u12""#, // short \u escape
+	] {
+		let (_, errors) = parse(&table, source);
+		assert!(errors > 0, "{source:?} is not valid JSON but was accepted");
+	}
+}

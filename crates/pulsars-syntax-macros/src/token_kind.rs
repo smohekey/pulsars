@@ -22,6 +22,7 @@ pub fn derive_token_kind(input: TokenStream) -> Result<TokenStream> {
 	let mut name_arms: Vec<TokenStream> = Vec::new();
 	let mut trivia_arms: Vec<TokenStream> = Vec::new();
 	let mut terminal_id_arms: Vec<TokenStream> = Vec::new();
+	let mut seen_ids: Vec<(String, u64)> = Vec::new();
 	let mut from_terminal_id_arms: Vec<TokenStream> = Vec::new();
 	let language = get_language(&item)?;
 
@@ -48,6 +49,19 @@ pub fn derive_token_kind(input: TokenStream) -> Result<TokenStream> {
 			.find(|attr| attr.path().is_ident("terminal_id"))
 		{
 			let id: LitInt = attr.parse_args()?;
+			let value: u64 = id.base10_parse()?;
+			// Two variants sharing an id is silently lossy rather than merely redundant:
+			// both serialize to it, but the inverse match resolves it to whichever came
+			// first, so the second kind changes identity across a round trip — and two
+			// different trees can take the same content address. Reject it here; the
+			// generated code would otherwise only warn about an unreachable pattern.
+			if let Some((first, _)) = seen_ids.iter().find(|(_, v)| *v == value) {
+				return Err(Error::new_spanned(
+					attr,
+					format!("duplicate `terminal_id({value})`: already used by `{first}`"),
+				));
+			}
+			seen_ids.push((variant_ident.to_string(), value));
 			terminal_id_arms.push(quote! { Self::#variant_ident => #id });
 			from_terminal_id_arms.push(quote! { #id => Self::#variant_ident });
 		}
@@ -270,5 +284,49 @@ fn derive_mode_dfa(
 			item,
 			format!("Couldn't build DFA {:?}", error),
 		)),
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use quote::quote;
+
+	/// Two variants sharing a `terminal_id` is silently lossy: both serialize to it and
+	/// the inverse resolves to the first, so the second kind changes identity across a
+	/// round trip. The generated code would only warn about an unreachable pattern, so
+	/// the derive has to reject it outright.
+	#[test]
+	fn duplicate_terminal_ids_are_rejected() {
+		let input = quote! {
+			#[language(Dup)]
+			enum DupToken {
+				#[literal("a")] #[terminal_id(0)] A,
+				#[literal("b")] #[terminal_id(0)] B,
+				#[eof] Eof,
+				#[error] Error,
+			}
+		};
+
+		let error = super::derive_token_kind(input).expect_err("duplicate id must not compile");
+		let message = error.to_string();
+		assert!(
+			message.contains("duplicate") && message.contains('A'),
+			"the message should name the earlier variant: {message}"
+		);
+	}
+
+	#[test]
+	fn distinct_terminal_ids_are_accepted() {
+		let input = quote! {
+			#[language(Ok)]
+			enum OkToken {
+				#[literal("a")] #[terminal_id(0)] A,
+				#[literal("b")] #[terminal_id(1)] B,
+				#[eof] Eof,
+				#[error] Error,
+			}
+		};
+
+		assert!(super::derive_token_kind(input).is_ok());
 	}
 }

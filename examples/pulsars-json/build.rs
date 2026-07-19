@@ -21,8 +21,16 @@ use pulsars_syntax_builder::{
 // ── Terminals ────────────────────────────────────────────────────────────────
 
 fn string() -> Terminal {
-	// Body of a JSON string: any char but `"`/`\`, or an escape.
-	terminal("String", || named_regex("String", r#""([^"\\]|\\.)*""#))
+	// RFC 8259 §7 exactly: unescaped is any char except `"`, `\`, and the C0 controls
+	// (so a literal newline inside a string is *not* a string), and the only escapes are
+	// `"\/bfnrt` plus `\uXXXX`. `\\.` would have been shorter but accepts `\q`, which is
+	// not JSON — an example that quietly parses non-JSON is worse than no example.
+	terminal("String", || {
+		named_regex(
+			"String",
+			r#""([^"\\\x00-\x1F]|\\(["\\/bfnrt]|u[0-9a-fA-F]{4}))*""#,
+		)
+	})
 }
 fn number() -> Terminal {
 	terminal("Number", || {
