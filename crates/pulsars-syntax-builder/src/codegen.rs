@@ -404,7 +404,7 @@ fn token_mode_impl(
 						.0
 				});
 
-				&*DFA
+				&DFA
 			}
 
 			fn to_kind(value: u32) -> <Self::Language as ::pulsars_syntax::Language>::TokenKind {

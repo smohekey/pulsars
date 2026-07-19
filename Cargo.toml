@@ -1,6 +1,9 @@
 [workspace]
+# Example languages: each generates its whole front-end from a grammar in `build.rs`,
+# so building the workspace compiles the code generator's own output.
 members = [
-	"crates/*"
+	"crates/*",
+	"examples/*"
 ]
 resolver = "2"
 

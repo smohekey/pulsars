@@ -120,7 +120,7 @@ pub fn derive_token_kind(input: TokenStream) -> Result<TokenStream> {
 						unsafe { ::pulsars_syntax::__reexported::regex_automata::dfa::dense::DFA::from_bytes_unchecked(&BYTES).unwrap().0 }
 					});
 
-					&*DFA
+					&DFA
 				}
 
 				fn to_kind(value: u32) -> <Self::Language as ::pulsars_syntax::Language>::TokenKind {

@@ -236,6 +236,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "pulsars-json"
+version = "0.1.0"
+dependencies = [
+ "pulsars-syntax",
+ "pulsars-syntax-builder",
+]
+
+[[package]]
 name = "pulsars-syntax"
 version = "0.1.0"
 dependencies = [

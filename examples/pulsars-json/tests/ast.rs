@@ -1,0 +1,140 @@
+//! The generated typed AST: reading a document through role accessors, and editing it
+//! through role mutators.
+//!
+//! Every name used here — `Object`, `members()`, `push_member`, `Value::Object` — was
+//! derived from the grammar. Nothing in `build.rs` names them; they follow from the
+//! rule names and the `named()` captures.
+
+use pulsars_json::ast::{self, AstNode, Value};
+
+/// The whole document's current source, read back through the shared editor. Every
+/// typed node holds a clone of the same editor, so this reflects any edit made
+/// through any node.
+fn document(node: &impl AstNode) -> String {
+	node.editor().borrow().text()
+}
+
+// ── Reading ──────────────────────────────────────────────────────────────────
+
+#[test]
+fn a_category_parses_to_its_concrete_variant() {
+	// `value` is transparent, so the typed root is the `Value` enum and each document
+	// lands on the arm matching its concrete kind.
+	assert!(matches!(ast::parse(r#"{"a": 1}"#), Value::Object(_)));
+	assert!(matches!(ast::parse("[1, 2]"), Value::Array(_)));
+	assert!(matches!(ast::parse("null"), Value::Literal(_)));
+	assert!(matches!(ast::parse(r#""text""#), Value::Literal(_)));
+}
+
+#[test]
+fn roles_read_through_as_typed_nodes() {
+	let Value::Object(object) = ast::parse(r#"{"name": "pulsars", "count": 3}"#) else {
+		panic!("expected an object");
+	};
+
+	let members: Vec<_> = object.members().collect();
+	assert_eq!(members.len(), 2);
+
+	// A token role reads as its text; a rule role reads as a typed node.
+	assert_eq!(members[0].key().as_deref(), Some(r#""name""#));
+	assert!(matches!(members[0].value(), Some(Value::Literal(_))));
+	assert_eq!(members[1].key().as_deref(), Some(r#""count""#));
+}
+
+#[test]
+fn nesting_reads_through_the_category() {
+	let Value::Object(object) = ast::parse(r#"{"items": [10, 20, 30]}"#) else {
+		panic!("expected an object");
+	};
+
+	let member = object.members().next().expect("one member");
+	let Some(Value::Array(array)) = member.value() else {
+		panic!("expected the member's value to be an array");
+	};
+
+	assert_eq!(array.elements().count(), 3);
+}
+
+#[test]
+fn trivia_does_not_disturb_role_resolution() {
+	// Roles are resolved by kind and ordinal over the *significant* children, so the
+	// whitespace interleaved as real tree nodes is skipped.
+	let Value::Object(object) = ast::parse("{\n  \"a\" : 1 ,\n  \"b\" : 2\n}") else {
+		panic!("expected an object");
+	};
+
+	let keys: Vec<_> = object
+		.members()
+		.map(|m| m.key().expect("every member has a key"))
+		.collect();
+	assert_eq!(keys, [r#""a""#, r#""b""#]);
+}
+
+// ── Editing ──────────────────────────────────────────────────────────────────
+
+#[test]
+fn a_many_role_gets_singularized_collection_mutators() {
+	// The role is named `members`, so the read accessor keeps the plural while the
+	// single-item mutators take the singular: `push_member`, not `push_members`.
+	let Value::Object(object) = ast::parse(r#"{"a": 1}"#) else {
+		panic!("expected an object");
+	};
+
+	let added = ast::Member::parse(r#""b": 2"#).expect("a member parses standalone");
+	assert!(object.push_member(&added));
+
+	assert_eq!(object.members().count(), 2);
+	assert!(
+		document(&object).contains(r#""b": 2"#),
+		"document after push: {}",
+		document(&object)
+	);
+}
+
+#[test]
+fn edits_are_visible_through_every_handle_onto_the_tree() {
+	// Typed nodes share one editor, so an edit through a child shows up when read
+	// back through the parent — handles stay valid across the edit.
+	let Value::Object(object) = ast::parse(r#"{"a": 1, "b": 2}"#) else {
+		panic!("expected an object");
+	};
+
+	let first = object.members().next().expect("a first member");
+	assert!(first.set_key(r#""renamed""#));
+
+	assert_eq!(
+		object.members().next().and_then(|m| m.key()).as_deref(),
+		Some(r#""renamed""#)
+	);
+	assert!(document(&object).starts_with(r#"{"renamed": 1"#));
+}
+
+#[test]
+fn removing_a_member_shifts_the_rest() {
+	let Value::Object(object) = ast::parse(r#"{"a": 1, "b": 2, "c": 3}"#) else {
+		panic!("expected an object");
+	};
+
+	assert!(object.remove_member(1));
+
+	let keys: Vec<_> = object.members().filter_map(|m| m.key()).collect();
+	assert_eq!(keys, [r#""a""#, r#""c""#]);
+}
+
+#[test]
+fn an_edit_preserves_the_untouched_source_exactly() {
+	// The editor rebuilds only the spine to the edit, so formatting elsewhere — here
+	// the newlines and indentation — survives untouched.
+	let source = "{\n  \"keep\": [1, 2],\n  \"change\": 0\n}";
+	let Value::Object(object) = ast::parse(source) else {
+		panic!("expected an object");
+	};
+
+	let second = object.members().nth(1).expect("a second member");
+	assert!(second.set_key(r#""changed""#));
+
+	assert_eq!(
+		document(&object),
+		"{\n  \"keep\": [1, 2],\n  \"changed\": 0\n}"
+	);
+}
