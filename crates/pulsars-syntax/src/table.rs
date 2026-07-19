@@ -574,9 +574,21 @@ impl ParseTable {
 		driver.close();
 	}
 
-	/// Drive the resilient push-down automaton against `driver`, which both
+	/// Drive the **deterministic** push-down automaton against `driver`, which both
 	/// sources the lookahead (`peek`) and sinks the tree structure, in one pass.
 	/// The calls form a lossless, balanced node stream plus error-recovery nodes.
+	///
+	/// # Not the runtime parser
+	///
+	/// This PDA handles only LL(1) grammars and is **superseded** by the forking
+	/// byte-lockstep driver in `driver.rs`, which is what [`parse`](crate::parse) and
+	/// [`parse_fragment`](crate::parse_fragment) run. Nothing outside this module calls
+	/// it; it survives to exercise a compiled table without a lexer, from a fixed id
+	/// stream (see [`ParseTable::parse`](Self::parse)).
+	///
+	/// The two are separate implementations of the same grammar semantics and *have*
+	/// diverged in behaviour before — so a claim about parsing verified here does not
+	/// automatically hold at runtime, and vice versa.
 	pub fn drive(&self, driver: &mut impl ParseDriver) {
 		self.drive_from(self.start, driver);
 	}
@@ -585,8 +597,11 @@ impl ParseTable {
 	/// symbol. This is what re-parses an edited fragment *as* a given rule: because
 	/// every rule carries its own [`lex_mode`](Self::lex_mode), opening `start`
 	/// reconstructs exactly the lexer-mode context that rule has anywhere in a full
-	/// parse — so a fragment lexes identically in isolation. Used by
-	/// [`parse_fragment`](crate::parse_fragment) for source-string edits.
+	/// parse — so a fragment lexes identically in isolation.
+	///
+	/// Note that [`parse_fragment`](crate::parse_fragment) does *not* come through here:
+	/// it runs the forking driver at `rule` and replays the result. See
+	/// [`drive`](Self::drive) for why this path still exists.
 	pub fn drive_from(&self, start: usize, driver: &mut impl ParseDriver) {
 		let mut stack: Vec<Frame> = vec![Frame::Symbol(Symbol::NonTerminal(start))];
 		// Lexer-mode stack, 1:1 with open `Close` frames: pushed on entering a
@@ -933,9 +948,9 @@ impl ParseTable {
 		self.drive_core(&mut stack, &mut modes, driver);
 	}
 
-	/// Drive the parser over a fixed id stream, collecting the flat [`Event`]
-	/// log. Tests the table in isolation (no lexer); the runtime path is
-	/// [`parse`](crate::parse).
+	/// Drive the deterministic PDA over a fixed id stream, collecting the flat [`Event`]
+	/// log. Tests a compiled table in isolation (no lexer, no forking); the runtime path
+	/// is [`parse`](crate::parse). See [`drive`](Self::drive).
 	pub fn parse(&self, terminals: impl IntoIterator<Item = usize>) -> Vec<Event> {
 		let mut driver = EventDriver::new(terminals.into_iter().collect());
 		self.drive(&mut driver);

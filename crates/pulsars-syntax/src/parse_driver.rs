@@ -8,9 +8,14 @@ use crate::Event;
 /// next. Calls form a balanced, lossless node stream — every token is consumed
 /// by exactly one `advance` (inside a normal node or an error node).
 ///
-/// One impl lexes on demand and builds an interned tree (the runtime
-/// [`parse`](crate::parse)); another ([`EventDriver`]) walks a fixed id stream
-/// and records a flat [`Event`] log for testing the table in isolation.
+/// Two impls: [`EventDriver`] walks a fixed id stream and records a flat [`Event`] log,
+/// which is how a compiled table is tested without a lexer; `LexDriver` lexes on demand
+/// and builds an interned tree.
+///
+/// Neither is the runtime parser any more. [`parse`](crate::parse) runs the forking
+/// driver in `driver.rs` and then *replays* its event log through `LexDriver` — so
+/// `LexDriver` is reached as an event sink, not by driving this PDA. The PDA itself
+/// ([`ParseTable::drive`](crate::ParseTable::drive)) is superseded and test-only.
 pub trait ParseDriver {
 	/// The current lookahead terminal id, lexed in lexer `mode` (0 is the default
 	/// mode), or `usize::MAX` at end of input. Re-lexes if `mode` differs from the
