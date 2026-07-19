@@ -1393,6 +1393,29 @@ where
 						fork.events.push(Event::Close);
 					}
 				}
+				// An *obligation* the grammar still had when the input ran out: a member name,
+				// or a sub-rule (an operand's atom) never entered. Draining these silently is
+				// what let `1 +` and `f(` report a successful parse — the tree stayed lossless,
+				// but nothing recorded that the expression was truncated. Diagnose, then drain
+				// as before.
+				//
+				// `PrattLed` (the climb simply ended) and `PrattClose` (a shared-call return
+				// marker) are *not* obligations — reaching EOF at either is a complete parse, so
+				// they keep falling through to the silent drain below.
+				Some(Frame::MemberName { name }) => {
+					fork.stack = pop_frame(gss, fork.stack);
+					fork.events.push(Event::Diagnostic(format!(
+						"expected '{}'",
+						table.terminal_names.get(name).map_or("?", String::as_str)
+					)));
+				}
+				Some(Frame::Sym(Symbol::NonTerminal(rule))) => {
+					fork.stack = pop_frame(gss, fork.stack);
+					fork.events.push(Event::Diagnostic(format!(
+						"incomplete '{}'",
+						table.rule_names.get(rule).map_or("?", String::as_str)
+					)));
+				}
 				Some(_) => fork.stack = pop_frame(gss, fork.stack), // drop an incomplete frame
 				None => {}
 			}

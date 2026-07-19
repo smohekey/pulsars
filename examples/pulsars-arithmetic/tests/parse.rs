@@ -135,7 +135,12 @@ fn postfix_shaped_operators_chain_left() {
 fn malformed_input_still_round_trips_with_diagnostics() {
 	let table = table();
 
-	for source in ["(1 + 2", "1 + * 2", "1 2", "+", "a[", "a[1", "1 ?"] {
+	for source in [
+		"(1 + 2", "1 + * 2", "1 2", "+", "a[", "a[1", "1 ?",
+		// Truncated Pratt operands: an infix's right operand, a prefix's operand, a
+		// call's argument list and `)`, a member's name, the ternary's alternate.
+		"1 +", "1 -", "~", "f(", "f(1,", "a.", "1 ? 2 :",
+	] {
 		let (text, errors, _) = parse(&table, source);
 		assert_eq!(text, source, "lossless recovery failed for {source:?}");
 		assert!(errors > 0, "expected a diagnostic for {source:?}");
@@ -143,31 +148,23 @@ fn malformed_input_still_round_trips_with_diagnostics() {
 }
 
 #[test]
-fn known_gap_truncated_pratt_operands_are_not_diagnosed() {
-	// KNOWN BUG, pinned here so a fix is noticed rather than silently changing behaviour.
-	//
-	// When the Pratt climb reaches end-of-input where an operand or a closing token was
-	// expected, most operator forms stop without emitting a diagnostic. The tree stays
-	// lossless and the missing role reads back as `None`, but the parse reports
-	// *success* — so a consumer treating "no diagnostics" as "valid" accepts `f(` with
-	// no argument list and no closing paren.
-	//
-	// It is not uniform, which is the strongest sign it is an oversight rather than a
-	// decision. Enforced today: `index` requires its `]` (`a[` diagnoses), and the
-	// ternary requires its `:` (`1 ?` diagnoses). Not enforced: an infix's right
-	// operand, a prefix's operand, a call's argument list and `)`, a member's name, and
-	// the ternary's alternate — all below.
-	//
-	// Contrast `(1 + 2` in the test above, which does diagnose: that unclosed paren is
-	// caught on the ordinary LL(1) path, not the Pratt climb.
+fn complete_expressions_report_no_diagnostics() {
+	// The other half of the recovery contract, and the guard against over-diagnosing:
+	// every construct in the grammar, well-formed, must parse silently.
 	let table = table();
 
-	for source in ["1 +", "1 -", "~", "f(", "f(1,", "a.", "1 ? 2 :"] {
-		let (text, errors, _) = parse(&table, source);
-		assert_eq!(text, source, "still lossless for {source:?}");
-		assert_eq!(
-			errors, 0,
-			"{source:?} now diagnoses — the gap is fixed, so move it to the test above"
-		);
+	for source in [
+		"1 + 2",
+		"f(1, 2)",
+		"f()",
+		"a.b",
+		"a[0]",
+		"1 ? 2 : 3",
+		"~5!",
+		"(1+2)*3",
+		"f(a)[0].b ? ~x! : 1 + 2",
+	] {
+		let (_, errors, _) = parse(&table, source);
+		assert_eq!(errors, 0, "unexpected diagnostics for {source:?}");
 	}
 }
