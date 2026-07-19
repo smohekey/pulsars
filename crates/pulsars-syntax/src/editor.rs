@@ -92,8 +92,8 @@ where
 		Some(self.resolve(handle)?.kind())
 	}
 
-	/// The node's **typed** syntax kind (`None` if stale or a token) — for the strong
-	/// AST layer's enum-based role resolution.
+	/// The node's **typed** syntax kind (`None` if stale or a token) — for the
+	/// generated AST layer's enum-based role resolution.
 	pub fn syntax_kind(&self, handle: Handle) -> Option<L::SyntaxKind> {
 		self.resolve(handle)?.syntax_kind()
 	}

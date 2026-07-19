@@ -56,7 +56,7 @@ where
 	}
 
 	/// The **typed** syntax kind of this node (`Some` for a syntax node, `None` for a
-	/// token). The generated strong AST layer dispatches role resolution on this enum
+	/// token). The generated typed AST layer dispatches role resolution on this enum
 	/// rather than the erased string [`kind`](Self::kind).
 	pub fn syntax_kind(&self) -> Option<L::SyntaxKind> {
 		match &self.0.green {

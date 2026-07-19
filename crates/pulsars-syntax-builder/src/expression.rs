@@ -20,7 +20,7 @@ pub enum Expression {
 	/// over `if-statement | while-statement | …`). Like a plain [`alt`] it compiles to
 	/// one production per member, but the rule is *transparent* — it emits no wrapper
 	/// node, so a `statement` in the tree *is* the concrete `if-statement` directly.
-	/// The strong-AST layer turns it into a genuine sum (`enum Statement { … }`), the
+	/// The typed AST layer turns it into a genuine sum (`enum Statement { … }`), the
 	/// statement analogue of what `pratt` does for expressions.
 	Category(Vec<Expression>),
 }
@@ -34,7 +34,7 @@ pub struct Pratt {
 
 /// One operator of a Pratt rule: the trigger terminal, the node rule it produces, its
 /// position + binding power(s), and the roles its node exposes (operand sub-expressions
-/// and meaningful tokens — the strong-AST accessors).
+/// and meaningful tokens — the typed AST accessors).
 #[derive(Clone, Debug)]
 pub struct PrattOperator {
 	pub terminal: Terminal,

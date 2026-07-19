@@ -1,4 +1,4 @@
-//! The generated strong-AST accessors for `Many` roles: the collection mutators
+//! The generated typed-AST accessors for `Many` roles: the collection mutators
 //! (`push_`/`insert_`/`remove_`) are named from the role's singular — the heuristic
 //! singular of the role name by default, or an explicit item name via `named_as`.
 

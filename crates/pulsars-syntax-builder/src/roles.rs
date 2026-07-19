@@ -1,4 +1,4 @@
-//! Role extraction — the input to the strong, typed AST layer.
+//! Role extraction — the input to the generated typed AST layer.
 //!
 //! A rule's grammar can label sub-expressions with [`named`](crate::named): the
 //! role a child plays in that node (`if-statement`'s `condition`, `consequent`,
@@ -270,9 +270,9 @@ fn flatten_members(
 	}
 }
 
-/// Lower a builder `PrattRole` into a strong-AST [`Role`]. `category` is the Pratt
+/// Lower a builder `PrattRole` into a typed-AST [`Role`]. `category` is the Pratt
 /// rule's name — the type an operand sub-expression points at (a category, resolved
-/// to its concrete member kinds by the strong-AST layer).
+/// to its concrete member kinds by the typed AST layer).
 fn pratt_role(role: &PrattRole, category: &str) -> Role {
 	// The built-in operand/token role names are already singular (`argument`, `index`);
 	// a custom `Operands` role can still carry an explicit item name via `PrattRole.singular`.

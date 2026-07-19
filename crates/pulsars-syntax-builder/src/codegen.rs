@@ -427,7 +427,7 @@ fn format_source(tokens: TokenStream) -> String {
 }
 
 impl Language {
-	/// Generate the **strong, typed Rust `ast` layer**: a newtype per syntax kind
+	/// Generate the **typed Rust `ast` layer**: a newtype per syntax kind
 	/// backed by a shared [`SyntaxEditor`] handle (stable across edits), plus role
 	/// accessors and *mutators* (from `named()` captures).
 	///
@@ -659,7 +659,7 @@ impl Language {
 
 		let header = format!(
 			"// Generated typed AST for `{name}` — editor-backed newtypes with role\n\
-			 // accessors and mutators over the weak tree. Stable handles survive edits.\n\
+			 // accessors and mutators over the type-erased tree. Stable handles survive edits.\n\
 			 // Do not edit.\n\
 			 use std::cell::RefCell;\n\
 			 use std::rc::Rc;\n\
