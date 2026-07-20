@@ -278,6 +278,34 @@ fn nested(policy: TriviaPolicy) -> Language {
 	.expect("the nested grammar is well-formed")
 }
 
+/// `doc = item*` with a line comment that stops before `\n` — so on a CRLF file the
+/// comment token swallows the `\r` and the whitespace token begins with the `\n`,
+/// putting the two halves of one break in two different lexed tokens.
+fn crlf() -> Language {
+	Grammar::build((), |language| {
+		fn word() -> Terminal {
+			terminal("Word", || named_regex("Word", "[a-z]+"))
+		}
+		fn comment() -> Terminal {
+			terminal("Comment", || trivia_regex("Comment", "//[^\n]*"))
+		}
+		fn item() -> Rule {
+			rule("item", |_me| seq((&word(),)))
+		}
+		fn doc() -> Rule {
+			rule("doc", |_me| repeat(&item()))
+		}
+		language
+			.name("crlf")
+			.root(doc())
+			.trivia_policy(TriviaPolicy::Trailing {
+				split_at_newline: true,
+			})
+			.trivia(vec![whitespace(), comment()])
+	})
+	.expect("the crlf grammar is well-formed")
+}
+
 fn main() {
 	let out_dir = env::var("OUT_DIR").expect("OUT_DIR is set by cargo");
 	let out = Path::new(&out_dir);
@@ -347,6 +375,7 @@ fn main() {
 			}),
 			"nested_split",
 		),
+		(crlf(), "crlf"),
 	] {
 		let source = language.generate().expect("LL(1)");
 		fs::write(out.join(format!("{stem}.rs")), source).expect("write generated language");

@@ -67,3 +67,8 @@ pub mod mode_switch {
 pub mod nested {
 	include!(concat!(env!("OUT_DIR"), "/nested_split.rs"));
 }
+
+/// A line comment that stops before `\n`, so a CRLF break is lexed as two tokens.
+pub mod crlf {
+	include!(concat!(env!("OUT_DIR"), "/crlf.rs"));
+}

@@ -415,12 +415,38 @@ where
 		}
 
 		let (through_break, rest) = text.split_at(end);
+		// A `\r` at the very end of this token may have its `\n` in the *next* one — a comment
+		// pattern like `//[^\n]*` swallows the `\r` and leaves the `\n` to begin the following
+		// whitespace token. `\r\n` is one break, so it must not be divided across that seam.
+		let dangling_cr = through_break.ends_with('\r');
 		let through_break = self.cache.token(kind, through_break);
 		if !rest.is_empty() {
 			let rest = self.cache.token(kind, rest);
 			self.leading.insert(0, rest);
 		}
 		self.place(through_break);
+
+		if dangling_cr {
+			self.place_leading_newline();
+		}
+	}
+
+	/// Place a `\n` beginning the next trivia token, completing a `\r\n` whose halves were
+	/// lexed as separate tokens. Does nothing if the next token does not start with one.
+	fn place_leading_newline(&mut self) {
+		if !matches!(self.leading.first(), Some(token) if token.value().starts_with('\n')) {
+			return;
+		}
+
+		let token = self.leading.remove(0);
+		let kind = token.kind();
+		let (newline, rest) = token.value().split_at(1);
+		let newline = self.cache.token(kind, newline);
+		if !rest.is_empty() {
+			let rest = self.cache.token(kind, rest);
+			self.leading.insert(0, rest);
+		}
+		self.place(newline);
 	}
 
 	fn error(&mut self, message: &str) {
@@ -459,19 +485,23 @@ where
 	// `OpenAt`'s absolute event index (see `Event::Marker`).
 	let mut markers: Vec<usize> = Vec::new();
 
-	/// The mode of the next `Advance` at or after `from`, which is the mode the trivia run
-	/// at a close will actually be read in. Trivia can be mode-specific, so a close must
-	/// lex the run the way the parser did rather than in the previous token's mode. Falls
-	/// back to the default mode when no token follows — there is no run left to divide.
-	fn upcoming_mode(events: &[Event], from: usize) -> usize {
-		events[from..]
-			.iter()
-			.find_map(|event| match event {
-				Event::Advance { mode, .. } => Some(*mode),
-				_ => None,
-			})
-			.unwrap_or(0)
-	}
+	// The mode of the next `Advance` at or after each event — the mode the trivia run at a
+	// close will actually be read in, since trivia can be mode-specific. Computed once in a
+	// reverse pass: rescanning the suffix at every close is quadratic in the number of
+	// consecutive closes, which is exactly what a deeply nested tree unwinding at EOF is.
+	// Past the last token there is no run left to divide, so mode 0 will do.
+	let next_modes: Vec<usize> = {
+		let mut modes = vec![0usize; events.len()];
+		let mut current = 0usize;
+		for (index, event) in events.iter().enumerate().rev() {
+			if let Event::Advance { mode, .. } = event {
+				current = *mode;
+			}
+			modes[index] = current;
+		}
+		modes
+	};
+
 	for (index, event) in events.iter().enumerate() {
 		child_cp.push(driver.checkpoint());
 		match event {
@@ -486,7 +516,7 @@ where
 				markers.pop().expect("MarkerEnd without an open Marker");
 			}
 			Event::OpenError => driver.open_error(),
-			Event::Close => driver.close(upcoming_mode(events, index)),
+			Event::Close => driver.close(next_modes[index]),
 			Event::Advance { mode, rekind } => {
 				driver.peek(*mode);
 				match rekind {
