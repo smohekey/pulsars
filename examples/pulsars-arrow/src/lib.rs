@@ -72,3 +72,8 @@ pub mod nested {
 pub mod crlf {
 	include!(concat!(env!("OUT_DIR"), "/crlf.rs"));
 }
+
+/// Whitespace including U+2028 / U+2029, so a split policy must recognise them as breaks.
+pub mod unicode_breaks {
+	include!(concat!(env!("OUT_DIR"), "/unicode_breaks.rs"));
+}

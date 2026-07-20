@@ -306,6 +306,33 @@ fn crlf() -> Language {
 	.expect("the crlf grammar is well-formed")
 }
 
+/// `doc = item*` whose whitespace includes the Unicode LINE and PARAGRAPH separators, so
+/// a split policy has to recognise breaks that are not LF or CR — and a diagnostic can be
+/// raised in the middle of a run.
+fn unicode_breaks() -> Language {
+	Grammar::build((), |language| {
+		fn word() -> Terminal {
+			terminal("Word", || named_regex("Word", "[a-z]+"))
+		}
+		fn item() -> Rule {
+			rule("item", |_me| seq((&word(),)))
+		}
+		fn doc() -> Rule {
+			rule("doc", |_me| repeat(&item()))
+		}
+		language
+			.name("unicodebreaks")
+			.root(doc())
+			.trivia_policy(TriviaPolicy::Trailing {
+				split_at_newline: true,
+			})
+			.trivia(vec![terminal("Ws", || {
+				trivia_regex("Ws", "[ \\t\\r\\n\u{2028}\u{2029}]+")
+			})])
+	})
+	.expect("the unicode-breaks grammar is well-formed")
+}
+
 fn main() {
 	let out_dir = env::var("OUT_DIR").expect("OUT_DIR is set by cargo");
 	let out = Path::new(&out_dir);
@@ -376,6 +403,7 @@ fn main() {
 			"nested_split",
 		),
 		(crlf(), "crlf"),
+		(unicode_breaks(), "unicode_breaks"),
 	] {
 		let source = language.generate().expect("LL(1)");
 		fs::write(out.join(format!("{stem}.rs")), source).expect("write generated language");

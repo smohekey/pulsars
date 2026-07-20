@@ -1,5 +1,11 @@
 use std::rc::Rc;
 
+/// The line terminators this crate recognises: LF, CR, and the Unicode LINE and PARAGRAPH
+/// separators (ECMAScript §12.3 treats all four as line terminators, and the removed
+/// `newline_before` did too). Kept in one place so break *detection* and the *split point*
+/// cannot drift apart.
+const LINE_BREAKS: [char; 4] = ['\n', '\r', '\u{2028}', '\u{2029}'];
+
 use crate::{
 	Cache, Event, Language, Node, Source, Syntax, SyntaxKind, SyntaxTree, Token, TokenKind,
 	TokenReader, TriviaPolicy,
@@ -128,6 +134,11 @@ where
 	pending_start: usize,
 	/// The lexer mode the pending token was lexed in.
 	pending_mode: usize,
+	/// Where a diagnostic replayed now should point. Tracks `offset` for ordinary
+	/// placement, but boundary trivia does not move it: a close placing trailing trivia
+	/// must not shift a diagnostic that follows it in the event stream onto later bytes —
+	/// or, across a line break, onto the next line.
+	diagnostic_offset: usize,
 	/// Whether the run at the current boundary has already been divided by a close, so
 	/// ancestors closing at the same point leave the remainder alone. Cleared once a
 	/// significant token moves past the boundary.
@@ -161,6 +172,7 @@ where
 			lexed: false,
 			pending_start: 0,
 			pending_mode: 0,
+			diagnostic_offset: 0,
 			boundary_divided: false,
 		}
 	}
@@ -201,6 +213,7 @@ where
 
 	fn place(&mut self, token: Token<L>) {
 		self.offset += token.len();
+		self.diagnostic_offset = self.offset;
 		self.children.push(token.into());
 	}
 
@@ -351,6 +364,7 @@ where
 			return;
 		}
 
+		let before = self.diagnostic_offset;
 		// The run is only known once the next significant token has been lexed, and it must
 		// be lexed in the mode that token will use.
 		self.ensure_lexed(next_mode);
@@ -361,7 +375,7 @@ where
 				self
 					.leading
 					.iter()
-					.position(|token| token.value().contains(['\n', '\r']))
+					.position(|token| token.value().contains(LINE_BREAKS))
 			})
 			.flatten();
 
@@ -384,6 +398,8 @@ where
 		}
 
 		self.boundary_divided = true;
+		// Trivia moved into the closing node is tree structure, not parser progress.
+		self.diagnostic_offset = before;
 
 		// The placed trivia is now in the tree, so the pending run starts after it. Without
 		// this, a `peek` in a different mode rewinds to `pending_start` and re-lexes what
@@ -405,12 +421,18 @@ where
 		let kind = token.kind();
 		let text = token.value();
 
-		let mut end = text
-			.find(['\n', '\r'])
-			.expect("only called for a token holding a break")
-			+ 1;
+		let at = text
+			.find(LINE_BREAKS)
+			.expect("only called for a token holding a break");
+		// Past the break itself — which may be several bytes, for U+2028 / U+2029.
+		let mut end = at
+			+ text[at..]
+				.chars()
+				.next()
+				.expect("find returned a char boundary")
+				.len_utf8();
 		// `\r\n` is one break, not two.
-		if text[end - 1..].starts_with('\r') && text[end..].starts_with('\n') {
+		if text[at..].starts_with('\r') && text[end..].starts_with('\n') {
 			end += 1;
 		}
 
@@ -451,7 +473,7 @@ where
 
 	fn error(&mut self, message: &str) {
 		self.diagnostics.push(Diagnostic {
-			offset: self.offset,
+			offset: self.diagnostic_offset,
 			message: message.to_owned(),
 		});
 	}
