@@ -24,8 +24,8 @@
 use std::{env, fs, path::Path};
 
 use pulsars_syntax_builder::{
-	adjacent, alt, infix, named, named_regex, named_token, node, pratt, repeat, rule, seq, terminal,
-	trivia_regex, Grammar, Language, Rule, Terminal, TriviaPolicy,
+	adjacent, alt, infix, named, named_regex, named_token, node, opt, pratt, repeat, rule, seq,
+	terminal, trivia_regex, Grammar, Language, Rule, Terminal, TriviaPolicy,
 };
 
 fn number() -> Terminal {
@@ -333,6 +333,37 @@ fn unicode_breaks() -> Language {
 	.expect("the unicode-breaks grammar is well-formed")
 }
 
+/// `root = maybe item`, `maybe = opt("x")` — a nullable, non-transparent rule that can
+/// close before any source has been consumed. Trivia at the very start of the input has
+/// no preceding node to trail.
+fn nullable() -> Language {
+	Grammar::build((), |language| {
+		fn word() -> Terminal {
+			terminal("Word", || named_regex("Word", "[a-z]+"))
+		}
+		fn marker() -> Terminal {
+			terminal("Marker", || named_token("Marker", "#"))
+		}
+		fn maybe() -> Rule {
+			rule("maybe", |_me| opt(&marker()))
+		}
+		fn item() -> Rule {
+			rule("item", |_me| seq((&word(),)))
+		}
+		fn root() -> Rule {
+			rule("root", |_me| seq((&maybe(), &item())))
+		}
+		language
+			.name("nullable")
+			.root(root())
+			.trivia_policy(TriviaPolicy::Trailing {
+				split_at_newline: false,
+			})
+			.trivia(vec![whitespace()])
+	})
+	.expect("the nullable grammar is well-formed")
+}
+
 fn main() {
 	let out_dir = env::var("OUT_DIR").expect("OUT_DIR is set by cargo");
 	let out = Path::new(&out_dir);
@@ -404,6 +435,7 @@ fn main() {
 		),
 		(crlf(), "crlf"),
 		(unicode_breaks(), "unicode_breaks"),
+		(nullable(), "nullable"),
 	] {
 		let source = language.generate().expect("LL(1)");
 		fs::write(out.join(format!("{stem}.rs")), source).expect("write generated language");

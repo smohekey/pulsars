@@ -77,3 +77,8 @@ pub mod crlf {
 pub mod unicode_breaks {
 	include!(concat!(env!("OUT_DIR"), "/unicode_breaks.rs"));
 }
+
+/// A nullable rule that can close before any source is consumed.
+pub mod nullable {
+	include!(concat!(env!("OUT_DIR"), "/nullable.rs"));
+}

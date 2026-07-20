@@ -120,7 +120,9 @@ where
 	token_id: FromKind,
 	rule_kind: ToKind,
 	children: Vec<Node<L>>,
-	nodes: Vec<(usize, L::SyntaxKind)>,
+	/// Open nodes: where their children start, the byte offset they opened at, and their
+	/// kind. The offset distinguishes a node that spans source from one that closes empty.
+	nodes: Vec<(usize, usize, L::SyntaxKind)>,
 	diagnostics: Vec<Diagnostic>,
 	offset: usize,
 	/// Leading trivia for the pending significant token (lexed on demand).
@@ -285,7 +287,7 @@ where
 
 	fn open(&mut self, rule: usize) {
 		let kind = (self.rule_kind)(rule);
-		self.nodes.push((self.children.len(), kind));
+		self.nodes.push((self.children.len(), self.offset, kind));
 	}
 
 	fn checkpoint(&self) -> usize {
@@ -297,12 +299,12 @@ where
 		// enclose the children emitted since then (the operand parsed before the
 		// operator was seen). `close` already folds `children[start..len]`.
 		let kind = (self.rule_kind)(rule);
-		self.nodes.push((at, kind));
+		self.nodes.push((at, self.offset, kind));
 	}
 
 	fn open_error(&mut self) {
 		let kind = <L::SyntaxKind as SyntaxKind>::error();
-		self.nodes.push((self.children.len(), kind));
+		self.nodes.push((self.children.len(), self.offset, kind));
 	}
 
 	fn advance(&mut self) {
@@ -337,8 +339,15 @@ where
 	/// in the *previous* token's mode can classify it as significant, or consume bytes the
 	/// parser recorded differently.
 	fn close(&mut self, next_mode: usize) {
-		self.place_trailing_trivia(next_mode);
-		let (start, kind) = self.nodes.pop().expect("close without a matching open");
+		// A node that closes without having spanned any source — a nullable rule whose
+		// alternative was absent — has nothing for trivia to *trail*. Handing it the run
+		// would give an absent construct a non-zero width and put the leading trivia of the
+		// following token inside it, so the run stays with what comes next.
+		let opened_at = self.nodes.last().map(|&(_, at, _)| at);
+		if opened_at.is_some_and(|at| self.offset > at) {
+			self.place_trailing_trivia(next_mode);
+		}
+		let (start, _, kind) = self.nodes.pop().expect("close without a matching open");
 		let len = self.children.len();
 		let syntax = self.cache.syntax(kind, &mut self.children, start..len);
 		self.children.push(syntax.into());
