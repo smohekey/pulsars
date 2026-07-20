@@ -120,9 +120,8 @@ where
 	token_id: FromKind,
 	rule_kind: ToKind,
 	children: Vec<Node<L>>,
-	/// Open nodes: where their children start, the byte offset they opened at, and their
-	/// kind. The offset distinguishes a node that spans source from one that closes empty.
-	nodes: Vec<(usize, usize, L::SyntaxKind)>,
+	/// Open nodes: where their children start, and their kind.
+	nodes: Vec<(usize, L::SyntaxKind)>,
 	diagnostics: Vec<Diagnostic>,
 	offset: usize,
 	/// Leading trivia for the pending significant token (lexed on demand).
@@ -287,7 +286,7 @@ where
 
 	fn open(&mut self, rule: usize) {
 		let kind = (self.rule_kind)(rule);
-		self.nodes.push((self.children.len(), self.offset, kind));
+		self.nodes.push((self.children.len(), kind));
 	}
 
 	fn checkpoint(&self) -> usize {
@@ -299,12 +298,12 @@ where
 		// enclose the children emitted since then (the operand parsed before the
 		// operator was seen). `close` already folds `children[start..len]`.
 		let kind = (self.rule_kind)(rule);
-		self.nodes.push((at, self.offset, kind));
+		self.nodes.push((at, kind));
 	}
 
 	fn open_error(&mut self) {
 		let kind = <L::SyntaxKind as SyntaxKind>::error();
-		self.nodes.push((self.children.len(), self.offset, kind));
+		self.nodes.push((self.children.len(), kind));
 	}
 
 	fn advance(&mut self) {
@@ -343,11 +342,19 @@ where
 		// alternative was absent — has nothing for trivia to *trail*. Handing it the run
 		// would give an absent construct a non-zero width and put the leading trivia of the
 		// following token inside it, so the run stays with what comes next.
-		let opened_at = self.nodes.last().map(|&(_, at, _)| at);
-		if opened_at.is_some_and(|at| self.offset > at) {
+		//
+		// The question is asked of the children it is about to enclose, not of `self.offset`:
+		// a Pratt product opens *retroactively* at a checkpoint before its operand, so its
+		// open replays at the offset where it closes and any offset comparison reads it as
+		// empty. The width of what it encloses is the same question without the proxy.
+		let spans_source = self
+			.nodes
+			.last()
+			.is_some_and(|&(start, _)| self.children[start..].iter().any(|child| child.width() > 0));
+		if spans_source {
 			self.place_trailing_trivia(next_mode);
 		}
-		let (start, _, kind) = self.nodes.pop().expect("close without a matching open");
+		let (start, kind) = self.nodes.pop().expect("close without a matching open");
 		let len = self.children.len();
 		let syntax = self.cache.syntax(kind, &mut self.children, start..len);
 		self.children.push(syntax.into());

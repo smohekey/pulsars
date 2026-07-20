@@ -82,3 +82,9 @@ pub mod unicode_breaks {
 pub mod nullable {
 	include!(concat!(env!("OUT_DIR"), "/nullable.rs"));
 }
+
+/// A Pratt product node closing at a boundary under `Trailing` — see
+/// `tests/zero_width_close.rs`.
+pub mod pratt_trailing {
+	include!(concat!(env!("OUT_DIR"), "/pratt_trailing.rs"));
+}

@@ -57,3 +57,30 @@ fn a_node_that_did_span_source_still_takes_its_trailing_run() {
 	assert_eq!(shape, "[[# ][a]]");
 	assert_eq!(span, (0, 2), "the marker and the run it trails");
 }
+
+#[test]
+fn a_retroactively_opened_node_still_takes_its_trailing_run() {
+	// A Pratt product node opens at a checkpoint *before* the operand it encloses, so its
+	// open event replays at the offset where it closes. The zero-width guard must not read
+	// that as "matched nothing": `binary` spans `a+b` and owns the space after it.
+	use pulsars_arrow::pratt_trailing as p;
+
+	let table = p::table();
+	let source = "a+b ;";
+	let (tree, diagnostics) =
+		pulsars_syntax::parse::<p::Pratttrailing, _, _>(&table, source, p::token_id, p::rule_kind);
+	assert!(diagnostics.is_empty(), "unexpected diagnostics");
+	assert_eq!(tree.text(), source, "the tree must stay lossless");
+
+	let cursor = tree.cursor();
+	let binary = cursor
+		.children()
+		.into_iter()
+		.next()
+		.expect("doc has children");
+	assert_eq!(
+		binary.text(),
+		"a+b ",
+		"the product node takes its trailing run"
+	);
+}

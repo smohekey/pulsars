@@ -364,6 +364,43 @@ fn nullable() -> Language {
 	.expect("the nullable grammar is well-formed")
 }
 
+/// `doc = expr Semi`, `expr = pratt(Word, infix("+", binary))` under [`TriviaPolicy::Trailing`].
+/// A Pratt product node opens *retroactively*, at a checkpoint before the operand it
+/// encloses, so its open event replays at the offset where it closes. It has still spanned
+/// source, and must take its trailing run like any other node.
+fn pratt_trailing() -> Language {
+	Grammar::build((), |language| {
+		fn word() -> Terminal {
+			terminal("Word", || named_regex("Word", "[a-z]+"))
+		}
+		fn plus() -> Terminal {
+			terminal("Plus", || named_token("Plus", "+"))
+		}
+		fn semi() -> Terminal {
+			terminal("Semi", || named_token("Semi", ";"))
+		}
+		fn binary() -> Rule {
+			node("binary")
+		}
+		fn expr() -> Rule {
+			rule("expr", |_me| {
+				pratt(&word(), [infix(&plus(), &binary(), 5, 6)])
+			})
+		}
+		fn doc() -> Rule {
+			rule("doc", |_me| seq((&expr(), &semi())))
+		}
+		language
+			.name("pratttrailing")
+			.root(doc())
+			.trivia_policy(TriviaPolicy::Trailing {
+				split_at_newline: false,
+			})
+			.trivia(vec![whitespace()])
+	})
+	.expect("the pratt-trailing grammar is well-formed")
+}
+
 fn main() {
 	let out_dir = env::var("OUT_DIR").expect("OUT_DIR is set by cargo");
 	let out = Path::new(&out_dir);
@@ -436,6 +473,7 @@ fn main() {
 		(crlf(), "crlf"),
 		(unicode_breaks(), "unicode_breaks"),
 		(nullable(), "nullable"),
+		(pratt_trailing(), "pratt_trailing"),
 	] {
 		let source = language.generate().expect("LL(1)");
 		fs::write(out.join(format!("{stem}.rs")), source).expect("write generated language");
