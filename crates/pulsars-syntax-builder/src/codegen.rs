@@ -78,6 +78,7 @@ impl Language {
 		let mut forbidden_following_arms = Vec::new();
 		let mut start_anchored_arms = Vec::new();
 		let mut trivia_arms = Vec::new();
+		let mut breaking_arms = Vec::new();
 		for (id, terminal) in terminals.iter().enumerate() {
 			let variant = format_ident!("{}", pascal_case(terminal.name()));
 			let name = terminal.name();
@@ -95,6 +96,9 @@ impl Language {
 			}
 			if terminal.is_trivia() {
 				trivia_arms.push(quote! { #token::#variant });
+			}
+			if terminal.is_breaking() {
+				breaking_arms.push(quote! { #token::#variant });
 			}
 		}
 
@@ -175,6 +179,18 @@ impl Language {
 			quote! {
 				fn is_trivia(&self) -> bool {
 					::core::matches!(self, #(#trivia_arms)|*)
+				}
+			}
+		};
+
+		// Override `is_breaking` only when the language declares a breaking trivia terminal
+		// (`Terminal::breaking`); otherwise the trait default (false) stands.
+		let is_breaking_fn = if breaking_arms.is_empty() {
+			quote! {}
+		} else {
+			quote! {
+				fn is_breaking(&self) -> bool {
+					::core::matches!(self, #(#breaking_arms)|*)
 				}
 			}
 		};
@@ -291,6 +307,7 @@ impl Language {
 				#forbidden_following_fn
 
 				#is_start_anchored_fn
+				#is_breaking_fn
 
 				#is_trivia_fn
 			}

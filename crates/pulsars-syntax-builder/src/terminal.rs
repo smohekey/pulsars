@@ -61,6 +61,7 @@ impl Terminal {
 			assertion_trigger: self.0.assertion_trigger.clone(),
 			not_followed_by: self.0.not_followed_by.clone(),
 			start_anchored: self.0.start_anchored,
+			breaking: self.0.breaking,
 		}))
 	}
 
@@ -83,6 +84,7 @@ impl Terminal {
 			assertion_trigger: self.0.assertion_trigger.clone(),
 			not_followed_by: self.0.not_followed_by.clone(),
 			start_anchored: self.0.start_anchored,
+			breaking: self.0.breaking,
 		}))
 	}
 
@@ -112,6 +114,7 @@ impl Terminal {
 			assertion_trigger: self.0.assertion_trigger.clone(),
 			not_followed_by: self.0.not_followed_by.clone(),
 			start_anchored: self.0.start_anchored,
+			breaking: self.0.breaking,
 		}))
 	}
 
@@ -142,6 +145,7 @@ impl Terminal {
 				.map(|&(lo, hi)| (lo as u8, hi as u8))
 				.collect(),
 			start_anchored: self.0.start_anchored,
+			breaking: self.0.breaking,
 		}))
 	}
 
@@ -169,6 +173,7 @@ impl Terminal {
 			assertion_trigger: self.0.assertion_trigger.clone(),
 			not_followed_by: self.0.not_followed_by.clone(),
 			start_anchored: true,
+			breaking: self.0.breaking,
 		}))
 	}
 
@@ -176,6 +181,35 @@ impl Terminal {
 	/// [`Terminal::anchored_start`].
 	pub fn is_start_anchored(&self) -> bool {
 		self.0.start_anchored
+	}
+
+	/// A copy of this trivia terminal marked as **breaking**: trivia of this kind carries a
+	/// boundary. A node close places trailing trivia up to and including a breaking token
+	/// (whichever direction the [`TriviaPolicy`](crate::TriviaPolicy) sets for a breakless
+	/// run), and a zero-width break guard treats it as a break. Only meaningful on trivia
+	/// terminals — the compiler rejects it on a significant one.
+	pub fn breaking(&self) -> Terminal {
+		Terminal(Rc::new(Inner {
+			value: self.0.value.clone(),
+			name: self.0.name.clone(),
+			trivia: self.0.trivia,
+			exact: self.0.exact,
+			modes: self.0.modes.clone(),
+			contextual_fallback: self.0.contextual_fallback.clone(),
+			member_fallback: self.0.member_fallback.clone(),
+			assertion: self.0.assertion,
+			assertion_adjacent: self.0.assertion_adjacent,
+			assertion_forbidden: self.0.assertion_forbidden.clone(),
+			assertion_trigger: self.0.assertion_trigger.clone(),
+			not_followed_by: self.0.not_followed_by.clone(),
+			start_anchored: self.0.start_anchored,
+			breaking: true,
+		}))
+	}
+
+	/// Whether this is a **breaking** trivia terminal; see [`Terminal::breaking`].
+	pub fn is_breaking(&self) -> bool {
+		self.0.breaking
 	}
 
 	/// Whether this is a **zero-width assertion** (a [`no_line_terminator`] guard): it
@@ -228,6 +262,7 @@ pub fn not_followed_by_one_of(forbidden: &[&Terminal]) -> Terminal {
 		assertion_trigger: None,
 		not_followed_by: Vec::new(),
 		start_anchored: false,
+		breaking: false,
 	}))
 }
 
@@ -254,6 +289,7 @@ pub fn not_followed_after(trigger: &Terminal, forbidden: &[&Terminal]) -> Termin
 		assertion_trigger: Some(trigger.value().to_owned()),
 		not_followed_by: Vec::new(),
 		start_anchored: false,
+		breaking: false,
 	}))
 }
 
@@ -301,6 +337,10 @@ struct Inner {
 	/// is only a hashbang at the very start — leading trivia advances the offset, so a
 	/// preceding space/comment naturally prevents the match.
 	start_anchored: bool,
+	/// True for a **breaking** trivia terminal (see [`Terminal::breaking`]): trivia of this
+	/// kind carries a boundary — a node close places trailing trivia up to and including it,
+	/// and a zero-width break guard treats it as a break. Only meaningful on trivia terminals.
+	breaking: bool,
 }
 
 impl Inner {
@@ -321,6 +361,7 @@ impl Inner {
 			assertion_trigger: None,
 			not_followed_by: Vec::new(),
 			start_anchored: false,
+			breaking: false,
 		}))
 	}
 }
@@ -390,6 +431,7 @@ pub fn adjacent() -> Terminal {
 		assertion_trigger: None,
 		not_followed_by: Vec::new(),
 		start_anchored: false,
+		breaking: false,
 	}))
 }
 
@@ -416,5 +458,6 @@ pub fn no_line_terminator() -> Terminal {
 		assertion_trigger: None,
 		not_followed_by: Vec::new(),
 		start_anchored: false,
+		breaking: false,
 	}))
 }

@@ -75,6 +75,16 @@ pub trait TokenKind: Copy + Debug + PartialEq + Hash {
 		false
 	}
 
+	/// Whether this trivia kind is **breaking**: it carries a boundary. A node close places
+	/// trailing trivia up to and including a breaking token, and a zero-width break guard
+	/// treats it as a break — the single grammar-declared notion of a break, so placement and
+	/// parsing cannot disagree about one. False for almost every kind; the builder generates
+	/// the override for languages that declare a breaking trivia terminal. Only meaningful
+	/// when [`is_trivia`](Self::is_trivia) is also true.
+	fn is_breaking(&self) -> bool {
+		false
+	}
+
 	/// The token kind for terminal id `id` — the inverse of the generated `token_id`. Used
 	/// to re-kind a contextual keyword that the parser accepted as its identifier fallback
 	/// (`const from = 1`), so a keyword used as a name surfaces as an identifier token in
