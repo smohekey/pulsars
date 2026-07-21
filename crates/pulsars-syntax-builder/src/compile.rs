@@ -117,6 +117,27 @@ pub(crate) fn mode_layout(terminals: &[Terminal]) -> ModeLayout {
 	}
 }
 
+/// Lower a builder [`Guard`] (terminal references) into the runtime [`Predicate`] (terminal
+/// ids), resolving each `TokenIn` set through `idx` into a sorted, deduplicated id set.
+fn lower_guard(guard: &Guard, idx: &FxHashMap<String, usize>) -> Predicate {
+	match guard {
+		Guard::Break => Predicate::Break,
+		Guard::Adjacent => Predicate::Adjacent,
+		Guard::TokenIn { offset, set } => {
+			let mut ids: Vec<usize> = set.iter().map(|t| idx[t.value()]).collect();
+			ids.sort_unstable();
+			ids.dedup();
+			Predicate::TokenIn {
+				offset: *offset,
+				set: ids,
+			}
+		}
+		Guard::Not(inner) => Predicate::Not(Box::new(lower_guard(inner, idx))),
+		Guard::All(members) => Predicate::All(members.iter().map(|m| lower_guard(m, idx)).collect()),
+		Guard::Any(members) => Predicate::Any(members.iter().map(|m| lower_guard(m, idx)).collect()),
+	}
+}
+
 struct Compiler {
 	terminal_idx: FxHashMap<String, usize>,
 	terminal_names: Vec<String>,
@@ -196,29 +217,10 @@ impl Compiler {
 			.collect();
 		// Lower each assertion's guard (terminal references) into the runtime predicate
 		// (terminal ids the driver evaluates against the lookahead).
-		let lower = |guard: &Guard| -> Predicate {
-			fn go(guard: &Guard, idx: &FxHashMap<String, usize>) -> Predicate {
-				match guard {
-					Guard::Break => Predicate::Break,
-					Guard::Adjacent => Predicate::Adjacent,
-					Guard::TokenIn { offset, set } => {
-						let mut ids: Vec<usize> = set.iter().map(|t| idx[t.value()]).collect();
-						ids.sort_unstable();
-						ids.dedup();
-						Predicate::TokenIn {
-							offset: *offset,
-							set: ids,
-						}
-					}
-					Guard::Not(inner) => Predicate::Not(Box::new(go(inner, idx))),
-					Guard::All(members) => Predicate::All(members.iter().map(|m| go(m, idx)).collect()),
-					Guard::Any(members) => Predicate::Any(members.iter().map(|m| go(m, idx)).collect()),
-				}
-			}
-			go(guard, &terminal_idx)
-		};
-		let terminal_predicate: Vec<Option<Predicate>> =
-			guard_value.iter().map(|g| g.as_ref().map(&lower)).collect();
+		let terminal_predicate: Vec<Option<Predicate>> = guard_value
+			.iter()
+			.map(|g| g.as_ref().map(|g| lower_guard(g, &terminal_idx)))
+			.collect();
 
 		let mut rule_idx = FxHashMap::default();
 		let mut rule_names = Vec::with_capacity(rules.len());
@@ -286,18 +288,15 @@ impl Compiler {
 					right_bp: *right_bp,
 					node_rule,
 					form: LedForm::Infix,
-					restricted: false,
+					guard: None,
 				}),
-				OperatorPosition::Postfix {
-					left_bp,
-					restricted,
-				} => led.push(PrattLed {
+				OperatorPosition::Postfix { left_bp, guard } => led.push(PrattLed {
 					terminal,
 					left_bp: *left_bp,
 					right_bp: 0,
 					node_rule,
 					form: LedForm::Postfix,
-					restricted: *restricted,
+					guard: guard.as_ref().map(|g| lower_guard(g, &self.terminal_idx)),
 				}),
 				OperatorPosition::Ternary {
 					left_bp,
@@ -313,7 +312,7 @@ impl Compiler {
 						separator: term(separator),
 						mid: self.rule_idx[&mid.key()],
 					},
-					restricted: false,
+					guard: None,
 				}),
 				OperatorPosition::Index { left_bp, close } => led.push(PrattLed {
 					terminal,
@@ -321,7 +320,7 @@ impl Compiler {
 					right_bp: 0,
 					node_rule,
 					form: LedForm::Index { close: term(close) },
-					restricted: false,
+					guard: None,
 				}),
 				OperatorPosition::Call {
 					left_bp,
@@ -336,7 +335,7 @@ impl Compiler {
 						separator: term(separator),
 						close: term(close),
 					},
-					restricted: false,
+					guard: None,
 				}),
 				OperatorPosition::Member { left_bp, name } => led.push(PrattLed {
 					terminal,
@@ -344,7 +343,7 @@ impl Compiler {
 					right_bp: 0,
 					node_rule,
 					form: LedForm::Member { name: term(name) },
-					restricted: false,
+					guard: None,
 				}),
 				OperatorPosition::Slice { left_bp, close } => led.push(PrattLed {
 					terminal,
@@ -352,7 +351,7 @@ impl Compiler {
 					right_bp: 0,
 					node_rule,
 					form: LedForm::Slice { close: term(close) },
-					restricted: false,
+					guard: None,
 				}),
 				OperatorPosition::Cast { left_bp, rule } => led.push(PrattLed {
 					terminal,
@@ -362,7 +361,7 @@ impl Compiler {
 					form: LedForm::Tail {
 						rule: self.rule_idx[&rule.key()],
 					},
-					restricted: false,
+					guard: None,
 				}),
 				OperatorPosition::InfixRep {
 					left_bp,
@@ -380,7 +379,7 @@ impl Compiler {
 						count: *count,
 						trailing: trailing.as_ref().map(term),
 					},
-					restricted: false,
+					guard: None,
 				}),
 			}
 		}

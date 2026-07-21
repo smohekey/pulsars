@@ -574,7 +574,7 @@ const MAGIC: &[u8; 4] = b"LL1T";
 /// (trivia is a property of the token kind now, not the table) and re-encoded the
 /// trivia-policy tag as direction + splitting modifier. A v13 blob has a different layout
 /// from this byte on, so it must be rejected rather than misread.
-const VERSION: u8 = 15;
+const VERSION: u8 = 16;
 
 struct Writer {
 	buf: Vec<u8>,
@@ -806,7 +806,13 @@ impl ParseTable {
 				w.u8(op.right_bp);
 				w.usize(op.node_rule);
 				w.led_form(op.form);
-				w.u8(op.restricted as u8);
+				match &op.guard {
+					Some(guard) => {
+						w.u8(1);
+						guard.write(&mut w);
+					}
+					None => w.u8(0),
+				}
 			}
 		}
 
@@ -927,14 +933,18 @@ impl ParseTable {
 				let right_bp = r.u8()?;
 				let node_rule = r.usize()?;
 				let form = r.led_form()?;
-				let restricted = r.u8()? != 0;
+				let guard = if r.u8()? != 0 {
+					Some(Predicate::read(&mut r)?)
+				} else {
+					None
+				};
 				led.push(crate::PrattLed {
 					terminal,
 					left_bp,
 					right_bp,
 					node_rule,
 					form,
-					restricted,
+					guard,
 				});
 			}
 			if let Some(slot) = pratt_specs.get_mut(rule) {

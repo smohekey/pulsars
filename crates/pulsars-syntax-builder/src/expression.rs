@@ -1,4 +1,7 @@
-use crate::{Rule, Terminal};
+use crate::{
+	terminal::{break_before, not},
+	Guard, Rule, Terminal,
+};
 
 #[derive(Clone, Debug)]
 pub enum Expression {
@@ -96,9 +99,10 @@ pub enum OperatorPosition {
 	Prefix { right_bp: u8 },
 	/// `lhs op rhs` — `left_bp` gates continuation, `right_bp` is the recursion floor.
 	Infix { left_bp: u8, right_bp: u8 },
-	/// `lhs op` — no right operand; `left_bp` gates continuation. `restricted` marks a
-	/// `[no LineTerminator here]` postfix (ASI: `a [no LT] ++`).
-	Postfix { left_bp: u8, restricted: bool },
+	/// `lhs op` — no right operand; `left_bp` gates continuation. `guard`, when set, is a
+	/// predicate over the operator token the led must satisfy to apply (e.g. `Not(Break)` for a
+	/// break-restricted postfix, so `a⏎++b` is `a` then `++b`).
+	Postfix { left_bp: u8, guard: Option<Guard> },
 	/// `lhs ? mid : rhs` — `separator` is the `:`. `mid` is the pratt rule for the middle
 	/// operand (the consequent), which may differ from the enclosing rule: ECMAScript's
 	/// ConditionalExpression makes the consequent `[+In]` regardless of context, so a no-in
@@ -232,25 +236,31 @@ pub fn postfix(op: &Terminal, node: &Rule, left_bp: u8) -> PrattOperator {
 		node: node.clone(),
 		operator_position: OperatorPosition::Postfix {
 			left_bp,
-			restricted: false,
+			guard: None,
 		},
 		roles: vec![operand("operand"), operator_token()],
 	}
 }
 
-/// A `[no LineTerminator here]` postfix operator (ASI rule 3): like [`postfix`], but it
-/// only applies when no line terminator precedes the operator, so `a⏎++b` is `a` then
-/// `++b` rather than `a++` then `b`.
-pub fn postfix_restricted(op: &Terminal, node: &Rule, left_bp: u8) -> PrattOperator {
+/// A **guarded** postfix operator: like [`postfix`], but it applies only when `guard` holds
+/// against the operator token — an adjacency-gated, break-required, or break-restricted led.
+pub fn postfix_guarded(op: &Terminal, node: &Rule, left_bp: u8, guard: Guard) -> PrattOperator {
 	PrattOperator {
 		terminal: op.clone(),
 		node: node.clone(),
 		operator_position: OperatorPosition::Postfix {
 			left_bp,
-			restricted: true,
+			guard: Some(guard),
 		},
 		roles: vec![operand("operand"), operator_token()],
 	}
+}
+
+/// A **break-restricted** postfix operator: it only applies when no breaking trivia precedes
+/// the operator, so `a⏎++b` is `a` then `++b` rather than `a++` then `b`. A convenience for
+/// [`postfix_guarded`] with `not(break_before())`.
+pub fn postfix_restricted(op: &Terminal, node: &Rule, left_bp: u8) -> PrattOperator {
+	postfix_guarded(op, node, left_bp, not(break_before()))
 }
 
 /// A ternary operator `lhs op mid sep rhs` (e.g. `?:`) producing a `node` node

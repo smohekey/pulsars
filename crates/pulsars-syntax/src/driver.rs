@@ -1244,25 +1244,40 @@ where
 					let mode = fork.mode();
 					let (tok, _, _) = look!(mode);
 					let candidates_all = spec.led_candidates(tok, min_bp);
-					// A break-restricted postfix led is dropped when a break precedes the trigger,
-					// so e.g. `a⏎++b` ends the climb at `a` and `++b` becomes a prefix increment.
-					// The break is the grammar's notion (a breaking trivia kind in the gap), and is
-					// only consulted when such a led is in play.
-					let drop_restricted = (candidates_all.iter().any(|o| o.restricted)
-						|| spec
-							.led
-							.iter()
-							.any(|o| o.terminal == tok && o.left_bp < min_bp && o.restricted))
-						&& fork.lookahead_breaking();
-					let candidates: Vec<PrattLed> = candidates_all
-						.into_iter()
-						.filter(|o| !(drop_restricted && o.restricted))
-						.copied()
-						.collect();
-					let has_stop = spec
-						.led
-						.iter()
-						.any(|o| o.terminal == tok && o.left_bp < min_bp && !(drop_restricted && o.restricted));
+					// A led with a guard applies only when its predicate holds against the operator
+					// token — e.g. a break-restricted postfix (`Not(Break)`) drops across a break, so
+					// `a⏎++b` ends the climb at `a` and `++b` becomes a prefix increment. Evaluate
+					// each candidate's guard (park-aware); leds with no guard always apply.
+					let mut candidates: Vec<PrattLed> = Vec::with_capacity(candidates_all.len());
+					for op in candidates_all {
+						match op.guard.as_ref() {
+							None => candidates.push(op.clone()),
+							Some(guard) => match fork.eval_predicate(guard, bytes, frontier, token_id, mode) {
+								Ok(true) => candidates.push(op.clone()),
+								Ok(false) => {}
+								Err(p) => return Step::Parked(p),
+							},
+						}
+					}
+					// A stop is a lower-precedence led on `tok` (`left_bp < min_bp`) whose guard
+					// holds: it would bind at an outer climb level, so this level must be able to end.
+					let mut has_stop = false;
+					for op in &spec.led {
+						if op.terminal != tok || op.left_bp >= min_bp {
+							continue;
+						}
+						let holds = match op.guard.as_ref() {
+							None => true,
+							Some(guard) => match fork.eval_predicate(guard, bytes, frontier, token_id, mode) {
+								Ok(holds) => holds,
+								Err(p) => return Step::Parked(p),
+							},
+						};
+						if holds {
+							has_stop = true;
+							break;
+						}
+					}
 					let n = candidates.len();
 					fork.stack = pop_frame(gss, fork.stack);
 					if n == 0 {

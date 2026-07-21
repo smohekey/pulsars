@@ -12,8 +12,9 @@ pub use self::{
 	context::{node, rule, terminal, with_config, Grammar},
 	expression::{
 		alt, call, cast, category, index, infix, infix_rep, infix_rep_trailing, member, named,
-		named_as, opt, postfix, postfix_restricted, pratt, prefix, repeat, repeat1, seq, slice,
-		tail_led, ternary, Expression, OperatorPosition, Pratt, PrattOperator, PrattRole, RoleSlot,
+		named_as, opt, postfix, postfix_guarded, postfix_restricted, pratt, prefix, repeat, repeat1,
+		seq, slice, tail_led, ternary, Expression, OperatorPosition, Pratt, PrattOperator, PrattRole,
+		RoleSlot,
 	},
 	language::Language,
 	language_error::{Conflict, LanguageError, RoleCollision},

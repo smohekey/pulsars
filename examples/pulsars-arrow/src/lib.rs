@@ -135,6 +135,17 @@ pub mod restricted_led {
 	}
 }
 
+/// An adjacency-gated postfix led (`postfix_guarded(adjacent_gap())`) vs the plain one — a led
+/// carrying an arbitrary predicate. See `tests/adjacent_led.rs`.
+pub mod adjacent_led {
+	pub mod guarded {
+		include!(concat!(env!("OUT_DIR"), "/adjacent_led_guarded.rs"));
+	}
+	pub mod plain {
+		include!(concat!(env!("OUT_DIR"), "/adjacent_led_plain.rs"));
+	}
+}
+
 /// A member-name keyword (`member_name`), accepted only in member position — see
 /// `tests/member_fallback.rs`.
 pub mod member_fallback {

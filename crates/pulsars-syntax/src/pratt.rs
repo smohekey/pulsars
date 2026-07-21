@@ -11,6 +11,8 @@
 //! `left > right` right-associative; the climb recurses with the right bp and stops
 //! when the next operator's left bp is below the caller's minimum.
 
+use crate::Predicate;
+
 /// The operand (atom) an expression bottoms out at.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PrattAtom {
@@ -34,7 +36,7 @@ pub struct PrattPrefix {
 
 /// A **led** operator (one with a left operand already in hand): infix, postfix, or a
 /// mixfix form with its own tail (ternary, index, call, member).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PrattLed {
 	/// The terminal id that triggers this operator.
 	pub terminal: usize,
@@ -47,10 +49,11 @@ pub struct PrattLed {
 	pub node_rule: usize,
 	/// What the operator's tail looks like.
 	pub form: LedForm,
-	/// `[no LineTerminator here]`: when set, this led only applies if no line terminator
-	/// precedes its trigger token. Realizes ASI's restricted postfix `++`/`--` — a newline
-	/// before the operator makes the led not bind, so `a⏎++b` is `a` then `++b`.
-	pub restricted: bool,
+	/// An optional guard: when `Some`, the led applies only if the [`Predicate`] holds against
+	/// the operator token. A break-restricted postfix (`a⏎++` is `a` then `++b`) is
+	/// `Not(Break)`; adjacency-gated or break-*required* leds are other predicates. `None`
+	/// means the led always applies.
+	pub guard: Option<Predicate>,
 }
 
 /// The tail shape of a led operator — what (if anything) follows the trigger token.

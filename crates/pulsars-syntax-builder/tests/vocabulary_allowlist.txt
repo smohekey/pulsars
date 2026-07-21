@@ -1,9 +1,6 @@
 src/codegen.rs	// (`anchored_start`, e.g. the `#!` hashbang); otherwise the trait default (false) stands.
 src/codegen.rs	/// crate; it references the crate's generated `Javascript`-style `Language` impl
-src/expression.rs	/// A `[no LineTerminator here]` postfix operator (ASI rule 3): like [`postfix`], but it
-src/expression.rs	/// `[no LineTerminator here]` postfix (ASI: `a [no LT] ++`).
 src/expression.rs	/// expression (a `for` header) still allows `in` between `?` and `:` (§13.10).
-src/expression.rs	/// only applies when no line terminator precedes the operator, so `a⏎++b` is `a` then
 src/expression.rs	/// operand (the consequent), which may differ from the enclosing rule: ECMAScript's
 src/terminal.rs	/// `#!` hashbang comment (§12.5): it is only a hashbang at the very start of input, so a
 src/terminal.rs	/// is only a hashbang at the very start — leading trivia advances the offset, so a

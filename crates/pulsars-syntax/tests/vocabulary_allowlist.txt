@@ -5,9 +5,7 @@ src/driver.rs	// at any other start it is not a match (so ` #!` / `//c⏎#!` are
 src/driver.rs	// terminates the statement — the rival reading (ASI, then `;` as a separate
 src/driver.rs	/// the highest-priority complete reading. Validated against Babel's AST: priority ordering
 src/gss.rs	//! is ~85% of wall time on ambiguous TypeScript (we dedup by *path*, not *state*). This
-src/pratt.rs	/// `[no LineTerminator here]`: when set, this led only applies if no line terminator
 src/pratt.rs	/// consequent can be `[+In]` even inside a no-in expression (§13.10).
-src/pratt.rs	/// precedes its trigger token. Realizes ASI's restricted postfix `++`/`--` — a newline
 src/token_kind.rs	/// start-of-input anchor. False for almost every kind; the `#!` hashbang comment (§12.5)
 src/token_kind.rs	/// uses it (it is only a hashbang at the very start). The lexer vetoes a match of this kind
 src/token_reader.rs	// A start-anchored kind (e.g. the `#!` hashbang, §12.5) is only a token at byte offset 0;

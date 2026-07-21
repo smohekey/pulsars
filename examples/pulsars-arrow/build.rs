@@ -24,10 +24,10 @@
 use std::{env, fs, path::Path};
 
 use pulsars_syntax_builder::{
-	adjacent, alt, any, assert, break_before, infix, member, named, named_regex, named_token,
-	no_break_before, node, not, not_followed_after, not_followed_by_one_of, opt, postfix,
-	postfix_restricted, pratt, repeat, rule, seq, terminal, token_in, trivia_regex, Grammar,
-	Language, Rule, Terminal, TriviaPolicy,
+	adjacent, adjacent_gap, alt, any, assert, break_before, infix, member, named, named_regex,
+	named_token, no_break_before, node, not, not_followed_after, not_followed_by_one_of, opt,
+	postfix, postfix_guarded, postfix_restricted, pratt, repeat, rule, seq, terminal, token_in,
+	trivia_regex, Grammar, Language, Rule, Terminal, TriviaPolicy,
 };
 
 fn number() -> Terminal {
@@ -585,6 +585,37 @@ fn restricted_led(restricted: bool) -> Language {
 	.expect("the restricted-led grammar is well-formed")
 }
 
+/// `expr = pratt(word, [postfix|postfix_guarded(Bang, unary, 5, adjacent_gap())])`. The guarded
+/// led applies only when the operator *touches* its operand — `a!` binds, `a !` does not —
+/// showing a led can now carry an arbitrary predicate, not just the break restriction.
+fn adjacent_led(guarded: bool) -> Language {
+	Grammar::build((), |language| {
+		fn word() -> Terminal {
+			terminal("Word", || named_regex("Word", "[a-z]+"))
+		}
+		fn bang() -> Terminal {
+			terminal("Bang", || named_token("Bang", "!"))
+		}
+		fn unary() -> Rule {
+			node("unary")
+		}
+		let expr = rule("expr", move |_me| {
+			let led = if guarded {
+				postfix_guarded(&bang(), &unary(), 5, adjacent_gap())
+			} else {
+				postfix(&bang(), &unary(), 5)
+			};
+			pratt(&word(), [led])
+		});
+		let root = rule("root", move |_me| seq((&expr,)));
+		language
+			.name("adjacent_led")
+			.root(root)
+			.trivia(vec![whitespace()])
+	})
+	.expect("the adjacent-led grammar is well-formed")
+}
+
 /// `expr = pratt(atom, [member(Dot, Ident, member, 5)])`, `atom = Ident | Kw`. The reserved
 /// word `Kw` is accepted as a member name (re-kinded to `Ident`) only when marked with
 /// `member_name` — and, unlike a contextual keyword, only in member position. With and
@@ -742,6 +773,8 @@ fn main() {
 		(two_token(false), "two_token_plain"),
 		(restricted_led(true), "restricted_led_restricted"),
 		(restricted_led(false), "restricted_led_plain"),
+		(adjacent_led(true), "adjacent_led_guarded"),
+		(adjacent_led(false), "adjacent_led_plain"),
 		(member_fallback(true), "member_fallback_marked"),
 		(member_fallback(false), "member_fallback_plain"),
 		(start_anchor(true), "start_anchor_anchored"),
