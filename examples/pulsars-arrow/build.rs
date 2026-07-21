@@ -24,7 +24,7 @@
 use std::{env, fs, path::Path};
 
 use pulsars_syntax_builder::{
-	adjacent, adjacent_gap, alt, any, assert, break_before, infix, member, named, named_regex,
+	adjacent, adjacent_gap, alt, any, assert, break_before, cast, infix, member, named, named_regex,
 	named_token, no_break_before, node, not, not_followed_after, not_followed_by_one_of, opt,
 	postfix, postfix_guarded, postfix_restricted, pratt, repeat, rule, seq, terminal, token_in,
 	trivia_regex, Grammar, Language, Rule, Terminal, TriviaPolicy,
@@ -152,6 +152,71 @@ fn greedy_opt() -> Language {
 			.trivia(vec![whitespace()])
 	})
 	.expect("the greedy-opt grammar is well-formed")
+}
+
+/// A pratt `cast` led (`lhs as <type_ref>`), whose tail is a whole *rule* with a nullable
+/// suffix — the `LedForm::Tail` shape the FOLLOW-seeding at `compile.rs` (A7) special-cases.
+///
+/// ```text
+/// expr      = pratt(word, [ infix(+, binary, 5, 6), cast(as, type_ref, cast, 3) ])
+/// type_ref  = Word (< Word >)?
+/// ```
+///
+/// After `x as T`, the trailing `(< Word >)?` must *reduce* on a following operator so the
+/// climb can continue — `x as T + y`. That needs `+` in FOLLOW(type_ref), which the loop never
+/// reaches through normal productions (a Pratt led is not a production); the Tail-led seeding is
+/// the only thing that puts it there. So this grammar fails to parse `x as T + y` if that
+/// seeding regresses — the first coverage of that path. (Mode 0 only; the mode-crossing leak the
+/// seeding actually hardcodes needs a mode-pinned tail — the next step.)
+fn cast_follow() -> Language {
+	Grammar::build((), |language| {
+		fn word() -> Terminal {
+			terminal("Word", || named_regex("Word", "[a-z]+"))
+		}
+		fn as_kw() -> Terminal {
+			terminal("As", || named_token("As", "as"))
+		}
+		fn plus() -> Terminal {
+			terminal("Plus", || named_token("Plus", "+"))
+		}
+		fn lt() -> Terminal {
+			terminal("Lt", || named_token("Lt", "<"))
+		}
+		fn gt() -> Terminal {
+			terminal("Gt", || named_token("Gt", ">"))
+		}
+		fn binary() -> Rule {
+			node("binary")
+		}
+		fn cast_node() -> Rule {
+			node("cast")
+		}
+		fn type_args() -> Rule {
+			rule("type_args", |_me| seq((&lt(), &word(), &gt())))
+		}
+		fn maybe_args() -> Rule {
+			rule("maybe_args", |_me| opt(&type_args()))
+		}
+		fn type_ref() -> Rule {
+			rule("type_ref", |_me| seq((&word(), &maybe_args())))
+		}
+		fn expr() -> Rule {
+			rule("expr", |_me| {
+				pratt(
+					&word(),
+					[
+						infix(&plus(), &binary(), 5, 6),
+						cast(&as_kw(), &type_ref(), &cast_node(), 3),
+					],
+				)
+			})
+		}
+		language
+			.name("cast_follow")
+			.root(expr())
+			.trivia(vec![whitespace()])
+	})
+	.expect("the cast-follow grammar is well-formed")
 }
 
 /// A minimal `item*` grammar, generated per direction and per whether line breaks are a
@@ -811,6 +876,7 @@ fn main() {
 		(nullable(), "nullable"),
 		(pratt_trailing(), "pratt_trailing"),
 		(greedy_opt(), "greedy_opt"),
+		(cast_follow(), "cast_follow"),
 		// Slice 1 — the previously untested engine machinery, each as a guarded/plain pair.
 		(break_guard(true), "break_guard_guarded"),
 		(break_guard(false), "break_guard_plain"),

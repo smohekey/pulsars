@@ -95,6 +95,12 @@ pub mod greedy_opt {
 	include!(concat!(env!("OUT_DIR"), "/greedy_opt.rs"));
 }
 
+/// A pratt `cast` led whose tail is a rule with a nullable suffix — the `LedForm::Tail`
+/// FOLLOW-seeding path (A7). See `tests/cast_follow.rs`.
+pub mod cast_follow {
+	include!(concat!(env!("OUT_DIR"), "/cast_follow.rs"));
+}
+
 /// A plain zero-width break guard (`no_line_terminator`), with and without it — see
 /// `tests/break_guard.rs`.
 pub mod break_guard {
