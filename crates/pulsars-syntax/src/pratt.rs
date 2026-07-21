@@ -63,9 +63,10 @@ pub enum LedForm {
 	Infix,
 	/// `lhs op` — no right operand.
 	Postfix,
-	/// `lhs ? mid : rhs` — `mid` (the consequent, parsed with pratt rule `mid`) at bp 0, then
-	/// `separator`, then `rhs` at `right_bp`. `mid` may differ from the enclosing rule so the
-	/// consequent can be `[+In]` even inside a no-in expression (§13.10).
+	/// `lhs op mid separator rhs` — the middle operand `mid` (parsed with pratt rule `mid`) at
+	/// bp 0, then `separator`, then `rhs` at `right_bp`. `mid` may name a *different* pratt rule
+	/// than the one this operator lives in, so the middle operand can be parsed under different
+	/// rules than the outer operands when a grammar needs it.
 	Ternary { separator: usize, mid: usize },
 	/// `lhs [ inner ]` — one inner expression at bp 0, then `close`.
 	Index { close: usize },

@@ -106,10 +106,10 @@ pub enum OperatorPosition {
 	/// predicate over the operator token the led must satisfy to apply (e.g. `Not(Break)` for a
 	/// break-restricted postfix, so `a⏎++b` is `a` then `++b`).
 	Postfix { left_bp: u8, guard: Option<Guard> },
-	/// `lhs ? mid : rhs` — `separator` is the `:`. `mid` is the pratt rule for the middle
-	/// operand (the consequent), which may differ from the enclosing rule: ECMAScript's
-	/// ConditionalExpression makes the consequent `[+In]` regardless of context, so a no-in
-	/// expression (a `for` header) still allows `in` between `?` and `:` (§13.10).
+	/// `lhs op mid separator rhs` — `separator` is the second operator (the `:` in `?:`).
+	/// `mid` is the pratt rule for the middle operand, which may be a *different* rule than the
+	/// one this operator lives in, so a grammar can parse the middle operand under different
+	/// rules than the outer operands where that matters.
 	Ternary {
 		left_bp: u8,
 		right_bp: u8,
