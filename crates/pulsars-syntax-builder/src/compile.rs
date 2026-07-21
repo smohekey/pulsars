@@ -261,6 +261,17 @@ impl Compiler {
 		}
 	}
 
+	/// The lexer-mode index `rule` is pinned to (via `Rule::in_mode`), or `None` if it inherits
+	/// its caller's mode. Available during FOLLOW computation because it reads only the pinned
+	/// mode *names*, not the resolved `lex_mode` table (which is built later).
+	fn pinned_mode(&self, rule: usize) -> Option<usize> {
+		self
+			.rule_mode_name
+			.get(rule)
+			.and_then(Option::as_ref)
+			.map(|name| self.mode_index[name])
+	}
+
 	/// Lower a builder `Pratt` (terminal/rule references) into the runtime
 	/// [`PrattSpec`] (terminal/rule *ids*) the table carries.
 	fn build_pratt_spec(&self, pratt: &Pratt) -> PrattSpec {
@@ -596,9 +607,20 @@ impl Compiler {
 					// a cast is a rarer, genuinely mode-crossing case.)
 					for led in &spec.led {
 						if let LedForm::Tail { rule: tail } = led.form {
+							// The tail rule reduces by lexing its lookahead in the mode it runs in, so
+							// only seed tokens that mode can read. That is the tail's own pinned mode if
+							// it has one, else the pratt rule's (the tail is entered from this led), else
+							// mode 0 for a fully-inheriting chain rooted at the default.
+							let tail_mode = self
+								.pinned_mode(tail)
+								.or_else(|| self.pinned_mode(r))
+								.unwrap_or(0);
 							for &t in &seeds {
-								let mode_ok =
-									t >= terminal_count || self.terminal_modes.get(t).is_some_and(|m| m.contains(&0));
+								let mode_ok = t >= terminal_count
+									|| self
+										.terminal_modes
+										.get(t)
+										.is_some_and(|m| m.contains(&tail_mode));
 								if mode_ok && follow[tail].insert(t) {
 									changed = true;
 								}

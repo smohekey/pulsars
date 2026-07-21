@@ -219,6 +219,67 @@ fn cast_follow() -> Language {
 	.expect("the cast-follow grammar is well-formed")
 }
 
+/// As [`cast_follow`], but the whole pratt is pinned to a non-default lexer mode `"type"`, and
+/// every token lives only in that mode. The cast tail (`type_ref`) therefore reduces by lexing
+/// its lookahead in `"type"`, not mode 0 — so the FOLLOW-seeding's hardcoded `m.contains(&0)`
+/// gate (A7) asks the wrong mode. It drops `+` (which is in `"type"`, not mode 0), so the tail
+/// cannot reduce before it: `x as t + y` should fail under the mode-0 gate and parse once the
+/// gate derives the tail's actual mode. `tests/cast_mode.rs` measures which.
+fn cast_mode() -> Language {
+	Grammar::build((), |language| {
+		fn word() -> Terminal {
+			terminal("Word", || named_regex("Word", "[a-z]+").in_modes(["type"]))
+		}
+		fn as_kw() -> Terminal {
+			terminal("As", || named_token("As", "as").in_modes(["type"]))
+		}
+		fn plus() -> Terminal {
+			terminal("Plus", || named_token("Plus", "+").in_modes(["type"]))
+		}
+		fn lt() -> Terminal {
+			terminal("Lt", || named_token("Lt", "<").in_modes(["type"]))
+		}
+		fn gt() -> Terminal {
+			terminal("Gt", || named_token("Gt", ">").in_modes(["type"]))
+		}
+		fn binary() -> Rule {
+			node("binary")
+		}
+		fn cast_node() -> Rule {
+			node("cast")
+		}
+		fn type_args() -> Rule {
+			rule("type_args", |_me| seq((&lt(), &word(), &gt())))
+		}
+		fn maybe_args() -> Rule {
+			rule("maybe_args", |_me| opt(&type_args()))
+		}
+		fn type_ref() -> Rule {
+			rule("type_ref", |_me| seq((&word(), &maybe_args())))
+		}
+		fn expr() -> Rule {
+			let r = rule("expr", |_me| {
+				pratt(
+					&word(),
+					[
+						infix(&plus(), &binary(), 5, 6),
+						cast(&as_kw(), &type_ref(), &cast_node(), 3),
+					],
+				)
+			});
+			r.in_mode("type");
+			r
+		}
+		language
+			.name("cast_mode")
+			.root(expr())
+			.trivia(vec![terminal("Ws", || {
+				trivia_regex("Ws", r"[ \t]+").in_modes(["type"])
+			})])
+	})
+	.expect("the cast-mode grammar is well-formed")
+}
+
 /// A minimal `item*` grammar, generated per direction and per whether line breaks are a
 /// breaking trivia kind, so the four combinations can be compared on identical input. A
 /// non-breaking variant lumps breaks into one whitespace kind; a breaking variant splits them
@@ -877,6 +938,7 @@ fn main() {
 		(pratt_trailing(), "pratt_trailing"),
 		(greedy_opt(), "greedy_opt"),
 		(cast_follow(), "cast_follow"),
+		(cast_mode(), "cast_mode"),
 		// Slice 1 — the previously untested engine machinery, each as a guarded/plain pair.
 		(break_guard(true), "break_guard_guarded"),
 		(break_guard(false), "break_guard_plain"),

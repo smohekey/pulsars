@@ -101,6 +101,12 @@ pub mod cast_follow {
 	include!(concat!(env!("OUT_DIR"), "/cast_follow.rs"));
 }
 
+/// The same cast, but the whole pratt is pinned to a non-default lexer mode (the A7 mode leak)
+/// — see `tests/cast_mode.rs`.
+pub mod cast_mode {
+	include!(concat!(env!("OUT_DIR"), "/cast_mode.rs"));
+}
+
 /// A plain zero-width break guard (`no_line_terminator`), with and without it — see
 /// `tests/break_guard.rs`.
 pub mod break_guard {
