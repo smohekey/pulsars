@@ -185,13 +185,7 @@ fn operator_position_terminals(operator_position: &OperatorPosition) -> Vec<&Ter
 			separator, close, ..
 		} => vec![separator, close],
 		OperatorPosition::Member { name, .. } => vec![name],
-		OperatorPosition::InfixRep {
-			extra, trailing, ..
-		} => {
-			let mut ts = vec![extra];
-			ts.extend(trailing.as_ref());
-			ts
-		}
+		OperatorPosition::InfixSeq { tail, .. } => tail.iter().collect(),
 		// A cast's tail is a rule, not a terminal — collected via `operator_position_rules`.
 		OperatorPosition::Cast { .. } => Vec::new(),
 	}

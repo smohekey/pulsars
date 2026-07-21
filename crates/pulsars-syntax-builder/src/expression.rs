@@ -131,16 +131,14 @@ pub enum OperatorPosition {
 	},
 	/// `lhs . name`.
 	Member { left_bp: u8, name: Terminal },
-	/// `lhs op <extra×count> <trailing?> rhs` — a multi-char operator rebuilt from a
-	/// repeated single-char token (JS `>>` / `>>>` from `>`), with an optional differing
-	/// `trailing` token for the `>`-prefixed compound forms (`>=`, `>>=`, `>>>=`).
-	/// Left-assoc if `left_bp < right_bp`.
-	InfixRep {
+	/// `lhs op <tail…> rhs` — a multi-token operator rebuilt from single tokens: the trigger,
+	/// then the exact `tail` sequence, then the right operand. Keeps each piece its own token
+	/// (a shift `>>` is `>` + `[>]`; `>>=` is `>` + `[>, =]`) so runs like `Foo<Bar<T>>=x` split
+	/// cleanly. Left-assoc if `left_bp < right_bp`.
+	InfixSeq {
 		left_bp: u8,
 		right_bp: u8,
-		extra: Terminal,
-		count: u8,
-		trailing: Option<Terminal>,
+		tail: Vec<Terminal>,
 	},
 }
 
@@ -190,18 +188,8 @@ pub fn infix_rep(
 	left_bp: u8,
 	right_bp: u8,
 ) -> PrattOperator {
-	PrattOperator {
-		terminal: op.clone(),
-		node: node.clone(),
-		operator_position: OperatorPosition::InfixRep {
-			left_bp,
-			right_bp,
-			extra: op.clone(),
-			count,
-			trailing: None,
-		},
-		roles: vec![operand("lhs"), operand("rhs")],
-	}
+	let tail: Vec<&Terminal> = std::iter::repeat_n(op, count as usize).collect();
+	infix_seq(op, &tail, node, left_bp, right_bp)
 }
 
 /// Like [`infix_rep`], but the operator's symbol is `count + 1` copies of `op` followed
@@ -217,15 +205,29 @@ pub fn infix_rep_trailing(
 	left_bp: u8,
 	right_bp: u8,
 ) -> PrattOperator {
+	let mut tail: Vec<&Terminal> = std::iter::repeat_n(op, count as usize).collect();
+	tail.push(trailing);
+	infix_seq(op, &tail, node, left_bp, right_bp)
+}
+
+/// An infix operator whose symbol is the trigger `op` followed by the exact token sequence
+/// `tail` (e.g. `op` `>`, `tail` `[>]` for a shift `>>`; `tail` `[>, =]` for `>>=`). Each piece
+/// stays a single token, so overlapping runs like `Foo<Bar<T>>=x` split and close cleanly. The
+/// general form behind [`infix_rep`] / [`infix_rep_trailing`]. Roles `lhs`, `rhs`.
+pub fn infix_seq(
+	op: &Terminal,
+	tail: &[&Terminal],
+	node: &Rule,
+	left_bp: u8,
+	right_bp: u8,
+) -> PrattOperator {
 	PrattOperator {
 		terminal: op.clone(),
 		node: node.clone(),
-		operator_position: OperatorPosition::InfixRep {
+		operator_position: OperatorPosition::InfixSeq {
 			left_bp,
 			right_bp,
-			extra: op.clone(),
-			count,
-			trailing: Some(trailing.clone()),
+			tail: tail.iter().map(|t| (*t).clone()).collect(),
 		},
 		roles: vec![operand("lhs"), operand("rhs")],
 	}

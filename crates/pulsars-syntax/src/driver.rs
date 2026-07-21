@@ -1408,51 +1408,48 @@ where
 			node_rule: op.node_rule,
 		});
 		let t = |sym| Frame::Sym(Symbol::Terminal(sym));
-		match op.form {
+		match &op.form {
 			LedForm::Infix => push(Frame::PrattExpr {
 				rule,
 				min_bp: op.right_bp,
 			}),
 			LedForm::Postfix => {}
 			LedForm::Ternary { separator, mid } => {
-				// The consequent uses its own pratt rule (`[+In]` even in a no-in context).
+				// The consequent uses its own pratt rule (a distinct middle-operand rule).
 				push(Frame::PrattExpr {
 					rule,
 					min_bp: op.right_bp,
 				});
-				push(t(separator));
+				push(t(*separator));
 				push(Frame::PrattExpr {
-					rule: mid,
+					rule: *mid,
 					min_bp: 0,
 				});
 			}
 			LedForm::Index { close } => {
-				push(t(close));
+				push(t(*close));
 				push(Frame::PrattExpr { rule, min_bp: 0 });
 			}
-			LedForm::Slice { close } => push(Frame::SliceTail { rule, close }),
-			LedForm::Tail { rule: tail } => push(Frame::Sym(Symbol::NonTerminal(tail))),
+			LedForm::Slice { close } => push(Frame::SliceTail {
+				rule,
+				close: *close,
+			}),
+			LedForm::Tail { rule: tail } => push(Frame::Sym(Symbol::NonTerminal(*tail))),
 			LedForm::Call { separator, close } => push(Frame::PrattArgs {
 				rule,
-				separator,
-				close,
+				separator: *separator,
+				close: *close,
 				expect_arg: true,
 			}),
-			LedForm::Member { name } => push(Frame::MemberName { name }),
-			LedForm::InfixRep {
-				extra,
-				count,
-				trailing,
-			} => {
+			LedForm::Member { name } => push(Frame::MemberName { name: *name }),
+			LedForm::InfixSeq { tail } => {
 				push(Frame::PrattExpr {
 					rule,
 					min_bp: op.right_bp,
 				});
-				if let Some(t2) = trailing {
-					push(t(t2));
-				}
-				for _ in 0..count {
-					push(t(extra));
+				// Consume the tail tokens in order after the trigger (pushed reversed onto the stack).
+				for &tok in tail.iter().rev() {
+					push(t(tok));
 				}
 			}
 		}

@@ -374,21 +374,17 @@ impl Compiler {
 					},
 					guard: None,
 				}),
-				OperatorPosition::InfixRep {
+				OperatorPosition::InfixSeq {
 					left_bp,
 					right_bp,
-					extra,
-					count,
-					trailing,
+					tail,
 				} => led.push(PrattLed {
 					terminal,
 					left_bp: *left_bp,
 					right_bp: *right_bp,
 					node_rule,
-					form: LedForm::InfixRep {
-						extra: term(extra),
-						count: *count,
-						trailing: trailing.as_ref().map(term),
+					form: LedForm::InfixSeq {
+						tail: tail.iter().map(term).collect(),
 					},
 					guard: None,
 				}),
@@ -890,21 +886,16 @@ fn pratt_operand_followers(spec: &PrattSpec) -> Vec<usize> {
 	let mut out = Vec::new();
 	for led in &spec.led {
 		out.push(led.terminal);
-		match led.form {
+		match &led.form {
 			LedForm::Infix | LedForm::Postfix | LedForm::Tail { .. } => {}
-			LedForm::Ternary { separator, .. } => out.push(separator),
-			LedForm::Index { close } | LedForm::Slice { close } => out.push(close),
+			LedForm::Ternary { separator, .. } => out.push(*separator),
+			LedForm::Index { close } | LedForm::Slice { close } => out.push(*close),
 			LedForm::Call { separator, close } => {
-				out.push(separator);
-				out.push(close);
+				out.push(*separator);
+				out.push(*close);
 			}
-			LedForm::Member { name } => out.push(name),
-			LedForm::InfixRep {
-				extra, trailing, ..
-			} => {
-				out.push(extra);
-				out.extend(trailing);
-			}
+			LedForm::Member { name } => out.push(*name),
+			LedForm::InfixSeq { tail } => out.extend(tail.iter().copied()),
 		}
 	}
 	out
@@ -963,20 +954,15 @@ fn direct_terminals(prods: &[Vec<Symbol>], pratt: Option<&PrattSpec>) -> Vec<usi
 		}
 		for led in &spec.led {
 			terms.push(led.terminal);
-			match led.form {
-				LedForm::Ternary { separator, .. } => terms.push(separator),
-				LedForm::Index { close } | LedForm::Slice { close } => terms.push(close),
+			match &led.form {
+				LedForm::Ternary { separator, .. } => terms.push(*separator),
+				LedForm::Index { close } | LedForm::Slice { close } => terms.push(*close),
 				LedForm::Call { separator, close } => {
-					terms.push(separator);
-					terms.push(close);
+					terms.push(*separator);
+					terms.push(*close);
 				}
-				LedForm::Member { name } => terms.push(name),
-				LedForm::InfixRep {
-					extra, trailing, ..
-				} => {
-					terms.push(extra);
-					terms.extend(trailing);
-				}
+				LedForm::Member { name } => terms.push(*name),
+				LedForm::InfixSeq { tail } => terms.extend(tail.iter().copied()),
 				LedForm::Infix | LedForm::Postfix | LedForm::Tail { .. } => {}
 			}
 		}

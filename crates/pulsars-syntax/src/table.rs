@@ -574,7 +574,7 @@ const MAGIC: &[u8; 4] = b"LL1T";
 /// (trivia is a property of the token kind now, not the table) and re-encoded the
 /// trivia-policy tag as direction + splitting modifier. A v13 blob has a different layout
 /// from this byte on, so it must be rejected rather than misread.
-const VERSION: u8 = 16;
+const VERSION: u8 = 17;
 
 struct Writer {
 	buf: Vec<u8>,
@@ -660,50 +660,41 @@ impl Writer {
 		}
 	}
 
-	fn led_form(&mut self, form: LedForm) {
+	fn led_form(&mut self, form: &LedForm) {
 		match form {
 			LedForm::Infix => self.u8(0),
 			LedForm::Postfix => self.u8(1),
 			LedForm::Ternary { separator, mid } => {
 				self.u8(2);
-				self.usize(separator);
-				self.usize(mid);
+				self.usize(*separator);
+				self.usize(*mid);
 			}
 			LedForm::Index { close } => {
 				self.u8(3);
-				self.usize(close);
+				self.usize(*close);
 			}
 			LedForm::Call { separator, close } => {
 				self.u8(4);
-				self.usize(separator);
-				self.usize(close);
+				self.usize(*separator);
+				self.usize(*close);
 			}
 			LedForm::Member { name } => {
 				self.u8(5);
-				self.usize(name);
+				self.usize(*name);
 			}
 			LedForm::Slice { close } => {
 				self.u8(6);
-				self.usize(close);
+				self.usize(*close);
 			}
 			LedForm::Tail { rule } => {
 				self.u8(7);
-				self.usize(rule);
+				self.usize(*rule);
 			}
-			LedForm::InfixRep {
-				extra,
-				count,
-				trailing,
-			} => {
+			LedForm::InfixSeq { tail } => {
 				self.u8(8);
-				self.usize(extra);
-				self.u8(count);
-				match trailing {
-					Some(t) => {
-						self.u8(1);
-						self.usize(t);
-					}
-					None => self.u8(0),
+				self.usize(tail.len());
+				for &tok in tail {
+					self.usize(tok);
 				}
 			}
 		}
@@ -809,7 +800,7 @@ impl ParseTable {
 				w.u8(op.left_bp);
 				w.u8(op.right_bp);
 				w.usize(op.node_rule);
-				w.led_form(op.form);
+				w.led_form(&op.form);
 				match &op.guard {
 					Some(guard) => {
 						w.u8(1);
@@ -1110,14 +1101,14 @@ impl<'a> Reader<'a> {
 			7 => LedForm::Tail {
 				rule: self.usize()?,
 			},
-			8 => LedForm::InfixRep {
-				extra: self.usize()?,
-				count: self.u8()?,
-				trailing: match self.u8()? {
-					0 => None,
-					_ => Some(self.usize()?),
-				},
-			},
+			8 => {
+				let len = self.usize()?;
+				let mut tail = Vec::with_capacity(len);
+				for _ in 0..len {
+					tail.push(self.usize()?);
+				}
+				LedForm::InfixSeq { tail }
+			}
 			value => {
 				return Err(DeserializeError::InvalidTag {
 					field: "LedForm",

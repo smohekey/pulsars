@@ -118,6 +118,12 @@ pub mod name_slot {
 	}
 }
 
+/// A pratt operator built from an arbitrary token sequence (`infix_seq`, A9) — see
+/// `tests/op_seq.rs`.
+pub mod op_seq {
+	include!(concat!(env!("OUT_DIR"), "/op_seq.rs"));
+}
+
 /// A plain zero-width break guard (`no_line_terminator`), with and without it — see
 /// `tests/break_guard.rs`.
 pub mod break_guard {

@@ -24,10 +24,10 @@
 use std::{env, fs, path::Path};
 
 use pulsars_syntax_builder::{
-	adjacent, adjacent_gap, alt, any, assert, break_before, cast, infix, member, name_slot, named,
-	named_regex, named_token, no_break_before, node, not, not_followed_after, not_followed_by_one_of,
-	opt, postfix, postfix_guarded, postfix_restricted, pratt, repeat, rule, seq, terminal, token_in,
-	trivia_regex, Grammar, Language, Rule, Terminal, TriviaPolicy,
+	adjacent, adjacent_gap, alt, any, assert, break_before, cast, infix, infix_seq, member,
+	name_slot, named, named_regex, named_token, no_break_before, node, not, not_followed_after,
+	not_followed_by_one_of, opt, postfix, postfix_guarded, postfix_restricted, pratt, repeat, rule,
+	seq, terminal, token_in, trivia_regex, Grammar, Language, Rule, Terminal, TriviaPolicy,
 };
 
 fn number() -> Terminal {
@@ -315,6 +315,44 @@ fn name_slot_pos(use_slot: bool) -> Language {
 			.trivia(vec![whitespace()])
 	})
 	.expect("the name-slot grammar is well-formed")
+}
+
+/// A pratt operator whose symbol is an arbitrary *token sequence* rebuilt from single tokens
+/// (A9): `expr = pratt(word, [ infix_seq(At, [Hash, Bang], binary, 5, 6) ])`, so the operator
+/// is `@` followed by `#` `!` — three *different* tokens. The old `infix_rep` could only repeat
+/// one token plus a trailing; a mixed sequence like this was inexpressible. Keeping each piece
+/// its own token is what lets overlapping runs split (the `>>` / `>>=` motivation), now general.
+fn op_seq() -> Language {
+	Grammar::build((), |language| {
+		fn word() -> Terminal {
+			terminal("Word", || named_regex("Word", "[a-z]+"))
+		}
+		fn at() -> Terminal {
+			terminal("At", || named_token("At", "@"))
+		}
+		fn hash() -> Terminal {
+			terminal("Hash", || named_token("Hash", "#"))
+		}
+		fn bang() -> Terminal {
+			terminal("Bang", || named_token("Bang", "!"))
+		}
+		fn binary() -> Rule {
+			node("binary")
+		}
+		fn expr() -> Rule {
+			rule("expr", |_me| {
+				pratt(
+					&word(),
+					[infix_seq(&at(), &[&hash(), &bang()], &binary(), 5, 6)],
+				)
+			})
+		}
+		language
+			.name("op_seq")
+			.root(expr())
+			.trivia(vec![whitespace()])
+	})
+	.expect("the op-seq grammar is well-formed")
 }
 
 /// A minimal `item*` grammar, generated per direction and per whether line breaks are a
@@ -978,6 +1016,7 @@ fn main() {
 		(cast_mode(), "cast_mode"),
 		(name_slot_pos(true), "name_slot_slot"),
 		(name_slot_pos(false), "name_slot_plain"),
+		(op_seq(), "op_seq"),
 		// Slice 1 — the previously untested engine machinery, each as a guarded/plain pair.
 		(break_guard(true), "break_guard_guarded"),
 		(break_guard(false), "break_guard_plain"),

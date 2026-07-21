@@ -57,7 +57,7 @@ pub struct PrattLed {
 }
 
 /// The tail shape of a led operator — what (if anything) follows the trigger token.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LedForm {
 	/// `lhs op rhs` — one right operand at `right_bp`.
 	Infix,
@@ -80,19 +80,12 @@ pub enum LedForm {
 	Call { separator: usize, close: usize },
 	/// `lhs . name` — a single `name` token (e.g. an identifier).
 	Member { name: usize },
-	/// `lhs op <extra×count> <trailing?> rhs` — consume `count` more copies of `extra`
-	/// after the trigger, then an optional `trailing` token, then one right operand at
-	/// `right_bp`. Reconstructs a multi-char operator from a repeated single-char token
-	/// (JS `>>` / `>>>` built from `>`, so a `>` is always one token and nested generics
-	/// `Foo<Bar<T>>` need no token-splitting). The `trailing` slot extends this to the
-	/// `>`-prefixed compound operators whose tail is a *different* token — `>=` (count 0,
-	/// trailing `=`), `>>=` (count 1), `>>>=` (count 2) — so `>=` is likewise never lexed
-	/// atomically and `Foo<Bar<T>>=x` closes cleanly.
-	InfixRep {
-		extra: usize,
-		count: u8,
-		trailing: Option<usize>,
-	},
+	/// `lhs op <tail…> rhs` — after the trigger, consume the exact token sequence `tail`, then
+	/// one right operand at `right_bp`. Reconstructs a multi-token operator from single tokens
+	/// so each stays lexed on its own: e.g. a shift `>>` is `>` + tail `[>]`, and `>>=` is `>` +
+	/// tail `[>, =]`, so a `>` is always one token and nested generics `Foo<Bar<T>>=x` split and
+	/// close cleanly. An arbitrary sequence, not a fixed count-of-one-token-plus-trailing shape.
+	InfixSeq { tail: Vec<usize> },
 }
 
 /// The full spec for one Pratt rule: its atom plus the prefix and led operator tables.
