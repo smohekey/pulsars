@@ -1,6 +1,7 @@
-//! The two lookahead-set assertions, exercised for the first time: the follow-gated
-//! `not_followed_by_one_of` and the two-token `not_followed_after`. Each is compared against
-//! the same grammar without the guard, so a diagnostic is attributable to the guard alone.
+//! The two lookahead-set assertions: the negative lookahead `not_followed_by_one_of` (pure,
+//! and composed with a break escape) and the two-token `not_followed_after`. Each is compared
+//! against the same grammar without the guard, so a diagnostic is attributable to the guard
+//! alone.
 
 use pulsars_syntax::ParseTable;
 
@@ -15,27 +16,24 @@ macro_rules! parse_with {
 }
 
 #[test]
-fn a_follow_gated_assertion_dies_on_a_forbidden_next_token() {
-	use pulsars_arrow::follow_gated::{guarded, plain};
+fn a_pure_negative_lookahead_dies_on_a_forbidden_next_token() {
+	use pulsars_arrow::follow_gated::{plain, pure};
 
-	let guarded_table = guarded::table();
+	let pure_table = pure::table();
 	let plain_table = plain::table();
 
 	// Next token is an ordinary word, not the forbidden `!`: the guard holds.
-	let (text, errors) = parse_with!(guarded, FollowGated, &guarded_table, "a b");
+	let (text, errors) = parse_with!(pure, FollowGated, &pure_table, "a b");
 	assert_eq!(text, "a b");
 	assert_eq!(
 		errors, 0,
 		"a non-forbidden lookahead leaves the guard holding"
 	);
 
-	// Next token *is* the forbidden `!`, on the same line: the guard dies.
-	let (text, errors) = parse_with!(guarded, FollowGated, &guarded_table, "a!b");
+	// Next token *is* the forbidden `!`: the guard dies.
+	let (text, errors) = parse_with!(pure, FollowGated, &pure_table, "a!b");
 	assert_eq!(text, "a!b", "recovery stays lossless");
-	assert!(
-		errors > 0,
-		"a forbidden lookahead on the same line fails the guard"
-	);
+	assert!(errors > 0, "a forbidden lookahead fails the guard");
 
 	// The identical `!` reachable without the guard parses cleanly — so the guard is what
 	// rejects it.
@@ -48,21 +46,34 @@ fn a_follow_gated_assertion_dies_on_a_forbidden_next_token() {
 }
 
 #[test]
-fn a_line_break_is_the_follow_gated_escape_hatch() {
-	// PINNED BEHAVIOUR (A1). The follow-gated guard fuses the negative lookahead with a
-	// line-break escape: a break before the forbidden token makes the guard hold anyway. This
-	// records that fused behaviour; the slice that decouples the escape from the lookahead
-	// changes it.
-	use pulsars_arrow::follow_gated::guarded;
+fn the_break_escape_is_now_opt_in_composition_not_fused() {
+	// A1 decoupled. The *pure* negative lookahead dies even when a break precedes the forbidden
+	// token — the escape is no longer fused in. The *escaped* form, which composes
+	// `any([not(token_in(0, [!])), break_before()])`, lets the same break save the reading.
+	use pulsars_arrow::follow_gated::{escaped, pure};
 
-	let table = guarded::table();
+	let pure_table = pure::table();
+	let escaped_table = escaped::table();
 
-	// `!` is forbidden, but a newline precedes it, so the guard holds and the `!b` tail parses.
-	let (text, errors) = parse_with!(guarded, FollowGated, &table, "a\n!b");
+	// Pure: a break before `!` does *not* rescue the reading.
+	let (text, errors) = parse_with!(pure, FollowGated, &pure_table, "a\n!b");
+	assert_eq!(text, "a\n!b", "recovery stays lossless");
+	assert!(errors > 0, "the pure lookahead has no break escape");
+
+	// Escaped: the composed break escape rescues the identical input.
+	let (text, errors) = parse_with!(escaped, FollowGated, &escaped_table, "a\n!b");
 	assert_eq!(text, "a\n!b");
 	assert_eq!(
 		errors, 0,
-		"A1: a break before the forbidden token is the escape hatch"
+		"the composed break escape lets the reading survive"
+	);
+
+	// And the escaped form still dies on the *same-line* forbidden token (no break to escape on).
+	let (text, errors) = parse_with!(escaped, FollowGated, &escaped_table, "a!b");
+	assert_eq!(text, "a!b");
+	assert!(
+		errors > 0,
+		"with no break the escaped guard still forbids `!`"
 	);
 }
 

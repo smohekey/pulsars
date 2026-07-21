@@ -20,8 +20,9 @@ pub use self::{
 	non_terminal::Rule,
 	roles::{Cardinality, Role, RoleTarget},
 	terminal::{
-		adjacent, named_regex, named_token, no_line_terminator, not_followed_after,
-		not_followed_by_one_of, regex, token, trivia_regex, Terminal,
+		adjacent, adjacent_gap, all, any, assert, break_before, named_regex, named_token,
+		no_break_before, not, not_followed_after, not_followed_by_one_of, regex, token, token_in,
+		trivia_regex, Guard, Terminal,
 	},
 };
 

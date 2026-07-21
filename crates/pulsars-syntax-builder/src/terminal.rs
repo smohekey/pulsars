@@ -55,10 +55,7 @@ impl Terminal {
 			modes: modes.into_iter().map(str::to_owned).collect(),
 			contextual_fallback: self.0.contextual_fallback.clone(),
 			member_fallback: self.0.member_fallback.clone(),
-			assertion: self.0.assertion,
-			assertion_adjacent: self.0.assertion_adjacent,
-			assertion_forbidden: self.0.assertion_forbidden.clone(),
-			assertion_trigger: self.0.assertion_trigger.clone(),
+			guard: self.0.guard.clone(),
 			not_followed_by: self.0.not_followed_by.clone(),
 			start_anchored: self.0.start_anchored,
 			breaking: self.0.breaking,
@@ -78,10 +75,7 @@ impl Terminal {
 			modes: self.0.modes.clone(),
 			contextual_fallback: Some(fallback.value().to_owned()),
 			member_fallback: self.0.member_fallback.clone(),
-			assertion: self.0.assertion,
-			assertion_adjacent: self.0.assertion_adjacent,
-			assertion_forbidden: self.0.assertion_forbidden.clone(),
-			assertion_trigger: self.0.assertion_trigger.clone(),
+			guard: self.0.guard.clone(),
 			not_followed_by: self.0.not_followed_by.clone(),
 			start_anchored: self.0.start_anchored,
 			breaking: self.0.breaking,
@@ -108,10 +102,7 @@ impl Terminal {
 			modes: self.0.modes.clone(),
 			contextual_fallback: self.0.contextual_fallback.clone(),
 			member_fallback: Some(fallback.value().to_owned()),
-			assertion: self.0.assertion,
-			assertion_adjacent: self.0.assertion_adjacent,
-			assertion_forbidden: self.0.assertion_forbidden.clone(),
-			assertion_trigger: self.0.assertion_trigger.clone(),
+			guard: self.0.guard.clone(),
 			not_followed_by: self.0.not_followed_by.clone(),
 			start_anchored: self.0.start_anchored,
 			breaking: self.0.breaking,
@@ -136,10 +127,7 @@ impl Terminal {
 			modes: self.0.modes.clone(),
 			contextual_fallback: self.0.contextual_fallback.clone(),
 			member_fallback: self.0.member_fallback.clone(),
-			assertion: self.0.assertion,
-			assertion_adjacent: self.0.assertion_adjacent,
-			assertion_forbidden: self.0.assertion_forbidden.clone(),
-			assertion_trigger: self.0.assertion_trigger.clone(),
+			guard: self.0.guard.clone(),
 			not_followed_by: ranges
 				.iter()
 				.map(|&(lo, hi)| (lo as u8, hi as u8))
@@ -167,10 +155,7 @@ impl Terminal {
 			modes: self.0.modes.clone(),
 			contextual_fallback: self.0.contextual_fallback.clone(),
 			member_fallback: self.0.member_fallback.clone(),
-			assertion: self.0.assertion,
-			assertion_adjacent: self.0.assertion_adjacent,
-			assertion_forbidden: self.0.assertion_forbidden.clone(),
-			assertion_trigger: self.0.assertion_trigger.clone(),
+			guard: self.0.guard.clone(),
 			not_followed_by: self.0.not_followed_by.clone(),
 			start_anchored: true,
 			breaking: self.0.breaking,
@@ -197,10 +182,7 @@ impl Terminal {
 			modes: self.0.modes.clone(),
 			contextual_fallback: self.0.contextual_fallback.clone(),
 			member_fallback: self.0.member_fallback.clone(),
-			assertion: self.0.assertion,
-			assertion_adjacent: self.0.assertion_adjacent,
-			assertion_forbidden: self.0.assertion_forbidden.clone(),
-			assertion_trigger: self.0.assertion_trigger.clone(),
+			guard: self.0.guard.clone(),
 			not_followed_by: self.0.not_followed_by.clone(),
 			start_anchored: self.0.start_anchored,
 			breaking: true,
@@ -212,85 +194,142 @@ impl Terminal {
 		self.0.breaking
 	}
 
-	/// Whether this is a **zero-width assertion** (a [`no_line_terminator`] guard): it
-	/// matches no bytes — the parser checks a predicate (no line terminator precedes the
-	/// lookahead) and consumes nothing. Excluded from the lexer DFA and treated as
-	/// nullable with an empty FIRST set, so a production `[assertion, X]` is selected on
-	/// FIRST(X) and the assertion is then verified at parse time.
+	/// Whether this is a **zero-width assertion** (see [`assert`]): it matches no bytes — the
+	/// parser checks its [`Guard`] against the lookahead and consumes nothing. Excluded from
+	/// the lexer DFA and treated as nullable with an empty FIRST set, so a production
+	/// `[assertion, X]` is selected on FIRST(X) and the guard is then verified at parse time.
 	pub fn is_assertion(&self) -> bool {
-		self.0.assertion
+		self.0.guard.is_some()
 	}
 
-	/// Whether this is an **adjacency** assertion (an [`adjacent`] guard): it matches no
-	/// bytes and succeeds only when the trivia gap before the lookahead is empty (the
-	/// previous token and the lookahead touch). Implies [`is_assertion`](Self::is_assertion).
-	pub fn is_assertion_adjacent(&self) -> bool {
-		self.0.assertion_adjacent
-	}
-
-	/// The terminal values a follow-gated assertion forbids the lookahead to be (unless a
-	/// line terminator precedes it). `None` for a plain `no_line_terminator` assertion.
-	pub fn assertion_forbidden(&self) -> Option<&[String]> {
-		self.0.assertion_forbidden.as_deref()
-	}
-
-	/// For a **two-token** assertion (see [`Terminal::not_followed_after`]): the trigger
-	/// terminal's value; `None` otherwise.
-	pub fn assertion_trigger(&self) -> Option<&str> {
-		self.0.assertion_trigger.as_deref()
+	/// The [`Guard`] a zero-width assertion terminal checks against the lookahead; `None` for a
+	/// lexed terminal. The compiler lowers it to the runtime predicate.
+	pub fn guard(&self) -> Option<&Guard> {
+		self.0.guard.as_ref()
 	}
 }
 
-/// A zero-width **follow-gated assertion**: it consumes nothing and succeeds only when the
-/// next significant token is **not** one of `forbidden` — *or* a line terminator precedes
-/// it (the ASI escape hatch). Used for TS instantiation expressions (`f<T>`): the type
-/// arguments are accepted as an expression unless an operand-starting token follows on the
-/// same line (which would be an `a < b > c` comparison). One sentinel terminal — never
-/// lexed — so all uses share a single column.
+/// A composable predicate over the lookahead, checked by a zero-width assertion built with
+/// [`assert`]. It is the general shape behind every guard — break, negative lookahead,
+/// adjacency, multi-token — built from three primitives ([`break_before`], [`adjacent_gap`],
+/// [`token_in`]) and the combinators [`not`], [`all`], [`any`].
+#[derive(Clone, Debug)]
+pub enum Guard {
+	/// A breaking trivia token precedes the lookahead — the grammar's notion of a break.
+	Break,
+	/// The gap before the lookahead is empty: the previous token and the lookahead touch.
+	Adjacent,
+	/// The significant token `offset` positions ahead (0 is the current lookahead) is one of
+	/// these terminals.
+	TokenIn { offset: usize, set: Vec<Terminal> },
+	/// Negation.
+	Not(Box<Guard>),
+	/// Holds when *every* member holds.
+	All(Vec<Guard>),
+	/// Holds when *any* member holds.
+	Any(Vec<Guard>),
+}
+
+impl Guard {
+	/// A canonical string encoding, so two structurally-equal guards produce the same assertion
+	/// terminal (and share a parse-table column) while distinct guards do not.
+	fn canonical(&self) -> String {
+		match self {
+			Guard::Break => "B".to_owned(),
+			Guard::Adjacent => "A".to_owned(),
+			Guard::TokenIn { offset, set } => {
+				let mut values: Vec<&str> = set.iter().map(Terminal::value).collect();
+				values.sort_unstable();
+				values.dedup();
+				format!("T{offset}({})", values.join(","))
+			}
+			Guard::Not(inner) => format!("!{}", inner.canonical()),
+			Guard::All(members) => format!("&({})", encode_members(members)),
+			Guard::Any(members) => format!("|({})", encode_members(members)),
+		}
+	}
+}
+
+fn encode_members(members: &[Guard]) -> String {
+	members
+		.iter()
+		.map(Guard::canonical)
+		.collect::<Vec<_>>()
+		.join(";")
+}
+
+/// A break-before primitive: holds when a breaking trivia token precedes the lookahead.
+pub fn break_before() -> Guard {
+	Guard::Break
+}
+
+/// An adjacency primitive: holds when the gap before the lookahead is empty (the previous
+/// token and the lookahead touch), letting a token-adjacency rule (`name:` vs `name :`) be
+/// expressed in an otherwise whitespace-insensitive grammar.
+pub fn adjacent_gap() -> Guard {
+	Guard::Adjacent
+}
+
+/// A lookahead primitive: holds when the significant token `offset` positions ahead (0 is the
+/// current lookahead) is one of `set`.
+pub fn token_in(offset: usize, set: &[&Terminal]) -> Guard {
+	Guard::TokenIn {
+		offset,
+		set: set.iter().map(|t| (*t).clone()).collect(),
+	}
+}
+
+/// Negate a guard.
+pub fn not(guard: Guard) -> Guard {
+	Guard::Not(Box::new(guard))
+}
+
+/// Conjunction: holds when every member holds.
+pub fn all(members: Vec<Guard>) -> Guard {
+	Guard::All(members)
+}
+
+/// Disjunction: holds when any member holds.
+pub fn any(members: Vec<Guard>) -> Guard {
+	Guard::Any(members)
+}
+
+/// A zero-width assertion terminal that checks `guard` against the lookahead, consuming
+/// nothing. Placed in a production before the symbol it guards (`seq((assert(g), &x))`), its
+/// reading survives only when the guard holds. Structurally-equal guards share one column.
+pub fn assert(guard: Guard) -> Terminal {
+	let value = format!("\u{0}guard\u{1}{}", guard.canonical());
+	Terminal(Rc::new(Inner {
+		value,
+		name: Some("guard".to_owned()),
+		trivia: false,
+		exact: false,
+		modes: vec![DEFAULT_MODE.to_owned()],
+		contextual_fallback: None,
+		member_fallback: None,
+		guard: Some(guard),
+		not_followed_by: Vec::new(),
+		start_anchored: false,
+		breaking: false,
+	}))
+}
+
+/// A zero-width **negative lookahead**: it consumes nothing and its reading survives only when
+/// the next significant token is **not** one of `forbidden`. The pure form — for the same
+/// guard with a line-break escape, compose `any(vec![not(token_in(0, ...)), break_before()])`.
 pub fn not_followed_by_one_of(forbidden: &[&Terminal]) -> Terminal {
-	Terminal(Rc::new(Inner {
-		value: "\u{0}not-followed-by-one-of".to_owned(),
-		name: Some("not-followed-by".to_owned()),
-		trivia: false,
-		exact: false,
-		modes: vec![DEFAULT_MODE.to_owned()],
-		contextual_fallback: None,
-		member_fallback: None,
-		assertion: true,
-		assertion_adjacent: false,
-		assertion_forbidden: Some(forbidden.iter().map(|t| t.value().to_owned()).collect()),
-		assertion_trigger: None,
-		not_followed_by: Vec::new(),
-		start_anchored: false,
-		breaking: false,
-	}))
+	assert(not(token_in(0, forbidden)))
 }
 
-/// A zero-width **two-token assertion**: it consumes nothing and succeeds *unless* the current
-/// lookahead token is `trigger` **and** the token immediately after it is one of `forbidden`.
-/// When the current token is not `trigger`, it always succeeds. Realizes ECMAScript's
-/// `ExpressionStatement` lookahead restriction for `let`: placed at the front of the
-/// expression-statement, `not_followed_after(let, [ident, [, {])` makes the expression reading
-/// die on `let x` / `let [a]` (so a `let` *declaration* is taken) while leaving `let + 1`,
-/// `let.foo`, `let = 5` (sloppy-mode `let`-as-identifier) as expressions. The trigger scopes the
-/// restriction to `let` so it doesn't disturb any other statement. One sentinel per trigger.
+/// A zero-width **two-token lookahead**: it consumes nothing and its reading dies *only* when
+/// the current lookahead is `trigger` **and** the token immediately after it is one of
+/// `forbidden`. Placed at the front of a production, `not_followed_after(kw, [ident, open])`
+/// makes that reading die on `kw ident` / `kw open` while leaving other continuations alone.
 pub fn not_followed_after(trigger: &Terminal, forbidden: &[&Terminal]) -> Terminal {
-	Terminal(Rc::new(Inner {
-		value: format!("\u{0}not-followed-after\u{1}{}", trigger.value()),
-		name: Some("not-followed-after".to_owned()),
-		trivia: false,
-		exact: false,
-		modes: vec![DEFAULT_MODE.to_owned()],
-		contextual_fallback: None,
-		member_fallback: None,
-		assertion: true,
-		assertion_adjacent: false,
-		assertion_forbidden: Some(forbidden.iter().map(|t| t.value().to_owned()).collect()),
-		assertion_trigger: Some(trigger.value().to_owned()),
-		not_followed_by: Vec::new(),
-		start_anchored: false,
-		breaking: false,
-	}))
+	assert(not(all(vec![
+		token_in(0, &[trigger]),
+		token_in(1, forbidden),
+	])))
 }
 
 impl From<&Terminal> for Expression {
@@ -314,21 +353,9 @@ struct Inner {
 	/// [`Terminal::member_name`]): accepted as an identifier only in member-access
 	/// position (`obj.class`), without the global acceptance of `contextual`.
 	member_fallback: Option<String>,
-	/// True for a zero-width assertion (see [`Terminal::is_assertion`]).
-	assertion: bool,
-	/// True for an **adjacency** assertion (see [`adjacent`]): a zero-width guard that
-	/// succeeds only when the trivia gap before the lookahead is empty — i.e. the
-	/// previous token and the lookahead touch. Always implies `assertion`.
-	assertion_adjacent: bool,
-	/// For a **follow-gated** assertion (see [`Terminal::not_followed_by_one_of`]): the
-	/// terminal *values* the lookahead must not be, unless a line terminator precedes it.
-	/// `None` for a plain `[no LineTerminator here]` assertion.
-	assertion_forbidden: Option<Vec<String>>,
-	/// For a **two-token** assertion (see [`Terminal::not_followed_after`]): the terminal
-	/// *value* of the trigger. The `assertion_forbidden` set is then checked against the token
-	/// *after* the current one, and only when the current token equals this trigger. `None`
-	/// for a one-token (`not_followed_by_one_of`) or plain assertion.
-	assertion_trigger: Option<String>,
+	/// `Some(guard)` for a zero-width assertion (see [`assert`]): a composable predicate over
+	/// the lookahead the parser checks, consuming nothing. `None` for a lexed terminal.
+	guard: Option<Guard>,
 	/// Inclusive ASCII byte ranges this terminal must not be followed by (see
 	/// [`Terminal::not_followed_by`]).
 	not_followed_by: Vec<(u8, u8)>,
@@ -355,10 +382,7 @@ impl Inner {
 			modes: vec![DEFAULT_MODE.to_owned()],
 			contextual_fallback: None,
 			member_fallback: None,
-			assertion: false,
-			assertion_adjacent: false,
-			assertion_forbidden: None,
-			assertion_trigger: None,
+			guard: None,
 			not_followed_by: Vec::new(),
 			start_anchored: false,
 			breaking: false,
@@ -409,55 +433,17 @@ pub fn trivia_regex(name: impl AsRef<str>, value: impl AsRef<str>) -> Terminal {
 /// trivia gap before the next token is empty — i.e. the previous token and the next one
 /// touch (their spans are contiguous). Placed in a production *between* the two symbols
 /// whose adjacency it requires (`seq((&word(), adjacent(), &colon(), …))`), it makes the
-/// spaced reading (`name : v`) die while the touching reading (`name: v`) survives. This
-/// is how a token-adjacency language rule (`$word` vs `$ word`, `a.b` vs `a . b`, postfix
-/// `a!` vs `a !`) is expressed in an otherwise whitespace-insensitive grammar. Like the
-/// other assertions it is excluded from the lexer DFA and treated as nullable with an
-/// empty FIRST set, so a production `[…, adjacent, X]` is selected on FIRST(X) and the
-/// gap is then checked at parse time. One sentinel terminal — never lexed — so all uses
-/// share a single parse-table column.
+/// spaced reading (`name : v`) die while the touching reading (`name: v`) survives. This is
+/// how a token-adjacency rule (`a.b` vs `a . b`, postfix `a!` vs `a !`) is expressed in an
+/// otherwise whitespace-insensitive grammar. A convenience for [`assert`]`(`[`adjacent_gap`]`())`.
 pub fn adjacent() -> Terminal {
-	Terminal(Rc::new(Inner {
-		value: "\u{0}adjacent".to_owned(),
-		name: Some("adjacent".to_owned()),
-		trivia: false,
-		exact: false,
-		modes: vec![DEFAULT_MODE.to_owned()],
-		contextual_fallback: None,
-		member_fallback: None,
-		assertion: true,
-		assertion_adjacent: true,
-		assertion_forbidden: None,
-		assertion_trigger: None,
-		not_followed_by: Vec::new(),
-		start_anchored: false,
-		breaking: false,
-	}))
+	assert(adjacent_gap())
 }
 
-/// A zero-width `[no LineTerminator here]` assertion (ECMAScript's restricted
-/// productions: `return`/`throw`/`break`/`continue`/postfix `++`, etc.). Placed in a
-/// production before the symbol it guards (`seq((no_line_terminator(), &expression))`),
-/// it matches no bytes and succeeds only when no line terminator sits in the trivia
-/// before the next token — so a newline makes the guarded reading die, and ASI inserts
-/// a semicolon. See [`Terminal::is_assertion`].
-pub fn no_line_terminator() -> Terminal {
-	// A sentinel `value` (never compiled to a regex — assertions are excluded from the
-	// lexer DFA) that is unique for the compiler's terminal de-duplication.
-	Terminal(Rc::new(Inner {
-		value: "\u{0}no-line-terminator".to_owned(),
-		name: Some("no-line-terminator".to_owned()),
-		trivia: false,
-		exact: false,
-		modes: vec![DEFAULT_MODE.to_owned()],
-		contextual_fallback: None,
-		member_fallback: None,
-		assertion: true,
-		assertion_adjacent: false,
-		assertion_forbidden: None,
-		assertion_trigger: None,
-		not_followed_by: Vec::new(),
-		start_anchored: false,
-		breaking: false,
-	}))
+/// A zero-width **break guard**: it consumes nothing and succeeds only when *no* breaking
+/// trivia token precedes the next token. Placed in a production before the symbol it guards
+/// (`seq((no_break_before(), &expression))`), a break makes the guarded reading die. A
+/// convenience for [`assert`]`(`[`not`]`(`[`break_before`]`()))`.
+pub fn no_break_before() -> Terminal {
+	assert(not(break_before()))
 }

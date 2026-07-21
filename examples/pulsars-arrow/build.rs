@@ -24,9 +24,10 @@
 use std::{env, fs, path::Path};
 
 use pulsars_syntax_builder::{
-	adjacent, alt, infix, member, named, named_regex, named_token, no_line_terminator, node,
-	not_followed_after, not_followed_by_one_of, opt, postfix, postfix_restricted, pratt, repeat,
-	rule, seq, terminal, trivia_regex, Grammar, Language, Rule, Terminal, TriviaPolicy,
+	adjacent, alt, any, assert, break_before, infix, member, named, named_regex, named_token,
+	no_break_before, node, not, not_followed_after, not_followed_by_one_of, opt, postfix,
+	postfix_restricted, pratt, repeat, rule, seq, terminal, token_in, trivia_regex, Grammar,
+	Language, Rule, Terminal, TriviaPolicy,
 };
 
 fn number() -> Terminal {
@@ -441,11 +442,11 @@ fn break_trivia() -> Vec<Terminal> {
 	]
 }
 
-/// `root = word (no_line_terminator())? word` — the plain zero-width break guard, with and
+/// `root = word (no_break_before())? word` — the plain zero-width break guard, with and
 /// without it. With the guard, a break in the gap kills the reading and the parse fails;
 /// without it the identical input parses, so a test can attribute the failure to the guard
-/// rather than to the token stream. The trivia alphabet carries the Unicode separators, so a
-/// test can also pin what the engine currently counts as a break.
+/// rather than to the token stream. The breaking kind carries the Unicode separators, so a
+/// test can also pin what counts as a break.
 fn break_guard(guarded: bool) -> Language {
 	Grammar::build((), |language| {
 		fn word() -> Terminal {
@@ -453,7 +454,7 @@ fn break_guard(guarded: bool) -> Language {
 		}
 		let root = rule("root", move |_me| {
 			if guarded {
-				seq((&word(), &no_line_terminator(), &word()))
+				seq((&word(), &no_break_before(), &word()))
 			} else {
 				seq((&word(), &word()))
 			}
@@ -466,10 +467,22 @@ fn break_guard(guarded: bool) -> Language {
 	.expect("the break-guard grammar is well-formed")
 }
 
-/// `root = word (not_followed_by_one_of([Bang]))? tail`, `tail = Bang word | word`. The
-/// follow-gated assertion kills the reading when the next token is `Bang` — unless a line
-/// break precedes it, the escape hatch fused into the guard (A1). With and without the guard.
-fn follow_gated(guarded: bool) -> Language {
+/// Which guard the follow-gated grammar places before its tail.
+#[derive(Clone, Copy)]
+enum Follow {
+	/// No guard — the baseline.
+	Plain,
+	/// `not_followed_by_one_of([Bang])`: the *pure* negative lookahead. A break does not save it.
+	Pure,
+	/// `any([not(token_in(0, [Bang])), break_before()])`: the negative lookahead *composed* with
+	/// a break escape — the behaviour A1 used to fuse in, now opt-in.
+	Escaped,
+}
+
+/// `root = word guard? tail`, `tail = Bang word | word`. The guard kills the reading when the
+/// next token is `Bang`. The pure form dies even across a break; the escaped form composes a
+/// break escape so a break before `Bang` lets the reading survive — the A1 decoupling.
+fn follow_gated(follow: Follow) -> Language {
 	Grammar::build((), |language| {
 		fn word() -> Terminal {
 			terminal("Word", || named_regex("Word", "[a-z]+"))
@@ -483,11 +496,12 @@ fn follow_gated(guarded: bool) -> Language {
 		fn tail() -> Rule {
 			rule("tail", |_me| alt((&bang_word(), &word())))
 		}
-		let root = rule("root", move |_me| {
-			if guarded {
-				seq((&word(), &not_followed_by_one_of(&[&bang()]), &tail()))
-			} else {
-				seq((&word(), &tail()))
+		let root = rule("root", move |_me| match follow {
+			Follow::Plain => seq((&word(), &tail())),
+			Follow::Pure => seq((&word(), &not_followed_by_one_of(&[&bang()]), &tail())),
+			Follow::Escaped => {
+				let guard = assert(any(vec![not(token_in(0, &[&bang()])), break_before()]));
+				seq((&word(), &guard, &tail()))
 			}
 		});
 		language
@@ -721,8 +735,9 @@ fn main() {
 		// Slice 1 — the previously untested engine machinery, each as a guarded/plain pair.
 		(break_guard(true), "break_guard_guarded"),
 		(break_guard(false), "break_guard_plain"),
-		(follow_gated(true), "follow_gated_guarded"),
-		(follow_gated(false), "follow_gated_plain"),
+		(follow_gated(Follow::Plain), "follow_gated_plain"),
+		(follow_gated(Follow::Pure), "follow_gated_pure"),
+		(follow_gated(Follow::Escaped), "follow_gated_escaped"),
 		(two_token(true), "two_token_guarded"),
 		(two_token(false), "two_token_plain"),
 		(restricted_led(true), "restricted_led_restricted"),

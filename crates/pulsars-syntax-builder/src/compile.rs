@@ -5,8 +5,8 @@ use fxhash::FxHashMap;
 use crate::{
 	expression::{OperatorPosition, Pratt},
 	terminal::DEFAULT_MODE,
-	Conflict, Expression, LanguageError, LedForm, ParseTable, PrattAtom, PrattLed, PrattPrefix,
-	PrattSpec, Predicate, Rule, Symbol, Terminal, TriviaPolicy,
+	Conflict, Expression, Guard, LanguageError, LedForm, ParseTable, PrattAtom, PrattLed,
+	PrattPrefix, PrattSpec, Predicate, Rule, Symbol, Terminal, TriviaPolicy,
 };
 
 /// Compile a validated set of terminals + rules into an LL(1) [`ParseTable`].
@@ -168,21 +168,17 @@ impl Compiler {
 		let mut terminal_idx = FxHashMap::default();
 		let mut terminal_names = Vec::new();
 		let mut terminal_assertion = Vec::new();
-		let mut terminal_assertion_adjacent = Vec::new();
 		let mut contextual_value: Vec<Option<String>> = Vec::new();
 		let mut member_value: Vec<Option<String>> = Vec::new();
-		let mut forbidden_value: Vec<Option<Vec<String>>> = Vec::new();
-		let mut trigger_value: Vec<Option<String>> = Vec::new();
+		let mut guard_value: Vec<Option<Guard>> = Vec::new();
 		for t in terminals {
 			terminal_idx.entry(t.value().to_owned()).or_insert_with(|| {
 				let id = terminal_names.len();
 				terminal_names.push(t.name().to_owned());
 				terminal_assertion.push(t.is_assertion());
-				terminal_assertion_adjacent.push(t.is_assertion_adjacent());
 				contextual_value.push(t.contextual_fallback().map(str::to_owned));
 				member_value.push(t.member_fallback().map(str::to_owned));
-				forbidden_value.push(t.assertion_forbidden().map(<[String]>::to_vec));
-				trigger_value.push(t.assertion_trigger().map(str::to_owned));
+				guard_value.push(t.guard().cloned());
 				id
 			});
 		}
@@ -198,67 +194,31 @@ impl Compiler {
 			.iter()
 			.map(|v| v.as_deref().map_or(usize::MAX, |val| terminal_idx[val]))
 			.collect();
-		// For a follow-gated assertion, the forbidden lookahead terminals, resolved to ids
-		// (a sorted set); `None` for every non-follow-assertion terminal.
-		let terminal_assertion_forbidden: Vec<Option<Vec<usize>>> = forbidden_value
-			.iter()
-			.map(|v| {
-				v.as_ref().map(|vals| {
-					let mut ids: Vec<usize> = vals.iter().map(|val| terminal_idx[val]).collect();
-					ids.sort_unstable();
-					ids.dedup();
-					ids
-				})
-			})
-			.collect();
-		// For a two-token assertion, the trigger terminal resolved to its id; `None` otherwise.
-		let terminal_assertion_trigger: Vec<Option<usize>> = trigger_value
-			.iter()
-			.map(|v| v.as_deref().map(|val| terminal_idx[val]))
-			.collect();
-
-		// Lower each assertion's flags into one general predicate over the lookahead. These
-		// reproduce today's semantics exactly; the escape on the follow-gated form is explicit
-		// (`Any([Not(next in forbidden), Break])`) rather than fused into the negative lookahead.
-		let terminal_predicate: Vec<Option<Predicate>> = (0..terminal_assertion.len())
-			.map(|i| {
-				if !terminal_assertion[i] {
-					return None;
+		// Lower each assertion's guard (terminal references) into the runtime predicate
+		// (terminal ids the driver evaluates against the lookahead).
+		let lower = |guard: &Guard| -> Predicate {
+			fn go(guard: &Guard, idx: &FxHashMap<String, usize>) -> Predicate {
+				match guard {
+					Guard::Break => Predicate::Break,
+					Guard::Adjacent => Predicate::Adjacent,
+					Guard::TokenIn { offset, set } => {
+						let mut ids: Vec<usize> = set.iter().map(|t| idx[t.value()]).collect();
+						ids.sort_unstable();
+						ids.dedup();
+						Predicate::TokenIn {
+							offset: *offset,
+							set: ids,
+						}
+					}
+					Guard::Not(inner) => Predicate::Not(Box::new(go(inner, idx))),
+					Guard::All(members) => Predicate::All(members.iter().map(|m| go(m, idx)).collect()),
+					Guard::Any(members) => Predicate::Any(members.iter().map(|m| go(m, idx)).collect()),
 				}
-				if terminal_assertion_adjacent[i] {
-					return Some(Predicate::Adjacent);
-				}
-				Some(
-					match (
-						&terminal_assertion_forbidden[i],
-						terminal_assertion_trigger[i],
-					) {
-						// Two-token: dies when the current token is the trigger and the one after
-						// it is forbidden.
-						(Some(forbidden), Some(trigger)) => Predicate::Not(Box::new(Predicate::All(vec![
-							Predicate::TokenIn {
-								offset: 0,
-								set: vec![trigger],
-							},
-							Predicate::TokenIn {
-								offset: 1,
-								set: forbidden.clone(),
-							},
-						]))),
-						// Follow-gated with the break escape (the current fused behaviour).
-						(Some(forbidden), None) => Predicate::Any(vec![
-							Predicate::Not(Box::new(Predicate::TokenIn {
-								offset: 0,
-								set: forbidden.clone(),
-							})),
-							Predicate::Break,
-						]),
-						// Plain break guard: dies when a break precedes the lookahead.
-						(None, _) => Predicate::Not(Box::new(Predicate::Break)),
-					},
-				)
-			})
-			.collect();
+			}
+			go(guard, &terminal_idx)
+		};
+		let terminal_predicate: Vec<Option<Predicate>> =
+			guard_value.iter().map(|g| g.as_ref().map(&lower)).collect();
 
 		let mut rule_idx = FxHashMap::default();
 		let mut rule_names = Vec::with_capacity(rules.len());

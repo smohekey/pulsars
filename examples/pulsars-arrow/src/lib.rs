@@ -100,14 +100,17 @@ pub mod break_guard {
 	}
 }
 
-/// A follow-gated assertion (`not_followed_by_one_of`) with its line-break escape — see
-/// `tests/assertions_extra.rs`.
+/// A negative lookahead (`not_followed_by_one_of`) in its pure form and composed with a break
+/// escape, against the unguarded baseline — see `tests/assertions_extra.rs`.
 pub mod follow_gated {
-	pub mod guarded {
-		include!(concat!(env!("OUT_DIR"), "/follow_gated_guarded.rs"));
-	}
 	pub mod plain {
 		include!(concat!(env!("OUT_DIR"), "/follow_gated_plain.rs"));
+	}
+	pub mod pure {
+		include!(concat!(env!("OUT_DIR"), "/follow_gated_pure.rs"));
+	}
+	pub mod escaped {
+		include!(concat!(env!("OUT_DIR"), "/follow_gated_escaped.rs"));
 	}
 }
 

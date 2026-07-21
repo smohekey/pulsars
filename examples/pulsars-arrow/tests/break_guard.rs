@@ -1,6 +1,6 @@
-//! The plain zero-width break guard (`no_line_terminator`), exercised for the first time.
+//! The plain zero-width break guard (`no_break_before`).
 //!
-//! `root = word (no_line_terminator())? word`. With the guard, a line break in the gap kills
+//! `root = word (no_break_before())? word`. With the guard, a line break in the gap kills
 //! the reading; without it the identical input parses. Comparing the two attributes the
 //! failure to the guard rather than to anything in the token stream — the same technique the
 //! adjacency test uses.
