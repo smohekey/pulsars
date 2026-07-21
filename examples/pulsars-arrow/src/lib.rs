@@ -88,3 +88,78 @@ pub mod nullable {
 pub mod pratt_trailing {
 	include!(concat!(env!("OUT_DIR"), "/pratt_trailing.rs"));
 }
+
+/// A plain zero-width break guard (`no_line_terminator`), with and without it — see
+/// `tests/break_guard.rs`.
+pub mod break_guard {
+	pub mod guarded {
+		include!(concat!(env!("OUT_DIR"), "/break_guard_guarded.rs"));
+	}
+	pub mod plain {
+		include!(concat!(env!("OUT_DIR"), "/break_guard_plain.rs"));
+	}
+}
+
+/// A follow-gated assertion (`not_followed_by_one_of`) with its line-break escape — see
+/// `tests/assertions_extra.rs`.
+pub mod follow_gated {
+	pub mod guarded {
+		include!(concat!(env!("OUT_DIR"), "/follow_gated_guarded.rs"));
+	}
+	pub mod plain {
+		include!(concat!(env!("OUT_DIR"), "/follow_gated_plain.rs"));
+	}
+}
+
+/// A two-token assertion (`not_followed_after`) — see `tests/assertions_extra.rs`.
+pub mod two_token {
+	pub mod guarded {
+		include!(concat!(env!("OUT_DIR"), "/two_token_guarded.rs"));
+	}
+	pub mod plain {
+		include!(concat!(env!("OUT_DIR"), "/two_token_plain.rs"));
+	}
+}
+
+/// A break-sensitive postfix led (`postfix_restricted`) vs the plain one — see
+/// `tests/restricted_led.rs`.
+pub mod restricted_led {
+	pub mod restricted {
+		include!(concat!(env!("OUT_DIR"), "/restricted_led_restricted.rs"));
+	}
+	pub mod plain {
+		include!(concat!(env!("OUT_DIR"), "/restricted_led_plain.rs"));
+	}
+}
+
+/// A member-name keyword (`member_name`), accepted only in member position — see
+/// `tests/member_fallback.rs`.
+pub mod member_fallback {
+	pub mod marked {
+		include!(concat!(env!("OUT_DIR"), "/member_fallback_marked.rs"));
+	}
+	pub mod plain {
+		include!(concat!(env!("OUT_DIR"), "/member_fallback_plain.rs"));
+	}
+}
+
+/// A start-anchored token (`anchored_start`), matching only at offset 0 — see
+/// `tests/lexer_guards.rs`.
+pub mod start_anchor {
+	pub mod anchored {
+		include!(concat!(env!("OUT_DIR"), "/start_anchor_anchored.rs"));
+	}
+	pub mod plain {
+		include!(concat!(env!("OUT_DIR"), "/start_anchor_plain.rs"));
+	}
+}
+
+/// A bounded byte lookahead (`not_followed_by`) on the lexer — see `tests/lexer_guards.rs`.
+pub mod byte_ahead {
+	pub mod guarded {
+		include!(concat!(env!("OUT_DIR"), "/byte_ahead_guarded.rs"));
+	}
+	pub mod plain {
+		include!(concat!(env!("OUT_DIR"), "/byte_ahead_plain.rs"));
+	}
+}

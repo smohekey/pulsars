@@ -55,8 +55,14 @@ fn is_word_char(c: char) -> bool {
 /// Whether `needle` occurs in `haystack` (already lowercased) bounded by non-word characters.
 fn contains_word(haystack: &str, needle: &str) -> bool {
 	haystack.match_indices(needle).any(|(at, _)| {
-		let before_ok = haystack[..at].chars().next_back().is_none_or(|c| !is_word_char(c));
-		let after_ok = haystack[at + needle.len()..].chars().next().is_none_or(|c| !is_word_char(c));
+		let before_ok = haystack[..at]
+			.chars()
+			.next_back()
+			.is_none_or(|c| !is_word_char(c));
+		let after_ok = haystack[at + needle.len()..]
+			.chars()
+			.next()
+			.is_none_or(|c| !is_word_char(c));
 		before_ok && after_ok
 	})
 }
@@ -65,8 +71,12 @@ fn contains_word(haystack: &str, needle: &str) -> bool {
 fn violations_in(line: &str) -> Vec<&'static str> {
 	let lowered = line.to_lowercase();
 
-	let substrings = BANNED_SUBSTRINGS.iter().filter(|term| lowered.contains(**term));
-	let words = BANNED_WORDS.iter().filter(|term| contains_word(&lowered, term));
+	let substrings = BANNED_SUBSTRINGS
+		.iter()
+		.filter(|term| lowered.contains(**term));
+	let words = BANNED_WORDS
+		.iter()
+		.filter(|term| contains_word(&lowered, term));
 
 	substrings.chain(words).copied().collect()
 }
@@ -110,14 +120,17 @@ fn scan(src: &Path) -> Baseline {
 			.to_string_lossy()
 			.replace('\\', "/");
 
-		let text = fs::read_to_string(&path).unwrap_or_else(|e| panic!("reading {}: {e}", path.display()));
+		let text =
+			fs::read_to_string(&path).unwrap_or_else(|e| panic!("reading {}: {e}", path.display()));
 
 		for line in text.lines() {
 			if violations_in(line).is_empty() {
 				continue;
 			}
 
-			*found.entry((relative.clone(), line.trim().to_string())).or_default() += 1;
+			*found
+				.entry((relative.clone(), line.trim().to_string()))
+				.or_default() += 1;
 		}
 	}
 
@@ -147,9 +160,13 @@ fn parse(text: &str) -> Baseline {
 			continue;
 		}
 
-		let (file, line) = entry.split_once('\t').unwrap_or_else(|| panic!("allowlist entry lacks a tab: {entry}"));
+		let (file, line) = entry
+			.split_once('\t')
+			.unwrap_or_else(|| panic!("allowlist entry lacks a tab: {entry}"));
 
-		*baseline.entry((file.to_string(), line.to_string())).or_default() += 1;
+		*baseline
+			.entry((file.to_string(), line.to_string()))
+			.or_default() += 1;
 	}
 
 	baseline
@@ -213,7 +230,8 @@ fn no_language_specific_vocabulary() {
 	}
 
 	report.push_str("Re-baseline with:\n");
-	report.push_str("  UPDATE_VOCABULARY_ALLOWLIST=1 cargo test -p pulsars-syntax --test vocabulary\n");
+	report
+		.push_str("  UPDATE_VOCABULARY_ALLOWLIST=1 cargo test -p pulsars-syntax --test vocabulary\n");
 
 	panic!("{report}");
 }

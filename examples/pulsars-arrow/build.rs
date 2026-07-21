@@ -24,8 +24,9 @@
 use std::{env, fs, path::Path};
 
 use pulsars_syntax_builder::{
-	adjacent, alt, infix, named, named_regex, named_token, node, opt, pratt, repeat, rule, seq,
-	terminal, trivia_regex, Grammar, Language, Rule, Terminal, TriviaPolicy,
+	adjacent, alt, infix, member, named, named_regex, named_token, no_line_terminator, node,
+	not_followed_after, not_followed_by_one_of, opt, postfix, postfix_restricted, pratt, repeat,
+	rule, seq, terminal, trivia_regex, Grammar, Language, Rule, Terminal, TriviaPolicy,
 };
 
 fn number() -> Terminal {
@@ -401,6 +402,247 @@ fn pratt_trailing() -> Language {
 	.expect("the pratt-trailing grammar is well-formed")
 }
 
+/// Whitespace whose alphabet includes the Unicode LINE (U+2028) and PARAGRAPH (U+2029)
+/// separators as well as the ASCII breaks, so a test can probe whether the engine treats
+/// those as breaks in a zero-width guard — it does not today (see `tests/break_guard.rs`).
+fn break_whitespace() -> Terminal {
+	terminal("Ws", || trivia_regex("Ws", "[ \\t\\r\\n\u{2028}\u{2029}]+"))
+}
+
+/// `root = word (no_line_terminator())? word` — the plain zero-width break guard, with and
+/// without it. With the guard, a break in the gap kills the reading and the parse fails;
+/// without it the identical input parses, so a test can attribute the failure to the guard
+/// rather than to the token stream. The trivia alphabet carries the Unicode separators, so a
+/// test can also pin what the engine currently counts as a break.
+fn break_guard(guarded: bool) -> Language {
+	Grammar::build((), |language| {
+		fn word() -> Terminal {
+			terminal("Word", || named_regex("Word", "[a-z]+"))
+		}
+		let root = rule("root", move |_me| {
+			if guarded {
+				seq((&word(), &no_line_terminator(), &word()))
+			} else {
+				seq((&word(), &word()))
+			}
+		});
+		language
+			.name("break_guard")
+			.root(root)
+			.trivia(vec![break_whitespace()])
+	})
+	.expect("the break-guard grammar is well-formed")
+}
+
+/// `root = word (not_followed_by_one_of([Bang]))? tail`, `tail = Bang word | word`. The
+/// follow-gated assertion kills the reading when the next token is `Bang` — unless a line
+/// break precedes it, the escape hatch fused into the guard (A1). With and without the guard.
+fn follow_gated(guarded: bool) -> Language {
+	Grammar::build((), |language| {
+		fn word() -> Terminal {
+			terminal("Word", || named_regex("Word", "[a-z]+"))
+		}
+		fn bang() -> Terminal {
+			terminal("Bang", || named_token("Bang", "!"))
+		}
+		fn bang_word() -> Rule {
+			rule("bang_word", |_me| seq((&bang(), &word())))
+		}
+		fn tail() -> Rule {
+			rule("tail", |_me| alt((&bang_word(), &word())))
+		}
+		let root = rule("root", move |_me| {
+			if guarded {
+				seq((&word(), &not_followed_by_one_of(&[&bang()]), &tail()))
+			} else {
+				seq((&word(), &tail()))
+			}
+		});
+		language
+			.name("follow_gated")
+			.root(root)
+			.trivia(vec![break_whitespace()])
+	})
+	.expect("the follow-gated grammar is well-formed")
+}
+
+/// `root = (not_followed_after(Kw, [LParen]))? body`, `body = Kw rest | word`,
+/// `rest = LParen RParen | word`. The two-token assertion kills only the `Kw (` reading —
+/// when the current token is `Kw` *and* the one after is `(`. With and without the guard.
+fn two_token(guarded: bool) -> Language {
+	Grammar::build((), |language| {
+		fn word() -> Terminal {
+			terminal("Word", || named_regex("Word", "[a-z]+"))
+		}
+		fn kw() -> Terminal {
+			terminal("Kw", || named_token("Kw", "kw"))
+		}
+		fn lparen() -> Terminal {
+			terminal("LParen", || named_token("LParen", "("))
+		}
+		fn rparen() -> Terminal {
+			terminal("RParen", || named_token("RParen", ")"))
+		}
+		fn paren_pair() -> Rule {
+			rule("paren_pair", |_me| seq((&lparen(), &rparen())))
+		}
+		fn rest() -> Rule {
+			rule("rest", |_me| alt((&paren_pair(), &word())))
+		}
+		fn kw_rest() -> Rule {
+			rule("kw_rest", |_me| seq((&kw(), &rest())))
+		}
+		fn body() -> Rule {
+			rule("body", |_me| alt((&kw_rest(), &word())))
+		}
+		let root = rule("root", move |_me| {
+			if guarded {
+				seq((&not_followed_after(&kw(), &[&lparen()]), &body()))
+			} else {
+				seq((&body(),))
+			}
+		});
+		language
+			.name("two_token")
+			.root(root)
+			.trivia(vec![break_whitespace()])
+	})
+	.expect("the two-token grammar is well-formed")
+}
+
+/// `expr = pratt(word, [postfix|postfix_restricted(Bang, unary, 5)])`, `root = expr`. The
+/// restricted led is dropped when a break precedes the operator, leaving the operator token
+/// unconsumed (a diagnostic); the plain led is not. Same Unicode-break trivia as the guard,
+/// so a test can pin the break gap the led scans (the second site of A3).
+fn restricted_led(restricted: bool) -> Language {
+	Grammar::build((), |language| {
+		fn word() -> Terminal {
+			terminal("Word", || named_regex("Word", "[a-z]+"))
+		}
+		fn bang() -> Terminal {
+			terminal("Bang", || named_token("Bang", "!"))
+		}
+		fn unary() -> Rule {
+			node("unary")
+		}
+		let expr = rule("expr", move |_me| {
+			let led = if restricted {
+				postfix_restricted(&bang(), &unary(), 5)
+			} else {
+				postfix(&bang(), &unary(), 5)
+			};
+			pratt(&word(), [led])
+		});
+		let root = rule("root", move |_me| seq((&expr,)));
+		language
+			.name("restricted_led")
+			.root(root)
+			.trivia(vec![break_whitespace()])
+	})
+	.expect("the restricted-led grammar is well-formed")
+}
+
+/// `expr = pratt(atom, [member(Dot, Ident, member, 5)])`, `atom = Ident | Kw`. The reserved
+/// word `Kw` is accepted as a member name (re-kinded to `Ident`) only when marked with
+/// `member_name` — and, unlike a contextual keyword, only in member position. With and
+/// without the marking, so a test can attribute the acceptance to it.
+fn member_fallback(guarded: bool) -> Language {
+	Grammar::build((), |language| {
+		fn ident() -> Terminal {
+			terminal("Ident", || named_regex("Ident", "[a-z]+"))
+		}
+		// Memoized by name, so the atom and the fallback marking share one terminal.
+		let kw = move || {
+			terminal("Kw", move || {
+				let base = named_token("Kw", "kw");
+				if guarded {
+					base.member_name(&ident())
+				} else {
+					base
+				}
+			})
+		};
+		fn dot() -> Terminal {
+			terminal("Dot", || named_token("Dot", "."))
+		}
+		fn member_node() -> Rule {
+			node("member")
+		}
+		let atom = rule("atom", move |_me| alt((&ident(), &kw())));
+		let expr = rule("expr", move |_me| {
+			pratt(&atom, [member(&dot(), &ident(), &member_node(), 5)])
+		});
+		let root = rule("root", move |_me| seq((&expr,)));
+		language
+			.name("member_fallback")
+			.root(root)
+			.trivia(vec![whitespace()])
+	})
+	.expect("the member-fallback grammar is well-formed")
+}
+
+/// `root = Hash? word`, `Hash` marked `anchored_start` (or not). The anchored token matches
+/// only at byte offset 0, so leading trivia vetoes it; the plain token matches anywhere.
+fn start_anchor(anchored: bool) -> Language {
+	Grammar::build((), |language| {
+		fn word() -> Terminal {
+			terminal("Word", || named_regex("Word", "[a-z]+"))
+		}
+		let hash = move || {
+			terminal("Hash", move || {
+				let base = named_token("Hash", "#");
+				if anchored {
+					base.anchored_start()
+				} else {
+					base
+				}
+			})
+		};
+		let maybe_hash = rule("maybe_hash", move |_me| opt(&hash()));
+		let root = rule("root", move |_me| seq((&maybe_hash, &word())));
+		language
+			.name("start_anchor")
+			.root(root)
+			.trivia(vec![whitespace()])
+	})
+	.expect("the start-anchor grammar is well-formed")
+}
+
+/// `root = QDot word | Q dotnum`, where `QDot` (`?.`) is optionally marked to not match when
+/// the next byte is a digit. So `?.5` lexes `?` then `.5` under the guard, but `?.` then a
+/// stray `5` without it. `dotnum` is `.<digits>`.
+fn byte_ahead(guarded: bool) -> Language {
+	Grammar::build((), |language| {
+		fn word() -> Terminal {
+			terminal("Word", || named_regex("Word", "[a-z]+"))
+		}
+		fn q() -> Terminal {
+			terminal("Q", || named_token("Q", "?"))
+		}
+		fn dotnum() -> Terminal {
+			terminal("DotNum", || named_regex("DotNum", "\\.[0-9]+"))
+		}
+		let qdot = move || {
+			terminal("QDot", move || {
+				let base = named_token("QDot", "?.");
+				if guarded {
+					base.not_followed_by(&[('0', '9')])
+				} else {
+					base
+				}
+			})
+		};
+		let qdot_word = rule("qdot_word", move |_me| seq((&qdot(), &word())));
+		let q_dotnum = rule("q_dotnum", |_me| seq((&q(), &dotnum())));
+		let root = rule("root", move |_me| alt((&qdot_word, &q_dotnum)));
+		language
+			.name("byte_ahead")
+			.root(root)
+			.trivia(vec![whitespace()])
+	})
+	.expect("the byte-ahead grammar is well-formed")
+}
+
 fn main() {
 	let out_dir = env::var("OUT_DIR").expect("OUT_DIR is set by cargo");
 	let out = Path::new(&out_dir);
@@ -474,6 +716,21 @@ fn main() {
 		(unicode_breaks(), "unicode_breaks"),
 		(nullable(), "nullable"),
 		(pratt_trailing(), "pratt_trailing"),
+		// Slice 1 — the previously untested engine machinery, each as a guarded/plain pair.
+		(break_guard(true), "break_guard_guarded"),
+		(break_guard(false), "break_guard_plain"),
+		(follow_gated(true), "follow_gated_guarded"),
+		(follow_gated(false), "follow_gated_plain"),
+		(two_token(true), "two_token_guarded"),
+		(two_token(false), "two_token_plain"),
+		(restricted_led(true), "restricted_led_restricted"),
+		(restricted_led(false), "restricted_led_plain"),
+		(member_fallback(true), "member_fallback_marked"),
+		(member_fallback(false), "member_fallback_plain"),
+		(start_anchor(true), "start_anchor_anchored"),
+		(start_anchor(false), "start_anchor_plain"),
+		(byte_ahead(true), "byte_ahead_guarded"),
+		(byte_ahead(false), "byte_ahead_plain"),
 	] {
 		let source = language.generate().expect("LL(1)");
 		fs::write(out.join(format!("{stem}.rs")), source).expect("write generated language");
