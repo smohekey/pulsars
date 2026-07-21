@@ -10,7 +10,16 @@ pub enum Expression {
 	/// A named capture: role name, an optional explicit singular for a `Many` role's
 	/// collection mutators (see [`named_as`]), and the captured sub-expression.
 	Named(String, Option<String>, Box<Expression>),
-	Optional(Box<Expression>),
+	/// An optional sub-expression (`inner | ε`). When `greedy`, the driver commits to `inner`
+	/// wherever its first token is present, dropping the empty reading — a grammar-*declared*
+	/// preference (see [`opt_greedy`]), not an engine heuristic. A plain [`opt`] is non-greedy: it
+	/// forks both readings and lets the priority order decide, which can be super-linear on an
+	/// ambiguous optional. Greediness is the author's call — it applies to any optional so marked,
+	/// and a committed `inner` that then fails to match has no ε fallback.
+	Optional {
+		inner: Box<Expression>,
+		greedy: bool,
+	},
 	Alternate(Vec<Expression>),
 	Sequence(Vec<Expression>),
 	Repeat(Box<Expression>),
@@ -467,8 +476,26 @@ pub fn category(values: impl Expressions) -> Expression {
 	Expression::Category(values.to_vec())
 }
 
+/// A **non-greedy** optional: `v` or nothing, forking both readings so the priority order picks the
+/// winner. On an *ambiguous* optional (its token also starts what follows) this leaves a losing fork
+/// alive at every occurrence — correct, but potentially super-linear. Use [`opt_greedy`] there.
 pub fn opt(v: impl Into<Expression>) -> Expression {
-	Expression::Optional(Box::new(v.into()))
+	Expression::Optional {
+		inner: Box::new(v.into()),
+		greedy: false,
+	}
+}
+
+/// A **greedy** optional: `v` or nothing, but wherever `v`'s first token is present the driver
+/// commits to `v` and does *not* also try the empty reading. This is the grammar-declared form of
+/// the fork prune — the engine applies it purely from FIRST, with no language-specific knowledge.
+/// The commitment is the author's: it fires for any `v` (multi-token, contextual keyword, guarded),
+/// and once committed there is no ε fallback if `v` fails partway.
+pub fn opt_greedy(v: impl Into<Expression>) -> Expression {
+	Expression::Optional {
+		inner: Box::new(v.into()),
+		greedy: true,
+	}
 }
 
 /// A **name slot** for identifier terminal `ident`: this position matches `ident`, or any

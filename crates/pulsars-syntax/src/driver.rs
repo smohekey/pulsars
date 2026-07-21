@@ -1141,29 +1141,21 @@ where
 					}
 					let (id, _, _) = look!(table.lex_mode_or(a, fork.mode()));
 					let prods = table.lookup_all_contextual(a, id);
-					// Greedy optional: an `opt(t)` whose token is literally present (`a = opt(t)`
-					// returns the conflict `[[t], []]` because `t ∈ FOLLOW(a)` too) must *consume*
-					// `t` here, not also fork the empty reading. When a token both terminates the
-					// current construct and can start the next one, the empty reading is a
-					// valid-but-dispreferred parse the priority order already rejects, yet leaving it
-					// forked spawns one never-chosen reading per construct that survives to EOF under
-					// the byte lockstep. Pruning it here keeps the (unchanged, priority-0) winner.
-					// Tightly restricted so it only fires on a benign, *reconverging* optional:
-					//   • a single-symbol production (a multi-symbol one could fail partway and
-					//     genuinely need the empty fallback),
-					//   • whose symbol is a non-assertion terminal (a zero-width break guard must
-					//     still fork, so a break in the gap can fail its reading),
-					//   • that the lookahead matches *exactly* (no contextual re-kind), and
-					//   • that is not itself a contextual keyword. A contextual keyword has a genuine
-					//     rival meaning (keyword vs. identifier), so consuming it greedily would
-					//     wrongly commit; a plain punctuation terminator does not.
-					let greedy = prods.len() == 2
+					// Greedy optional: a rule the grammar declared greedy (`opt_greedy`) commits to
+					// its non-empty production wherever that production's first token is present,
+					// dropping the empty (ε) reading. `lookup_all_contextual` already returns only the
+					// productions applicable to this lookahead, so "a non-empty production is present"
+					// *is* "the lookahead is in FIRST(non-empty)". Without the prune both readings fork
+					// and the losing ε one survives to EOF under the byte lockstep — correct but
+					// super-linear on an ambiguous optional; the grammar declares where to prune.
+					//
+					// This carries no language-specific knowledge (no assertion / contextual-keyword /
+					// single-symbol special-casing): the preference lives in the grammar, so the engine
+					// applies it uniformly wherever `is_greedy` is set — the author owns the choice,
+					// including that a committed multi-symbol body has no ε fallback if it fails.
+					let greedy = table.is_greedy(a)
 						&& prods.iter().any(|p| p.is_empty())
-						&& prods.iter().any(|p| {
-							p.len() == 1
-								&& matches!(p[0], Symbol::Terminal(t)
-									if t == id && !table.is_assertion(t) && table.contextual_fallback(t).is_none())
-						});
+						&& prods.iter().any(|p| !p.is_empty());
 					let selected: Vec<Vec<Symbol>> = if greedy {
 						prods
 							.iter()

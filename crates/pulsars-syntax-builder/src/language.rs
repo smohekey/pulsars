@@ -221,16 +221,22 @@ fn collect_expr(
 				rules.push(r.clone());
 			}
 		}
-		Expression::Named(_, _, inner) | Expression::Optional(inner) | Expression::Repeat(inner) => {
-			collect_expr(
-				inner,
-				terminals,
-				terminal_seen,
-				rules,
-				rule_seen,
-				pratt_nodes,
-			)
-		}
+		Expression::Named(_, _, inner) | Expression::Repeat(inner) => collect_expr(
+			inner,
+			terminals,
+			terminal_seen,
+			rules,
+			rule_seen,
+			pratt_nodes,
+		),
+		Expression::Optional { inner, .. } => collect_expr(
+			inner,
+			terminals,
+			terminal_seen,
+			rules,
+			rule_seen,
+			pratt_nodes,
+		),
 		Expression::Alternate(items) | Expression::Sequence(items) | Expression::Category(items) => {
 			for item in items {
 				collect_expr(

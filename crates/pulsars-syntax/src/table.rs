@@ -269,6 +269,12 @@ pub struct ParseTable {
 	/// introduced when normalizing `Repeat`, so the tree isn't littered with
 	/// implementation-detail wrappers.
 	rule_transparent: Vec<bool>,
+	/// `rule_greedy[rule_id]` – whether a `__opt_*` rule was declared greedy ([`opt_greedy`] in the
+	/// builder). The driver drops the empty (ε) reading of such a rule wherever the non-empty
+	/// production's first token is present, committing to it. False for every non-greedy optional
+	/// and every non-optional rule — the engine applies the preference only where the grammar
+	/// declared it, with no language-specific heuristic of its own.
+	rule_greedy: Vec<bool>,
 	/// `lex_mode[rule_id]` – the lexer mode in which the rule's lookahead is
 	/// lexed (0 is the default mode). The PDA pushes it on entering the rule and
 	/// pops on leaving, so the active mode shadows the parse stack.
@@ -305,6 +311,7 @@ impl ParseTable {
 		follow_sets: Vec<Vec<usize>>,
 		recovery_sets: Vec<Vec<usize>>,
 		rule_transparent: Vec<bool>,
+		rule_greedy: Vec<bool>,
 		lex_mode: Vec<usize>,
 		mode_count: usize,
 		trivia_policy: TriviaPolicy,
@@ -326,6 +333,7 @@ impl ParseTable {
 			terminal_member_contextual,
 			terminal_predicate,
 			rule_transparent,
+			rule_greedy,
 			pratt_specs: vec![None; rule_count],
 			lex_mode,
 			mode_count,
@@ -399,6 +407,12 @@ impl ParseTable {
 	/// Whether the rule is transparent (produces no node; children inline).
 	pub fn is_transparent(&self, rule: usize) -> bool {
 		self.rule_transparent.get(rule).copied().unwrap_or(false)
+	}
+
+	/// Whether the rule is a greedy optional (`opt_greedy`): the driver drops its ε reading wherever
+	/// the non-empty production's first token is present. False for every other rule.
+	pub fn is_greedy(&self, rule: usize) -> bool {
+		self.rule_greedy.get(rule).copied().unwrap_or(false)
 	}
 
 	/// The lexer mode `rule` is pinned to, or [`INHERIT_MODE`] if it inherits its caller's
@@ -560,6 +574,7 @@ pub enum DeserializeError {
 //   array terminal_names    (u64 len, then for each: u64 byte_len, UTF-8 bytes)
 //   array rule_names        (same)
 //   array rule_transparent  (u64 len, then for each: u8 bool)
+//   array rule_greedy       (u64 len, then for each: u8 bool)
 //   array lex_mode          (u64 len, then for each: u64 mode index)
 //   array entries           (u64 len, then for each: u8 tag + optional u64 index)
 //   array productions       (u64 len, then for each: u64 sym_count,
@@ -574,7 +589,9 @@ const MAGIC: &[u8; 4] = b"LL1T";
 /// (trivia is a property of the token kind now, not the table) and re-encoded the
 /// trivia-policy tag as direction + splitting modifier. A v13 blob has a different layout
 /// from this byte on, so it must be rejected rather than misread.
-const VERSION: u8 = 17;
+// 18 added the `rule_greedy` array (grammar-declared greedy optionals; the driver's fork prune is
+// no longer a runtime heuristic). A v17 blob lacks it, so its layout diverges from that array on.
+const VERSION: u8 = 18;
 
 struct Writer {
 	buf: Vec<u8>,
@@ -747,6 +764,11 @@ impl ParseTable {
 			w.u8(transparent as u8);
 		}
 
+		w.usize(self.rule_greedy.len());
+		for &greedy in &self.rule_greedy {
+			w.u8(greedy as u8);
+		}
+
 		w.usize(self.lex_mode.len());
 		for &mode in &self.lex_mode {
 			w.usize(mode);
@@ -865,6 +887,12 @@ impl ParseTable {
 			rule_transparent.push(r.u8()? != 0);
 		}
 
+		let greedy_len = r.usize()?;
+		let mut rule_greedy = Vec::with_capacity(greedy_len);
+		for _ in 0..greedy_len {
+			rule_greedy.push(r.u8()? != 0);
+		}
+
 		let lex_mode_len = r.usize()?;
 		let mut lex_mode = Vec::with_capacity(lex_mode_len);
 		for _ in 0..lex_mode_len {
@@ -961,6 +989,7 @@ impl ParseTable {
 			terminal_member_contextual,
 			terminal_predicate,
 			rule_transparent,
+			rule_greedy,
 			lex_mode,
 			mode_count,
 			trivia_policy,

@@ -95,6 +95,15 @@ pub mod greedy_opt {
 	include!(concat!(env!("OUT_DIR"), "/greedy_opt.rs"));
 }
 
+/// `doc = opt(W) W` in both policies — greedy commits (a lone `w` errors), lazy falls back to ε
+/// (a lone `w` parses). See `tests/opt_commit.rs`.
+pub mod commit_greedy {
+	include!(concat!(env!("OUT_DIR"), "/commit_greedy.rs"));
+}
+pub mod commit_lazy {
+	include!(concat!(env!("OUT_DIR"), "/commit_lazy.rs"));
+}
+
 /// A pratt `cast` led whose tail is a rule with a nullable suffix — the `LedForm::Tail`
 /// FOLLOW-seeding path (A7). See `tests/cast_follow.rs`.
 pub mod cast_follow {

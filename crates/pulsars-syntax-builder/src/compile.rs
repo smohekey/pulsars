@@ -150,6 +150,10 @@ struct Compiler {
 	recovery_sets: Vec<Vec<usize>>,
 	/// `rule_transparent[rule] = true` for synthetic `Repeat` rules (no node).
 	rule_transparent: Vec<bool>,
+	/// `rule_greedy[rule] = true` for a synthetic `Optional` rule marked greedy ([`opt_greedy`]):
+	/// the driver commits to the non-empty production wherever its first token is present, dropping
+	/// the empty reading. Set only on `__opt_*` rules; every other rule is non-greedy.
+	rule_greedy: Vec<bool>,
 	/// `pratt_specs[rule] = Some` for a Pratt expression rule (by original rule id).
 	pratt_specs: Vec<Option<PrattSpec>>,
 	/// `terminal_modes[terminal] = the lexer-mode indices the terminal lives in`.
@@ -249,6 +253,7 @@ impl Compiler {
 			rule_prods: vec![Vec::new(); rules.len()],
 			recovery_sets,
 			rule_transparent: vec![false; rules.len()],
+			rule_greedy: vec![false; rules.len()],
 			pratt_specs: vec![None; rules.len()],
 			terminal_modes,
 			mode_count,
@@ -407,7 +412,7 @@ impl Compiler {
 				vec![vec![Symbol::NonTerminal(self.rule_idx[&r.key()])]]
 			}
 			Expression::Named(_, _, inner) => self.normalize(inner),
-			Expression::Optional(inner) => {
+			Expression::Optional { inner, greedy } => {
 				// Introduce a synthetic rule:  O = inner | ε.
 				//
 				// Inlining the ε alternative here instead would duplicate it across
@@ -421,6 +426,9 @@ impl Compiler {
 				self.rule_names.push(format!("__opt_{s}"));
 				self.recovery_sets.push(Vec::new());
 				self.rule_transparent.push(true);
+				// A greedy optional carries its declared preference on the synthetic rule; the driver
+				// reads it to drop the ε reading when `inner`'s first token is present.
+				self.rule_greedy.push(*greedy);
 
 				let mut prods = self.normalize(inner);
 				prods.push(Vec::new()); // ε
@@ -462,6 +470,7 @@ impl Compiler {
 				self.rule_names.push(format!("__rep_{s}"));
 				self.recovery_sets.push(Vec::new());
 				self.rule_transparent.push(true);
+				self.rule_greedy.push(false);
 
 				let inner_alts = self.normalize(inner);
 				let mut prods: Vec<Vec<Symbol>> = inner_alts
@@ -811,6 +820,7 @@ impl Compiler {
 			follow_sets,
 			self.recovery_sets,
 			self.rule_transparent,
+			self.rule_greedy,
 			lex_mode,
 			self.mode_count,
 			self.trivia_policy,

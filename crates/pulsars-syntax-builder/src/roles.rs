@@ -371,7 +371,7 @@ fn collect(expr: &Expression, in_opt: bool, in_repeat: bool, out: &mut Vec<Role>
 			// to the group; nested captures are what we record).
 			other => collect(other, in_opt, in_repeat, out),
 		},
-		Expression::Optional(inner) => collect(inner, true, in_repeat, out),
+		Expression::Optional { inner, .. } => collect(inner, true, in_repeat, out),
 		Expression::Repeat(inner) => collect(inner, in_opt, true, out),
 		Expression::Sequence(items) | Expression::Alternate(items) => {
 			for item in items {

@@ -26,8 +26,9 @@ use std::{env, fs, path::Path};
 use pulsars_syntax_builder::{
 	adjacent, adjacent_gap, alt, any, assert, break_before, cast, infix, infix_seq, member,
 	name_slot, named, named_regex, named_token, no_break_before, node, not, not_followed_after,
-	not_followed_by_one_of, opt, postfix, postfix_guarded, postfix_restricted, pratt, repeat, rule,
-	seq, terminal, token_in, trivia_regex, Grammar, Language, Rule, Terminal, TriviaPolicy,
+	not_followed_by_one_of, opt, opt_greedy, postfix, postfix_guarded, postfix_restricted, pratt,
+	repeat, rule, seq, terminal, token_in, trivia_regex, Grammar, Language, Rule, Terminal,
+	TriviaPolicy,
 };
 
 fn number() -> Terminal {
@@ -110,19 +111,20 @@ fn arrow_language() -> Language {
 /// The greedy-optional shape, stripped of any one language: a `;` is *both* a statement
 /// terminator and a standalone (empty) statement, so at every `;` a `word` statement's
 /// `opt(;)` conflicts with starting a fresh empty statement. That conflict is `[[Semi], []]`
-/// with `Semi ∈ FOLLOW`, the exact shape the driver's greedy-optional prune fires on:
+/// with `Semi ∈ FOLLOW`:
 ///
 /// ```text
 /// doc        = stmt*
 /// stmt       = word_stmt | empty_stmt
-/// word_stmt  = Word opt(Semi)
+/// word_stmt  = Word opt_greedy(Semi)
 /// empty_stmt = Semi
 /// ```
 ///
-/// Without the prune, each `;` forks (terminator vs. empty statement) and the empty reading
-/// survives to EOF under the byte lockstep, so `w;w;…w;` is super-linear. The prune keeps the
-/// priority-0 winner (`;` as a terminator) and makes it linear — see `tests/greedy_opt.rs`,
-/// which both pins that winner and guards the cliff by parsing a large input.
+/// The terminator is declared **greedy** ([`opt_greedy`]): the grammar states that a `;` right
+/// after a word is its terminator, so the driver commits to it and drops the empty-statement
+/// reading. With a plain `opt` the two readings fork and the losing one survives to EOF under the
+/// byte lockstep, making `w;w;…w;` super-linear — see `tests/greedy_opt.rs`, which pins the greedy
+/// winner and parses a large input.
 fn greedy_opt() -> Language {
 	Grammar::build((), |language| {
 		fn word() -> Terminal {
@@ -132,7 +134,9 @@ fn greedy_opt() -> Language {
 			terminal("Semi", || named_token("Semi", ";"))
 		}
 		fn term() -> Rule {
-			rule("term", |_me| opt(&semi()))
+			// Declared greedy: a `;` right after a word is its terminator, never a fresh empty
+			// statement — the grammar states the preference the engine used to guess.
+			rule("term", |_me| opt_greedy(&semi()))
 		}
 		fn word_stmt() -> Rule {
 			rule("word_stmt", |_me| seq((&word(), &term())))
@@ -152,6 +156,34 @@ fn greedy_opt() -> Language {
 			.trivia(vec![whitespace()])
 	})
 	.expect("the greedy-opt grammar is well-formed")
+}
+
+/// Greedy vs. lazy optional made *observable*: `doc = opt(W) W` over a repeatable word `W`, so on
+/// a single `W` the optional's token is also what follows it — the `[[W],[]]` shape again, but here
+/// the two policies produce **different** parses, not just different performance.
+///
+/// - **Lazy** (`opt`): forks. The empty reading (skip the optional, let the lone `W` satisfy the
+///   trailing `W`) succeeds, so a single `w` parses with no error.
+/// - **Greedy** (`opt_greedy`): commits the optional to the present `W`, leaving the trailing `W`
+///   unsatisfied — there is no ε fallback, so a single `w` is a parse error. Two words (`w w`)
+///   parse cleanly under both.
+///
+/// This pins the declared-greedy semantics: the author owns the commitment, and a committed body
+/// has no fallback. See `tests/opt_commit.rs`.
+fn commit(greedy: bool) -> Language {
+	Grammar::build((), move |language| {
+		fn wordy() -> Terminal {
+			terminal("Word", || named_regex("Word", "[a-z]+"))
+		}
+		let optional = if greedy {
+			opt_greedy(&wordy())
+		} else {
+			opt(&wordy())
+		};
+		let doc = rule("doc", move |_me| seq((optional.clone(), &wordy())));
+		language.name("commit").root(doc).trivia(vec![whitespace()])
+	})
+	.expect("the commit grammar is well-formed")
 }
 
 /// A pratt `cast` led (`lhs as <type_ref>`), whose tail is a whole *rule* with a nullable
@@ -1012,6 +1044,8 @@ fn main() {
 		(nullable(), "nullable"),
 		(pratt_trailing(), "pratt_trailing"),
 		(greedy_opt(), "greedy_opt"),
+		(commit(true), "commit_greedy"),
+		(commit(false), "commit_lazy"),
 		(cast_follow(), "cast_follow"),
 		(cast_mode(), "cast_mode"),
 		(name_slot_pos(true), "name_slot_slot"),
