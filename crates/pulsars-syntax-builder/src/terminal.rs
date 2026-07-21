@@ -143,9 +143,9 @@ impl Terminal {
 		&self.0.not_followed_by
 	}
 
-	/// A copy of this terminal that matches **only at byte offset 0** of the source. For the
-	/// `#!` hashbang comment (§12.5): it is only a hashbang at the very start of input, so a
-	/// preceding space or comment (which advances the lexer offset) prevents the match.
+	/// A copy of this terminal that matches **only at byte offset 0** of the source — for a
+	/// token a grammar defines only at the very start of input. Any preceding trivia (a space or
+	/// comment) advances the lexer offset and prevents the match.
 	pub fn anchored_start(&self) -> Terminal {
 		Terminal(Rc::new(Inner {
 			value: self.0.value.clone(),
@@ -360,9 +360,8 @@ struct Inner {
 	/// [`Terminal::not_followed_by`]).
 	not_followed_by: Vec<(u8, u8)>,
 	/// True for a **start-anchored** terminal (see [`Terminal::anchored_start`]): it matches
-	/// only at byte offset 0 of the source. Used for the `#!` hashbang comment (§12.5), which
-	/// is only a hashbang at the very start — leading trivia advances the offset, so a
-	/// preceding space/comment naturally prevents the match.
+	/// only at byte offset 0 of the source — a token a grammar defines only at the very start.
+	/// Leading trivia advances the offset, so a preceding space/comment prevents the match.
 	start_anchored: bool,
 	/// True for a **breaking** trivia terminal (see [`Terminal::breaking`]): trivia of this
 	/// kind carries a boundary — a node close places trailing trivia up to and including it,

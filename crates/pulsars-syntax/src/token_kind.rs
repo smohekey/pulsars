@@ -58,10 +58,9 @@ pub trait TokenKind: Copy + Debug + PartialEq + Hash {
 	}
 
 	/// Whether a token of this kind may only match at **byte offset 0** of the source — a
-	/// start-of-input anchor. False for almost every kind; the `#!` hashbang comment (§12.5)
-	/// uses it (it is only a hashbang at the very start). The lexer vetoes a match of this kind
-	/// when the token does not begin at offset 0. The builder generates the override for
-	/// languages that need it.
+	/// start-of-input anchor. False for almost every kind; a grammar uses it for a token defined
+	/// only at the very start of input. The lexer vetoes a match of this kind when the token does
+	/// not begin at offset 0. The builder generates the override for languages that need it.
 	fn is_start_anchored(&self) -> bool {
 		false
 	}

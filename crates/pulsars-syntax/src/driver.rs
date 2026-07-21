@@ -186,8 +186,8 @@ impl<L: Language> ByteLexer<L> {
 	where
 		FromKind: Fn(L::TokenKind) -> usize,
 	{
-		// A start-anchored kind (e.g. the `#!` hashbang, §12.5) is only a token at byte offset 0;
-		// at any other start it is not a match (so ` #!` / `//c⏎#!` are not hashbangs).
+		// A start-anchored kind is only a token at byte offset 0; at any other start it is not a
+		// match, since leading trivia (a space or comment) advances the offset past 0.
 		let matched = match self.last_match {
 			Some((pattern, end)) if end > self.token_start => {
 				let kind = <L::TokenKind as TokenKind>::mode_to_kind(self.mode, pattern);
@@ -487,11 +487,11 @@ struct Fork<L: Language> {
 	/// The byte this fork is waiting for (set when it parks).
 	parked_at: usize,
 	/// This reading's **priority path**: the fork-branch indices taken to reach it (branch 0 is
-	/// highest priority at each split — declaration before expression-statement, tightest-binding
+	/// highest priority at each split — the earlier-declared alternative first, tightest-binding
 	/// led first, prefix before atom). A lexicographically smaller path is higher priority, so
 	/// scheduling forks smallest-path-first makes the dedup keep — and the first `Accept` return —
-	/// the highest-priority complete reading. Validated against Babel's AST: priority ordering
-	/// conforms strictly better than FIFO order (it is *not* about agreeing with `fork_parse`).
+	/// the highest-priority complete reading: the ordering a grammar's alternative and
+	/// binding-power declarations imply, which conforms strictly better than FIFO order.
 	rank: Rank,
 }
 
@@ -1032,24 +1032,20 @@ where
 					let prods = table.lookup_all_contextual(a, id);
 					// Greedy optional: an `opt(t)` whose token is literally present (`a = opt(t)`
 					// returns the conflict `[[t], []]` because `t ∈ FOLLOW(a)` too) must *consume*
-					// `t` here, not also fork the empty reading. Concretely `stmt ;`: the `;`
-					// terminates the statement — the rival reading (ASI, then `;` as a separate
-					// EmptyStatement) is a valid-but-dispreferred parse the priority order already
-					// rejects, yet leaving it forked spawns one never-chosen reading per statement
-					// that survives to EOF under the byte lockstep, compounding to O(n³) on long
-					// statement lists. Pruning it here keeps the (unchanged, priority-0) winner and
-					// makes such inputs linear. Tightly restricted so it only fires on a benign,
-					// *reconverging* optional:
+					// `t` here, not also fork the empty reading. When a token both terminates the
+					// current construct and can start the next one, the empty reading is a
+					// valid-but-dispreferred parse the priority order already rejects, yet leaving it
+					// forked spawns one never-chosen reading per construct that survives to EOF under
+					// the byte lockstep. Pruning it here keeps the (unchanged, priority-0) winner.
+					// Tightly restricted so it only fires on a benign, *reconverging* optional:
 					//   • a single-symbol production (a multi-symbol one could fail partway and
 					//     genuinely need the empty fallback),
-					//   • whose symbol is a non-assertion terminal (a `[no LineTerminator here]`
-					//     guard — e.g. `return`'s argument — must still fork so a newline can fail
-					//     its reading; ASI rule 3),
+					//   • whose symbol is a non-assertion terminal (a zero-width break guard must
+					//     still fork, so a break in the gap can fail its reading),
 					//   • that the lookahead matches *exactly* (no contextual re-kind), and
-					//   • that is not itself a contextual keyword. A contextual keyword (`type`,
-					//     `as`, …) has a genuine rival meaning — `export type Alias = …` is a
-					//     type-alias, not an `export type {…}` modifier — so consuming it greedily
-					//     would wrongly commit; punctuation terminators (`;`, trailing `,`) don't.
+					//   • that is not itself a contextual keyword. A contextual keyword has a genuine
+					//     rival meaning (keyword vs. identifier), so consuming it greedily would
+					//     wrongly commit; a plain punctuation terminator does not.
 					let greedy = prods.len() == 2
 						&& prods.iter().any(|p| p.is_empty())
 						&& prods.iter().any(|p| {

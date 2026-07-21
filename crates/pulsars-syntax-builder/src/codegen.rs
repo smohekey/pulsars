@@ -160,7 +160,7 @@ impl Language {
 		};
 
 		// Override `is_start_anchored` only when some terminal is start-anchored
-		// (`anchored_start`, e.g. the `#!` hashbang); otherwise the trait default (false) stands.
+		// (`anchored_start`); otherwise the trait default (false) stands.
 		let is_start_anchored_fn = if start_anchored_arms.is_empty() {
 			quote! {}
 		} else {
@@ -465,8 +465,8 @@ impl Language {
 	/// edit still names the right node afterwards (path rebasing in the editor).
 	///
 	/// Emitted to `OUT_DIR` and `include!`d into a `pub mod ast` of the language
-	/// crate; it references the crate's generated `Javascript`-style `Language` impl
-	/// (and its free `table`/`token_id`/`rule_kind` fns) as `super::{Prefix}`.
+	/// crate; it references the crate's generated `Language` impl (and its free
+	/// `table`/`token_id`/`rule_kind` fns) as `super::{Prefix}`.
 	pub fn generate_ast(&self) -> String {
 		let prefix = pascal_case(self.name());
 		// Trivia kind names — so the operator-token accessor skips whitespace/comments

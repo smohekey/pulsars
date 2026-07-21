@@ -113,8 +113,8 @@ where
 			break m;
 		};
 
-		// A start-anchored kind (e.g. the `#!` hashbang, §12.5) is only a token at byte offset 0;
-		// at any other start it is not a match. Mirrors `ByteLexer::finalize` so the two lexers
+		// A start-anchored kind is only a token at byte offset 0; at any other start it is not a
+		// match (leading trivia advances the offset). Mirrors `ByteLexer::finalize` so the two lexers
 		// agree (see the `byte_lexer_matches_token_reader_in_each_mode` test).
 		let resolved = last_match.and_then(|(pattern, end)| {
 			let kind = <L::TokenKind as TokenKind>::mode_to_kind(mode, pattern);
