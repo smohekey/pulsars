@@ -451,6 +451,62 @@ impl Drop for Rank {
 	}
 }
 
+/// The lexer-mode stack — one entry per open rule, top is the current mode.
+///
+/// Persistent and **O(1) to clone**, for the same reason as [`Rank`]: a node conses onto its
+/// parent (`Rc`), so a fork — and every shared-call continuation ([`CallerCont`]) that snapshots the
+/// mode stack — shares its common prefix structurally instead of deep-copying a `Vec<usize>`. That
+/// snapshot is the reason the shape matters: a right-recursive rule (`inner*` normalizes to
+/// `S = inner S | ε`) is *n* frames deep at the fold point, and a continuation is recorded per call,
+/// so the old `Vec` clone made mode-stack copying alone `O(n²)` on a flat list of length n.
+#[derive(Clone, Default)]
+struct ModeStack {
+	head: Option<Rc<ModeNode>>,
+}
+
+struct ModeNode {
+	mode: usize,
+	parent: Option<Rc<ModeNode>>,
+}
+
+impl ModeStack {
+	/// The current mode (top of the stack), or 0 when empty.
+	fn top(&self) -> usize {
+		self.head.as_ref().map_or(0, |n| n.mode)
+	}
+
+	/// Push a mode (O(1)).
+	fn push(&mut self, mode: usize) {
+		self.head = Some(Rc::new(ModeNode {
+			mode,
+			parent: self.head.take(),
+		}));
+	}
+
+	/// Pop the top mode (O(1)); a no-op when empty. Dropping the popped node touches only itself —
+	/// its parent stays alive through the new head — so no chain unwinds here.
+	fn pop(&mut self) {
+		if let Some(rc) = self.head.take() {
+			self.head = rc.parent.clone();
+		}
+	}
+}
+
+impl Drop for ModeStack {
+	/// Unlink iteratively (mirrors [`Rank`] / `EventLog`): a right-recursive parse makes the stack
+	/// thousands deep, and the recursive `Rc<ModeNode>` drop would recurse one frame per element and
+	/// overflow. Walk down, freeing each solely-owned node, stopping at the first still shared.
+	fn drop(&mut self) {
+		let mut node = self.head.take();
+		while let Some(rc) = node {
+			match Rc::try_unwrap(rc) {
+				Ok(mut inner) => node = inner.parent.take(),
+				Err(_) => break,
+			}
+		}
+	}
+}
+
 /// One reading. **Plain and `Clone`** — forking is literally `fork.clone()`, which an async
 /// future could never be. It carries its own byte lexer (with DFA state), parse stack, the
 /// committed parser position, the next significant token (peeked, not yet consumed), and the
@@ -472,8 +528,8 @@ struct Fork<L: Language> {
 	look_breaking: bool,
 	/// The lexer-mode stack — one entry per open rule, top is the current mode. The byte model's
 	/// payoff: this rides *inside* the cloneable fork, so each reading lexes in its own mode with
-	/// no shared cursor.
-	modes: Vec<usize>,
+	/// no shared cursor. A persistent cons-list ([`ModeStack`]) so the per-call snapshot is O(1).
+	modes: ModeStack,
 	/// Top of this fork's parse stack in the shared GSS — a `NodeId`, so cloning a fork (to fork)
 	/// is O(1), and two forks with identical stacks share this node (the merge point).
 	stack: NodeId,
@@ -559,24 +615,40 @@ enum Step<L: Language> {
 /// the stack below the call is the GSS parent; this holds the rest of the per-fork state.
 struct CallerCont {
 	events: EventLog,
-	modes: Vec<usize>,
+	modes: ModeStack,
 	markers_open: usize,
 	rank: Rank,
 }
 
 /// A completed parse of a shared callee, kept so a *late* caller (one that arrives after the body
-/// finished) still receives the result. `ev_delta`/`rk_delta` are the body's contribution past the
-/// first caller's prefix (`call_base`), grafted onto each caller's own prefix.
+/// finished) still receives the result. The body's contribution past the first caller's prefix
+/// (`call_base`) is held **lazily** — the full event log and rank at close, plus the base to
+/// measure the delta against — and materialized (`delta_since` / `suffix_from`) only when a late
+/// caller actually consumes it. Late callers are rare, so recording a completion stays O(1);
+/// eagerly copying the delta on every pop was O(depth) per pop, i.e. O(n²) on a right-recursive
+/// (list) rule, whose n-deep unwind grafts a linearly-growing suffix at each level.
 struct Completion {
 	end_pos: usize,
-	ev_delta: Vec<Event>,
-	rk_delta: Vec<u32>,
+	events: EventLog,
+	ev_base: EventLog,
+	rank: Rank,
+	rk_base: usize,
+}
+
+impl Completion {
+	/// Materialize the body delta (events/rank past the first caller's base) for a late caller.
+	fn deltas(&self) -> (Vec<Event>, Vec<u32>) {
+		(
+			self.events.delta_since(&self.ev_base),
+			self.rank.suffix_from(self.rk_base),
+		)
+	}
 }
 
 impl<L: Language> Fork<L> {
 	/// The current lexer mode (top of the mode stack).
 	fn mode(&self) -> usize {
-		self.modes.last().copied().unwrap_or(0)
+		self.modes.top()
 	}
 
 	/// Peek the next significant token at the committed position, lexed in `needed` mode. Drives
@@ -820,35 +892,43 @@ fn top_frame(gss: &StackGss, stack: NodeId) -> Option<Frame> {
 }
 
 /// The shared-call **pop fan-out**: the callee body of `node` is complete at `fork`. Record the
-/// completion (for late callers) and resume every registered caller's continuation, grafting the
-/// body delta — events/rank past the first caller's base (`ev_base`/`rk_base` from `call_base`) —
-/// onto each caller's own saved prefix + modes + markers. Used by both a nonterminal `Close` and a
-/// shared Pratt-climb `PrattClose`.
+/// completion (for late callers) and resume every registered caller's continuation. Used by both a
+/// nonterminal `Close` and a shared Pratt-climb `PrattClose`.
 ///
-/// The body delta is extracted in **O(delta)**: `ev_snapshot` is the caller's event log captured at
-/// call time (`call_base`), and [`EventLog::delta_since`](crate::builder::EventLog) walks only the
-/// events pushed since — not the whole log. Pratt-climb sharing makes this hot (a pop per operand
-/// position), so the old `collect()`-and-slice (O(events-so-far) per pop → per-file quadratic on big
-/// type files) is replaced by the snapshot walk.
+/// The **first caller** (`primary`, from `call_base`) is the one whose prefix the body was actually
+/// built on, so `fork` already carries `primary-prefix ++ body` in its events and rank. That caller
+/// resumes by **reusing `fork`'s events/rank as-is** — no delta walk, no re-push (`fork.clone()` is
+/// O(1)); only its modes/markers reset to the caller's saved continuation. Every *other* caller (real
+/// sharing across forks — Pratt operand positions, ambiguity) genuinely needs the body grafted onto
+/// a *different* prefix, which a prefix-sharing cons-list can only do by re-consing — O(delta) each,
+/// inherent. The delta is therefore computed **lazily**, once, only if such a caller exists.
+///
+/// This is the fix for the O(n²) on a right-recursive (list) rule: its n-deep unwind has one caller
+/// per level (the primary), so eagerly copying a linearly-growing suffix at each level — the old
+/// behaviour — was quadratic; reusing the primary's own events makes it O(n).
+#[allow(clippy::too_many_arguments)]
 fn pop_fanout<L: Language>(
 	fork: &Fork<L>,
 	gss: &StackGss,
 	node: NodeId,
 	ev_snapshot: &EventLog,
 	rk_base: usize,
+	primary: NodeId,
 	edge_state: &HashMap<(NodeId, NodeId), CallerCont>,
 	pops: &mut HashMap<NodeId, Vec<Completion>>,
 ) -> Vec<Fork<L>> {
-	let ev_delta: Vec<Event> = fork.events.delta_since(ev_snapshot);
-	let rk_delta: Vec<u32> = fork.rank.suffix_from(rk_base);
 	let end_pos = fork.pos;
 	pops.entry(node).or_default().push(Completion {
 		end_pos,
-		ev_delta: ev_delta.clone(),
-		rk_delta: rk_delta.clone(),
+		events: fork.events.clone(),
+		ev_base: ev_snapshot.clone(),
+		rank: fork.rank.clone(),
+		rk_base,
 	});
 	let parents: Vec<NodeId> = gss.parents(node).to_vec();
 	let mut resumes = Vec::with_capacity(parents.len());
+	// The body delta, materialized at most once and only for non-primary callers (see the doc).
+	let mut graft: Option<(Vec<Event>, Vec<u32>)> = None;
 	for cont in parents {
 		let cs = &edge_state[&(node, cont)];
 		// Resume each caller's continuation: events/modes/markers/rank grafted onto that caller's
@@ -861,14 +941,27 @@ fn pop_fanout<L: Language>(
 		r.pos = end_pos;
 		r.pending = None;
 		r.look_mode = None;
-		r.events = cs.events.clone();
-		for e in &ev_delta {
-			r.events.push(e.clone());
+		if cont == primary {
+			// The body was built on this caller's prefix: `fork.events`/`fork.rank` are already
+			// `prefix ++ body`. Reuse them; only the mode/marker frames reset to the caller's.
+			r.modes = cs.modes.clone();
+			r.markers_open = cs.markers_open;
+		} else {
+			let (ev_delta, rk_delta) = graft.get_or_insert_with(|| {
+				(
+					fork.events.delta_since(ev_snapshot),
+					fork.rank.suffix_from(rk_base),
+				)
+			});
+			r.events = cs.events.clone();
+			for e in ev_delta.iter() {
+				r.events.push(e.clone());
+			}
+			r.modes = cs.modes.clone();
+			r.markers_open = cs.markers_open;
+			r.rank = cs.rank.clone();
+			r.rank.extend_from_slice(rk_delta);
 		}
-		r.modes = cs.modes.clone();
-		r.markers_open = cs.markers_open;
-		r.rank = cs.rank.clone();
-		r.rank.extend_from_slice(&rk_delta);
 		resumes.push(r);
 	}
 	resumes
@@ -923,7 +1016,7 @@ where
 		seen: &mut HashMap<(NodeId, usize), Rank>,
 		edge_state: &mut HashMap<(NodeId, NodeId), CallerCont>,
 		pops: &mut HashMap<NodeId, Vec<Completion>>,
-		call_base: &mut HashMap<NodeId, (EventLog, usize)>,
+		call_base: &mut HashMap<NodeId, (EventLog, usize, NodeId)>,
 		table: &ParseTable,
 		bytes: &[u8],
 		frontier: usize,
@@ -961,10 +1054,19 @@ where
 					if !table.is_transparent(rule) {
 						fork.events.push(Event::Close);
 					}
-					if let Some((ev_snapshot, rk_base)) = call_base.get(&node) {
+					if let Some((ev_snapshot, rk_base, primary)) = call_base.get(&node) {
 						// Shared call node: the callee's body is complete. Fan the return out to every
 						// registered caller's continuation (the partial-suffix sharing the cactus can't do).
-						let resumes = pop_fanout(fork, gss, node, ev_snapshot, *rk_base, edge_state, pops);
+						let resumes = pop_fanout(
+							fork,
+							gss,
+							node,
+							ev_snapshot,
+							*rk_base,
+							*primary,
+							edge_state,
+							pops,
+						);
 						return Step::Spawn(resumes);
 					}
 					// Regular (non-shared) Close — a Pratt rule's climb end, etc.
@@ -976,10 +1078,19 @@ where
 					// to every caller that climbed here. Always a call node — `PrattClose` is only ever
 					// minted as a `push_call` payload in the `PrattExpr` arm, with `call_base` set.
 					let node = fork.stack;
-					let (ev_snapshot, rk_base) = call_base
+					let (ev_snapshot, rk_base, primary) = call_base
 						.get(&node)
 						.expect("a PrattClose node is always a shared climb call");
-					let resumes = pop_fanout(fork, gss, node, ev_snapshot, *rk_base, edge_state, pops);
+					let resumes = pop_fanout(
+						fork,
+						gss,
+						node,
+						ev_snapshot,
+						*rk_base,
+						*primary,
+						edge_state,
+						pops,
+					);
 					return Step::Spawn(resumes);
 				}
 				Some(Frame::Sym(Symbol::Terminal(t))) => {
@@ -1083,8 +1194,10 @@ where
 						});
 					if is_new {
 						// First caller: seed the body once, on top of the shared call node. `call_base`
-						// records where the body delta begins (this caller's events/rank lengths).
-						call_base.insert(callnode, (fork.events.clone(), fork.rank.len()));
+						// records where the body delta begins (this caller's events/rank lengths) and which
+						// continuation is the primary — the one whose prefix the body is built on, so the
+						// pop fan-out can resume it without re-materializing the delta.
+						call_base.insert(callnode, (fork.events.clone(), fork.rank.len(), cont));
 						if selected.len() == 1 {
 							fork.stack = callnode;
 							expand_body(fork, gss, table, a, &selected[0]);
@@ -1107,15 +1220,16 @@ where
 						let resumes: Vec<Fork<L>> = comps
 							.iter()
 							.map(|c| {
+								let (ev_delta, rk_delta) = c.deltas();
 								let mut r = fork.clone();
 								r.stack = cont;
 								r.pos = c.end_pos;
 								r.pending = None;
 								r.look_mode = None;
-								for e in &c.ev_delta {
+								for e in &ev_delta {
 									r.events.push(e.clone());
 								}
-								r.rank.extend_from_slice(&c.rk_delta);
+								r.rank.extend_from_slice(&rk_delta);
 								r
 							})
 							.collect();
@@ -1166,15 +1280,16 @@ where
 							let resumes: Vec<Fork<L>> = comps
 								.iter()
 								.map(|c| {
+									let (ev_delta, rk_delta) = c.deltas();
 									let mut r = fork.clone();
 									r.stack = cont;
 									r.pos = c.end_pos;
 									r.pending = None;
 									r.look_mode = None;
-									for e in &c.ev_delta {
+									for e in &ev_delta {
 										r.events.push(e.clone());
 									}
-									r.rank.extend_from_slice(&c.rk_delta);
+									r.rank.extend_from_slice(&rk_delta);
 									r
 								})
 								.collect();
@@ -1185,8 +1300,8 @@ where
 					}
 					// First caller: seed the climb body once, on top of the shared call node. `call_base`
 					// marks where the body delta begins (this caller's events/rank lengths, before the
-					// opening `Marker`).
-					call_base.insert(callnode, (fork.events.clone(), fork.rank.len()));
+					// opening `Marker`) and the primary continuation (reused without a delta on the pop).
+					call_base.insert(callnode, (fork.events.clone(), fork.rank.len(), cont));
 					fork.stack = callnode;
 					// Open a climb level with a marker-*relative* checkpoint (`Event::Marker`) rather
 					// than an absolute event index: the wrap encloses from the marker, so the event
@@ -1585,7 +1700,7 @@ where
 	// begins in the first caller's events/rank.
 	let mut edge_state: HashMap<(NodeId, NodeId), CallerCont> = HashMap::new();
 	let mut pops: HashMap<NodeId, Vec<Completion>> = HashMap::new();
-	let mut call_base: HashMap<NodeId, (EventLog, usize)> = HashMap::new();
+	let mut call_base: HashMap<NodeId, (EventLog, usize, NodeId)> = HashMap::new();
 	let seed = Fork::<L> {
 		// The root inherits the default mode (0) when unpinned — the stack starts empty.
 		lexer: ByteLexer::new(bytes, 0, table.lex_mode_or(start, 0)),
@@ -1593,7 +1708,7 @@ where
 		pending: None,
 		look_mode: None,
 		look_breaking: false,
-		modes: Vec::new(),
+		modes: ModeStack::default(),
 		stack: push_frame(&mut gss, ROOT, Frame::Sym(Symbol::NonTerminal(start))),
 		markers_open: 0,
 		events: EventLog::default(),
