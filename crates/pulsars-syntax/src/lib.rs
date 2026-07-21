@@ -38,7 +38,7 @@ pub use self::{
 	syntax::Syntax,
 	syntax_kind::SyntaxKind,
 	syntax_tree::SyntaxTree,
-	table::{DeserializeError, Event, ParseTable, TriviaPolicy, INHERIT_MODE},
+	table::{DeserializeError, Event, ParseTable, Predicate, TriviaPolicy, INHERIT_MODE},
 	token::Token,
 	token_kind::TokenKind,
 	token_mode::TokenMode,

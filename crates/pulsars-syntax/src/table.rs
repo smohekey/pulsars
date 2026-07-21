@@ -63,15 +63,16 @@ pub enum Event {
 /// How a run of trivia between two significant tokens is divided between the node that
 /// ends before it (trailing) and the node that starts after it (leading).
 ///
-/// Two independent choices: which way an *undivided* run goes, and whether a line break
-/// divides it at all.
+/// The direction decides only where a *breakless* run goes. A break — a trivia kind the
+/// grammar tagged [`breaking`](crate::TokenKind::is_breaking); the engine has no notion of its
+/// own — divides a run wherever it falls: everything up to and including the breaking token
+/// trails the preceding node, the rest leads the following one, in either direction. A grammar
+/// with no breaking kind therefore never divides a run.
 ///
-/// | policy | `foo⏎\ttwo` | `foo /*c*/ two` |
-/// |---|---|---|
-/// | `Leading { split_at_newline: false }`  | all leads `two`         | all leads `two`  |
-/// | `Leading { split_at_newline: true }`   | `⏎` trails, `\t` leads  | all leads `two`  |
-/// | `Trailing { split_at_newline: false }` | all trails `foo`        | all trails `foo` |
-/// | `Trailing { split_at_newline: true }`  | `⏎` trails, `\t` leads  | all trails `foo` |
+/// | policy | `foo⏎\ttwo`, no breaking kind | `foo⏎\ttwo`, `⏎` breaking | `foo /*c*/ two` |
+/// |---|---|---|---|
+/// | `Leading`  | all leads `two`  | `⏎` trails, `\t` leads | all leads `two`  |
+/// | `Trailing` | all trails `foo` | `⏎` trails, `\t` leads | all trails `foo` |
 ///
 /// Only observable at a node boundary: within a node every policy places the same tokens
 /// in the same order, so the source always round-trips byte for byte. What changes is
@@ -80,11 +81,6 @@ pub enum Event {
 ///
 /// Per-grammar config, held in the [`ParseTable`] (and serialized with it) rather than on
 /// the `Language` trait, so a grammar chooses it without changing the language's type.
-///
-/// A break is not defined here: a grammar declares one by tagging a trivia token kind
-/// [`breaking`](crate::TokenKind::is_breaking). Wherever a breaking token falls in a run, the
-/// run divides — everything up to and including it trails the preceding node, the rest leads the
-/// following one — regardless of direction. Direction decides only where a *breakless* run goes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TriviaPolicy {
 	/// A breakless run attaches as *leading* to the following node, so a node owns nothing
@@ -121,6 +117,99 @@ impl TriviaPolicy {
 				value,
 			}),
 		}
+	}
+}
+
+/// A composable predicate over the lookahead, evaluated at a zero-width guard point. It is the
+/// engine's single, general shape for a grammar's break guard, negative lookahead, adjacency
+/// guard, and multi-token lookahead — the engine holds no fixed notion of what any of those mean
+/// beyond three primitives (a breaking trivia token in the gap, an empty gap, the token N ahead
+/// being in a set) combined with the usual boolean operators.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Predicate {
+	/// A breaking trivia token precedes the lookahead — the grammar's notion of a break.
+	Break,
+	/// The gap before the lookahead is empty: the previous token and the lookahead touch.
+	Adjacent,
+	/// The significant token `offset` positions ahead (0 is the current lookahead) is one of
+	/// `set` — a sorted, deduplicated set of terminal ids.
+	TokenIn { offset: usize, set: Vec<usize> },
+	/// Negation.
+	Not(Box<Predicate>),
+	/// Holds when *every* member holds (vacuously true when empty).
+	All(Vec<Predicate>),
+	/// Holds when *any* member holds (vacuously false when empty).
+	Any(Vec<Predicate>),
+}
+
+impl Predicate {
+	fn write(&self, w: &mut Writer) {
+		match self {
+			Predicate::Break => w.u8(0),
+			Predicate::Adjacent => w.u8(1),
+			Predicate::TokenIn { offset, set } => {
+				w.u8(2);
+				w.usize(*offset);
+				w.usize(set.len());
+				for &id in set {
+					w.usize(id);
+				}
+			}
+			Predicate::Not(inner) => {
+				w.u8(3);
+				inner.write(w);
+			}
+			Predicate::All(members) => {
+				w.u8(4);
+				w.usize(members.len());
+				for member in members {
+					member.write(w);
+				}
+			}
+			Predicate::Any(members) => {
+				w.u8(5);
+				w.usize(members.len());
+				for member in members {
+					member.write(w);
+				}
+			}
+		}
+	}
+
+	fn read(r: &mut Reader) -> Result<Self, DeserializeError> {
+		let tag = r.u8()?;
+		Ok(match tag {
+			0 => Predicate::Break,
+			1 => Predicate::Adjacent,
+			2 => {
+				let offset = r.usize()?;
+				let len = r.usize()?;
+				let mut set = Vec::with_capacity(len);
+				for _ in 0..len {
+					set.push(r.usize()?);
+				}
+				Predicate::TokenIn { offset, set }
+			}
+			3 => Predicate::Not(Box::new(Predicate::read(r)?)),
+			4 | 5 => {
+				let len = r.usize()?;
+				let mut members = Vec::with_capacity(len);
+				for _ in 0..len {
+					members.push(Predicate::read(r)?);
+				}
+				if tag == 4 {
+					Predicate::All(members)
+				} else {
+					Predicate::Any(members)
+				}
+			}
+			value => {
+				return Err(DeserializeError::InvalidTag {
+					field: "Predicate",
+					value,
+				});
+			}
+		})
 	}
 }
 
@@ -170,29 +259,11 @@ pub struct ParseTable {
 	/// reserved word is accepted as a property name after `.` without becoming an
 	/// identifier at statement/atom position (which `terminal_contextual` would do).
 	terminal_member_contextual: Vec<usize>,
-	/// `terminal_assertion[terminal_id]` – whether the terminal is a zero-width
-	/// `[no LineTerminator here]` assertion (a `no_line_terminator` guard). It is never
-	/// lexed; on the parser stack it matches no bytes and succeeds only when no line
-	/// terminator precedes the lookahead, which realizes ASI's restricted productions.
-	terminal_assertion: Vec<bool>,
-	/// `terminal_assertion_forbidden[terminal_id]` – for a **follow-gated** assertion
-	/// (`not_followed_by_one_of`), the sorted set of terminal ids the lookahead must not be
-	/// (unless a line terminator precedes it); `None` for any other terminal. Drives TS
-	/// instantiation expressions (`f<T>`).
-	terminal_assertion_forbidden: Vec<Option<Vec<usize>>>,
-	/// `terminal_assertion_trigger[terminal_id]` – for a **two-token** assertion
-	/// (`not_followed_after`), the trigger terminal id: the `terminal_assertion_forbidden`
-	/// set is checked against the token *after* the current one, and only when the current
-	/// token equals this trigger. `None` for one-token / plain assertions. Drives the
-	/// ECMAScript `ExpressionStatement` lookahead restriction for `let` (`let x` / `let [` are
-	/// declarations, not `let`-as-identifier expressions).
-	terminal_assertion_trigger: Vec<Option<usize>>,
-	/// `terminal_assertion_adjacent[terminal_id]` – true for an **adjacency** assertion
-	/// (an `adjacent` guard): it matches no bytes and succeeds only when the trivia gap
-	/// before the lookahead is empty (the previous token and the lookahead touch). Lets a
-	/// token-adjacency rule (`name:` vs `name :`, `a.b` vs `a . b`) be expressed in an
-	/// otherwise whitespace-insensitive grammar. `false` for every other terminal.
-	terminal_assertion_adjacent: Vec<bool>,
+	/// `terminal_predicate[terminal_id]` – `Some(predicate)` for a zero-width assertion
+	/// terminal, `None` for a lexed one. It is never lexed; on the parser stack it matches no
+	/// bytes and its reading survives only when the [`Predicate`] holds at that point. One
+	/// general shape for every guard — break, negative lookahead, adjacency, multi-token.
+	terminal_predicate: Vec<Option<Predicate>>,
 	/// `rule_transparent[rule_id]` – whether the rule produces no node of its
 	/// own; its children inline into the parent. True for the synthetic rules
 	/// introduced when normalizing `Repeat`, so the tree isn't littered with
@@ -239,10 +310,7 @@ impl ParseTable {
 		trivia_policy: TriviaPolicy,
 		terminal_contextual: Vec<usize>,
 		terminal_member_contextual: Vec<usize>,
-		terminal_assertion: Vec<bool>,
-		terminal_assertion_forbidden: Vec<Option<Vec<usize>>>,
-		terminal_assertion_trigger: Vec<Option<usize>>,
-		terminal_assertion_adjacent: Vec<bool>,
+		terminal_predicate: Vec<Option<Predicate>>,
 	) -> Self {
 		Self {
 			terminal_count,
@@ -256,10 +324,7 @@ impl ParseTable {
 			recovery_sets,
 			terminal_contextual,
 			terminal_member_contextual,
-			terminal_assertion,
-			terminal_assertion_forbidden,
-			terminal_assertion_trigger,
-			terminal_assertion_adjacent,
+			terminal_predicate,
 			rule_transparent,
 			pratt_specs: vec![None; rule_count],
 			lex_mode,
@@ -313,61 +378,22 @@ impl ParseTable {
 		self.pratt_specs.get(rule).and_then(Option::as_ref)
 	}
 
-	/// Whether the terminal with this id is a zero-width `[no LineTerminator here]`
-	/// assertion (a `no_line_terminator` guard): never lexed, matches no bytes, and
-	/// succeeds only when no line terminator precedes the lookahead.
-	pub fn is_assertion_adjacent(&self, terminal: usize) -> bool {
-		self
-			.terminal_assertion_adjacent
-			.get(terminal)
-			.copied()
-			.unwrap_or(false)
-	}
-
+	/// Whether `terminal` is a zero-width assertion (it carries a [`Predicate`] rather than
+	/// being lexed).
 	pub fn is_assertion(&self, terminal: usize) -> bool {
 		self
-			.terminal_assertion
+			.terminal_predicate
 			.get(terminal)
-			.copied()
-			.unwrap_or(false)
+			.is_some_and(Option::is_some)
 	}
 
-	/// For a **follow-gated** assertion (`not_followed_by_one_of`), the sorted set of
-	/// terminal ids the lookahead must not be; `None` for a plain `no_line_terminator`
-	/// assertion (or any non-assertion).
-	/// For a **two-token** assertion (`not_followed_after`), the trigger terminal id — the
-	/// `assertion_forbidden` set is then matched against the token *after* the current one,
-	/// and only when the current token is this trigger. `None` for one-token / plain assertions.
-	pub(crate) fn assertion_trigger(&self, terminal: usize) -> Option<usize> {
+	/// The [`Predicate`] a zero-width assertion `terminal` must satisfy for its reading to
+	/// survive; `None` for a lexed terminal. The driver evaluates it against the lookahead.
+	pub(crate) fn predicate(&self, terminal: usize) -> Option<&Predicate> {
 		self
-			.terminal_assertion_trigger
+			.terminal_predicate
 			.get(terminal)
-			.copied()
-			.flatten()
-	}
-
-	/// The forbidden lookahead set for a follow-gated or two-token assertion (the terminal ids
-	/// the gated token must not be); empty for a plain `no_line_terminator` assertion.
-	pub(crate) fn assertion_forbidden_set(&self, terminal: usize) -> &[usize] {
-		self.assertion_forbidden(terminal).unwrap_or(&[])
-	}
-
-	fn assertion_forbidden(&self, terminal: usize) -> Option<&[usize]> {
-		self
-			.terminal_assertion_forbidden
-			.get(terminal)
-			.and_then(Option::as_deref)
-	}
-
-	/// Whether a follow-gated assertion `terminal` holds at this point: the next token
-	/// (`next`) is not in the forbidden set, or a line terminator precedes it (the ASI
-	/// escape). For a plain `no_line_terminator` assertion (`forbidden` is `None`) the
-	/// guard instead holds only when *no* line terminator precedes the lookahead.
-	pub(crate) fn assertion_holds(&self, terminal: usize, next: usize, line_break: bool) -> bool {
-		match self.assertion_forbidden(terminal) {
-			Some(forbidden) => line_break || forbidden.binary_search(&next).is_err(),
-			None => !line_break,
-		}
+			.and_then(Option::as_ref)
 	}
 
 	/// Whether the rule is transparent (produces no node; children inline).
@@ -548,7 +574,7 @@ const MAGIC: &[u8; 4] = b"LL1T";
 /// (trivia is a property of the token kind now, not the table) and re-encoded the
 /// trivia-policy tag as direction + splitting modifier. A v13 blob has a different layout
 /// from this byte on, so it must be rejected rather than misread.
-const VERSION: u8 = 14;
+const VERSION: u8 = 15;
 
 struct Writer {
 	buf: Vec<u8>,
@@ -710,33 +736,15 @@ impl ParseTable {
 			w.usize(fallback);
 		}
 
-		w.usize(self.terminal_assertion.len());
-		for &assertion in &self.terminal_assertion {
-			w.u8(assertion as u8);
-		}
-
-		w.usize(self.terminal_assertion_forbidden.len());
-		for forbidden in &self.terminal_assertion_forbidden {
-			match forbidden {
-				Some(ids) => {
+		w.usize(self.terminal_predicate.len());
+		for predicate in &self.terminal_predicate {
+			match predicate {
+				Some(predicate) => {
 					w.u8(1);
-					w.usize(ids.len());
-					for &id in ids {
-						w.usize(id);
-					}
+					predicate.write(&mut w);
 				}
 				None => w.u8(0),
 			}
-		}
-
-		w.usize(self.terminal_assertion_trigger.len());
-		for &trigger in &self.terminal_assertion_trigger {
-			w.option_usize(trigger);
-		}
-
-		w.usize(self.terminal_assertion_adjacent.len());
-		for &adjacent in &self.terminal_assertion_adjacent {
-			w.u8(adjacent as u8);
 		}
 
 		w.usize(self.rule_transparent.len());
@@ -840,37 +848,14 @@ impl ParseTable {
 			terminal_member_contextual.push(r.usize()?);
 		}
 
-		let assertion_len = r.usize()?;
-		let mut terminal_assertion = Vec::with_capacity(assertion_len);
-		for _ in 0..assertion_len {
-			terminal_assertion.push(r.u8()? != 0);
-		}
-
-		let forbidden_len = r.usize()?;
-		let mut terminal_assertion_forbidden = Vec::with_capacity(forbidden_len);
-		for _ in 0..forbidden_len {
+		let predicate_len = r.usize()?;
+		let mut terminal_predicate = Vec::with_capacity(predicate_len);
+		for _ in 0..predicate_len {
 			if r.u8()? != 0 {
-				let n = r.usize()?;
-				let mut ids = Vec::with_capacity(n);
-				for _ in 0..n {
-					ids.push(r.usize()?);
-				}
-				terminal_assertion_forbidden.push(Some(ids));
+				terminal_predicate.push(Some(Predicate::read(&mut r)?));
 			} else {
-				terminal_assertion_forbidden.push(None);
+				terminal_predicate.push(None);
 			}
-		}
-
-		let trigger_len = r.usize()?;
-		let mut terminal_assertion_trigger = Vec::with_capacity(trigger_len);
-		for _ in 0..trigger_len {
-			terminal_assertion_trigger.push(r.option_usize()?);
-		}
-
-		let adjacent_len = r.usize()?;
-		let mut terminal_assertion_adjacent = Vec::with_capacity(adjacent_len);
-		for _ in 0..adjacent_len {
-			terminal_assertion_adjacent.push(r.u8()? != 0);
 		}
 
 		let transparent_len = r.usize()?;
@@ -969,10 +954,7 @@ impl ParseTable {
 			recovery_sets,
 			terminal_contextual,
 			terminal_member_contextual,
-			terminal_assertion,
-			terminal_assertion_forbidden,
-			terminal_assertion_trigger,
-			terminal_assertion_adjacent,
+			terminal_predicate,
 			rule_transparent,
 			lex_mode,
 			mode_count,

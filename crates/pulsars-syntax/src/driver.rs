@@ -24,8 +24,8 @@ use regex_automata::{dfa::Automaton, Anchored, Input};
 use crate::{
 	builder::EventLog,
 	gss::{Gss, NodeId, ROOT},
-	Event, Language, LedForm, Node, ParseTable, PrattAtom, PrattLed, Source, Symbol, SyntaxTree,
-	TokenKind,
+	Event, Language, LedForm, Node, ParseTable, PrattAtom, PrattLed, Predicate, Source, Symbol,
+	SyntaxTree, TokenKind,
 };
 
 /// Lookahead id meaning "end of input" (matches the table's EOF sentinel).
@@ -634,12 +634,42 @@ impl<L: Language> Fork<L> {
 		self.pending.is_some_and(|(.., breaking)| breaking)
 	}
 
-	/// Peek the significant token starting at byte `at` (in `mode`), *without* disturbing this
-	/// fork's own lookahead state — for a two-token assertion that must see the token after the
-	/// current one. Uses a scratch lexer; `Err(pos)` means it needs the byte at `pos` (park).
+	/// Peek the significant token (its id and end offset) starting at byte `at` in `mode`,
+	/// *without* disturbing this fork's own lookahead state — for a multi-token lookahead
+	/// predicate. Uses a scratch lexer; `Err(pos)` means it needs the byte at `pos` (park).
 	fn peek_after<FromKind>(
 		&self,
 		at: usize,
+		bytes: &[u8],
+		frontier: usize,
+		token_id: &FromKind,
+		mode: usize,
+	) -> Result<(usize, usize), usize>
+	where
+		FromKind: Fn(L::TokenKind) -> usize,
+	{
+		let mut lexer = ByteLexer::<L>::new(bytes, at, mode);
+		loop {
+			match lexer.step(bytes, frontier, token_id) {
+				LexStep::Need(p) => return Err(p),
+				LexStep::Token {
+					id, end, trivia, ..
+				} => {
+					if id != EOF && trivia {
+						continue;
+					}
+					return Ok((id, end));
+				}
+			}
+		}
+	}
+
+	/// The id of the significant token `offset` positions ahead (0 is the current lookahead),
+	/// for a lookahead predicate. Chains [`peek_after`](Self::peek_after) from each token's end;
+	/// once EOF is reached it stays EOF. `Err(pos)` parks on the byte at `pos`.
+	fn token_at<FromKind>(
+		&mut self,
+		offset: usize,
 		bytes: &[u8],
 		frontier: usize,
 		token_id: &FromKind,
@@ -648,18 +678,69 @@ impl<L: Language> Fork<L> {
 	where
 		FromKind: Fn(L::TokenKind) -> usize,
 	{
-		let mut lexer = ByteLexer::<L>::new(bytes, at, mode);
-		loop {
-			match lexer.step(bytes, frontier, token_id) {
-				LexStep::Need(p) => return Err(p),
-				LexStep::Token { id, trivia, .. } => {
-					if id != EOF && trivia {
-						continue;
-					}
-					return Ok(id);
-				}
+		let (mut id, _, mut at) = self.lookahead(mode, bytes, frontier, token_id)?;
+		for _ in 0..offset {
+			if id == EOF {
+				break;
 			}
+			let (next_id, next_end) = self.peek_after(at, bytes, frontier, token_id, mode)?;
+			id = next_id;
+			at = next_end;
 		}
+		Ok(id)
+	}
+
+	/// Evaluate a zero-width guard `predicate` against the lookahead. `Ok(true)` / `Ok(false)`
+	/// is whether the reading survives; `Err(pos)` parks on the byte at `pos`. `Any` / `All`
+	/// short-circuit, so a deeper lookahead is only lexed when a member actually needs it.
+	fn eval_predicate<FromKind>(
+		&mut self,
+		predicate: &Predicate,
+		bytes: &[u8],
+		frontier: usize,
+		token_id: &FromKind,
+		mode: usize,
+	) -> Result<bool, usize>
+	where
+		FromKind: Fn(L::TokenKind) -> usize,
+	{
+		Ok(match predicate {
+			Predicate::Break => {
+				// A break in the gap before the lookahead — the grammar's notion, accumulated as
+				// the lookahead skipped trivia. Ensure it is lexed, then read the flag.
+				self.lookahead(mode, bytes, frontier, token_id)?;
+				self.lookahead_breaking()
+			}
+			Predicate::Adjacent => {
+				let (_, start, _) = self.lookahead(mode, bytes, frontier, token_id)?;
+				start == self.pos
+			}
+			Predicate::TokenIn { offset, set } => {
+				let tok = self.token_at(*offset, bytes, frontier, token_id, mode)?;
+				set.binary_search(&tok).is_ok()
+			}
+			Predicate::Not(inner) => !self.eval_predicate(inner, bytes, frontier, token_id, mode)?,
+			Predicate::All(members) => {
+				let mut holds = true;
+				for member in members {
+					if !self.eval_predicate(member, bytes, frontier, token_id, mode)? {
+						holds = false;
+						break;
+					}
+				}
+				holds
+			}
+			Predicate::Any(members) => {
+				let mut holds = false;
+				for member in members {
+					if self.eval_predicate(member, bytes, frontier, token_id, mode)? {
+						holds = true;
+						break;
+					}
+				}
+				holds
+			}
+		})
 	}
 
 	/// Commit the peeked token: record an `Advance` (in the mode it was lexed) and advance.
@@ -903,46 +984,13 @@ where
 				}
 				Some(Frame::Sym(Symbol::Terminal(t))) => {
 					let mode = fork.mode();
-					// A zero-width assertion consumes no token and emits no event.
-					if table.is_assertion(t) {
-						// A two-token (`not_followed_after`) assertion: succeeds unless the current
-						// token is the trigger AND the token *after* it is forbidden. Used for the
-						// ECMAScript `ExpressionStatement` `let` restriction — `let x` / `let [` are
-						// declarations, not `let`-as-identifier expressions, so the expression reading
-						// must die here, committing to the (priority-0) declaration and keeping the
-						// statement-start `let` fork from compounding to O(n²).
-						if let Some(trigger) = table.assertion_trigger(t) {
-							let (cur, _, cur_end) = look!(mode);
-							if cur == trigger {
-								let second = match fork.peek_after(cur_end, bytes, frontier, token_id, mode) {
-									Ok(tok) => tok,
-									Err(p) => return Step::Parked(p),
-								};
-								if table.assertion_forbidden_set(t).contains(&second) {
-									return Step::Dead;
-								}
-							}
-							fork.stack = pop_frame(gss, fork.stack);
-							continue;
-						}
-						let (next, start, _) = look!(mode);
-						// An adjacency assertion (`adjacent`) succeeds only when the previous token
-						// and the lookahead touch — i.e. the trivia gap between them is empty. `fork.pos`
-						// is the end of the last consumed token; `start` is the lookahead's start.
-						if table.is_assertion_adjacent(t) {
-							if start == fork.pos {
-								fork.stack = pop_frame(gss, fork.stack);
-								continue;
-							}
-							return Step::Dead;
-						}
-						// Whether a break precedes the lookahead is the grammar's notion — did any
-						// trivia skipped to reach it bear a breaking kind — not a byte scan here.
-						let line_break = fork.lookahead_breaking();
-						if table.assertion_holds(t, next, line_break) {
-							fork.stack = pop_frame(gss, fork.stack);
-						} else {
-							return Step::Dead;
+					// A zero-width assertion consumes no token and emits no event: its reading
+					// survives only when its predicate holds against the lookahead.
+					if let Some(predicate) = table.predicate(t) {
+						match fork.eval_predicate(predicate, bytes, frontier, token_id, mode) {
+							Ok(true) => fork.stack = pop_frame(gss, fork.stack),
+							Ok(false) => return Step::Dead,
+							Err(p) => return Step::Parked(p),
 						}
 						continue;
 					}

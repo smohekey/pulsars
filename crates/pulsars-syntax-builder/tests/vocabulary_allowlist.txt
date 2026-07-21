@@ -1,6 +1,5 @@
 src/codegen.rs	// (`anchored_start`, e.g. the `#!` hashbang); otherwise the trait default (false) stands.
 src/codegen.rs	/// crate; it references the crate's generated `Javascript`-style `Language` impl
-src/compile.rs	/// `no_line_terminator` guard): nullable, empty FIRST, never lexed.
 src/expression.rs	/// A `[no LineTerminator here]` postfix operator (ASI rule 3): like [`postfix`], but it
 src/expression.rs	/// `[no LineTerminator here]` postfix (ASI: `a [no LT] ++`).
 src/expression.rs	/// expression (a `for` header) still allows `in` between `?` and `:` (§13.10).

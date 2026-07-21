@@ -29,4 +29,6 @@ pub use self::{
 // builder's public API (and consumers) get them from one place.
 pub use pulsars_syntax::{DeserializeError, Event, ParseTable, TriviaPolicy};
 
-pub(crate) use pulsars_syntax::{LedForm, PrattAtom, PrattLed, PrattPrefix, PrattSpec, Symbol};
+pub(crate) use pulsars_syntax::{
+	LedForm, PrattAtom, PrattLed, PrattPrefix, PrattSpec, Predicate, Symbol,
+};

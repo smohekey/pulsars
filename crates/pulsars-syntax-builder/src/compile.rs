@@ -6,7 +6,7 @@ use crate::{
 	expression::{OperatorPosition, Pratt},
 	terminal::DEFAULT_MODE,
 	Conflict, Expression, LanguageError, LedForm, ParseTable, PrattAtom, PrattLed, PrattPrefix,
-	PrattSpec, Rule, Symbol, Terminal, TriviaPolicy,
+	PrattSpec, Predicate, Rule, Symbol, Terminal, TriviaPolicy,
 };
 
 /// Compile a validated set of terminals + rules into an LL(1) [`ParseTable`].
@@ -147,18 +147,13 @@ struct Compiler {
 	/// `terminal_member_contextual[terminal] = the fallback (identifier) terminal id`
 	/// for a member-name keyword (`obj.class`), else `usize::MAX`.
 	terminal_member_contextual: Vec<usize>,
-	/// `terminal_assertion[terminal] = true` for a zero-width assertion (a
-	/// `no_line_terminator` guard): nullable, empty FIRST, never lexed.
+	/// `terminal_assertion[terminal] = true` for a zero-width assertion: nullable, empty FIRST,
+	/// never lexed. Kept for the compiler's own FIRST-set logic; the table derives it from
+	/// [`terminal_predicate`](Self::terminal_predicate) instead.
 	terminal_assertion: Vec<bool>,
-	/// `terminal_assertion_forbidden[terminal] = Some(forbidden ids)` for a follow-gated
-	/// assertion (`not_followed_by_one_of`); `None` otherwise.
-	terminal_assertion_forbidden: Vec<Option<Vec<usize>>>,
-	/// `terminal_assertion_trigger[terminal] = Some(trigger id)` for a two-token assertion
-	/// (`not_followed_after`); `None` otherwise.
-	terminal_assertion_trigger: Vec<Option<usize>>,
-	/// `terminal_assertion_adjacent[terminal] = true` for an adjacency assertion
-	/// (`adjacent`): the trivia gap before the guarded token must be empty. `false` otherwise.
-	terminal_assertion_adjacent: Vec<bool>,
+	/// `terminal_predicate[terminal] = Some(predicate)` for a zero-width assertion, `None`
+	/// otherwise — the guard the driver evaluates against the lookahead.
+	terminal_predicate: Vec<Option<Predicate>>,
 }
 
 impl Compiler {
@@ -222,6 +217,49 @@ impl Compiler {
 			.map(|v| v.as_deref().map(|val| terminal_idx[val]))
 			.collect();
 
+		// Lower each assertion's flags into one general predicate over the lookahead. These
+		// reproduce today's semantics exactly; the escape on the follow-gated form is explicit
+		// (`Any([Not(next in forbidden), Break])`) rather than fused into the negative lookahead.
+		let terminal_predicate: Vec<Option<Predicate>> = (0..terminal_assertion.len())
+			.map(|i| {
+				if !terminal_assertion[i] {
+					return None;
+				}
+				if terminal_assertion_adjacent[i] {
+					return Some(Predicate::Adjacent);
+				}
+				Some(
+					match (
+						&terminal_assertion_forbidden[i],
+						terminal_assertion_trigger[i],
+					) {
+						// Two-token: dies when the current token is the trigger and the one after
+						// it is forbidden.
+						(Some(forbidden), Some(trigger)) => Predicate::Not(Box::new(Predicate::All(vec![
+							Predicate::TokenIn {
+								offset: 0,
+								set: vec![trigger],
+							},
+							Predicate::TokenIn {
+								offset: 1,
+								set: forbidden.clone(),
+							},
+						]))),
+						// Follow-gated with the break escape (the current fused behaviour).
+						(Some(forbidden), None) => Predicate::Any(vec![
+							Predicate::Not(Box::new(Predicate::TokenIn {
+								offset: 0,
+								set: forbidden.clone(),
+							})),
+							Predicate::Break,
+						]),
+						// Plain break guard: dies when a break precedes the lookahead.
+						(None, _) => Predicate::Not(Box::new(Predicate::Break)),
+					},
+				)
+			})
+			.collect();
+
 		let mut rule_idx = FxHashMap::default();
 		let mut rule_names = Vec::with_capacity(rules.len());
 		let mut recovery_sets = Vec::with_capacity(rules.len());
@@ -255,9 +293,7 @@ impl Compiler {
 			terminal_contextual,
 			terminal_member_contextual,
 			terminal_assertion,
-			terminal_assertion_forbidden,
-			terminal_assertion_trigger,
-			terminal_assertion_adjacent,
+			terminal_predicate,
 			mode_index,
 			rule_mode_name,
 		}
@@ -787,10 +823,7 @@ impl Compiler {
 			self.trivia_policy,
 			self.terminal_contextual,
 			self.terminal_member_contextual,
-			self.terminal_assertion,
-			self.terminal_assertion_forbidden,
-			self.terminal_assertion_trigger,
-			self.terminal_assertion_adjacent,
+			self.terminal_predicate,
 		);
 		// Pratt specs are by original rule id; pad to the final rule count (synthetic
 		// `Repeat`/`Optional` rules, appended during normalize, are never Pratt rules).
