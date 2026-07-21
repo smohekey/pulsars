@@ -639,6 +639,10 @@ impl Writer {
 				self.u8(1);
 				self.usize(*i);
 			}
+			Symbol::NameSlot(i) => {
+				self.u8(2);
+				self.usize(*i);
+			}
 		}
 	}
 
@@ -1060,6 +1064,7 @@ impl<'a> Reader<'a> {
 		match tag {
 			0 => Ok(Symbol::Terminal(idx)),
 			1 => Ok(Symbol::NonTerminal(idx)),
+			2 => Ok(Symbol::NameSlot(idx)),
 			v => Err(DeserializeError::InvalidTag {
 				field: "Symbol",
 				value: v,

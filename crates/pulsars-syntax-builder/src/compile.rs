@@ -404,6 +404,9 @@ impl Compiler {
 			Expression::Terminal(t) => {
 				vec![vec![Symbol::Terminal(self.terminal_idx[t.value()])]]
 			}
+			Expression::NameSlot(t) => {
+				vec![vec![Symbol::NameSlot(self.terminal_idx[t.value()])]]
+			}
 			Expression::Rule(r) => {
 				vec![vec![Symbol::NonTerminal(self.rule_idx[&r.key()])]]
 			}
@@ -492,6 +495,16 @@ impl Compiler {
 		let rule_count = self.rule_prods.len();
 		let total_cols = terminal_count + 1;
 
+		// Reverse of `terminal_member_contextual`: for each identifier, the name-fallback
+		// keywords that re-kind to it. A `NameSlot` for that identifier has all of them in FIRST,
+		// so a keyword lookahead dispatches into the slot's production.
+		let mut name_fallback_of: Vec<Vec<usize>> = vec![Vec::new(); terminal_count];
+		for (keyword, &ident) in self.terminal_member_contextual.iter().enumerate() {
+			if ident != usize::MAX {
+				name_fallback_of[ident].push(keyword);
+			}
+		}
+
 		// ── FIRST sets ─────────────────────────────────────────────────────
 		let mut first_nullable: Vec<bool> = vec![false; rule_count];
 		let mut first_tokens: Vec<HashSet<usize>> = vec![HashSet::new(); rule_count];
@@ -506,6 +519,7 @@ impl Compiler {
 						&first_nullable,
 						&first_tokens,
 						&self.terminal_assertion,
+						&name_fallback_of,
 					);
 					if null && !first_nullable[r] {
 						first_nullable[r] = true;
@@ -553,6 +567,7 @@ impl Compiler {
 								&first_nullable,
 								&first_tokens,
 								&self.terminal_assertion,
+								&name_fallback_of,
 							);
 
 							for t in &suffix_first {
@@ -656,6 +671,7 @@ impl Compiler {
 					&first_nullable,
 					&first_tokens,
 					&self.terminal_assertion,
+					&name_fallback_of,
 				);
 
 				// The slots this production claims: FIRST(alt), plus FOLLOW(r) when
@@ -832,6 +848,7 @@ fn first_of_prod(
 	first_nullable: &[bool],
 	first_tokens: &[HashSet<usize>],
 	terminal_assertion: &[bool],
+	name_fallback_of: &[Vec<usize>],
 ) -> (bool, HashSet<usize>) {
 	let mut tokens: HashSet<usize> = HashSet::new();
 	for sym in prod {
@@ -844,6 +861,14 @@ fn first_of_prod(
 					continue;
 				}
 				tokens.insert(*t);
+				return (false, tokens);
+			}
+			// A name slot must be consumed like a terminal, and contributes to FIRST both its
+			// identifier and every name-fallback keyword that re-kinds to it — so a keyword
+			// lookahead dispatches into the slot's production, not only an identifier one.
+			Symbol::NameSlot(t) => {
+				tokens.insert(*t);
+				tokens.extend(name_fallback_of.get(*t).into_iter().flatten().copied());
 				return (false, tokens);
 			}
 			Symbol::NonTerminal(r) => {
@@ -924,7 +949,7 @@ fn direct_terminals(prods: &[Vec<Symbol>], pratt: Option<&PrattSpec>) -> Vec<usi
 	let mut terms = Vec::new();
 	for alt in prods {
 		for sym in alt {
-			if let Symbol::Terminal(t) = sym {
+			if let Symbol::Terminal(t) | Symbol::NameSlot(t) = sym {
 				terms.push(*t);
 			}
 		}

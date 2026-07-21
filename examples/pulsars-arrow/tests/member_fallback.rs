@@ -1,8 +1,8 @@
-//! The member-name keyword (`member_name`), exercised for the first time.
+//! The member-name keyword (`name_fallback`), exercised for the first time.
 //!
 //! `expr = pratt(atom, [member(Dot, Ident, member, 5)])`, `atom = Ident | Kw`. The reserved
 //! word `Kw` is accepted as a member name — re-kinded to `Ident` — only when marked with
-//! `member_name`, and the marked grammar is compared against the unmarked one so the
+//! `name_fallback`, and the marked grammar is compared against the unmarked one so the
 //! acceptance is attributable to the marking.
 //!
 //! This is a narrower acceptance than a contextual keyword (`tests/assertions.rs`), which is

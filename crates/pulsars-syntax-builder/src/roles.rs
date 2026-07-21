@@ -355,7 +355,7 @@ fn cardinality(in_opt: bool, in_repeat: bool) -> Cardinality {
 fn collect(expr: &Expression, in_opt: bool, in_repeat: bool, out: &mut Vec<Role>) {
 	match expr {
 		Expression::Named(name, singular, inner) => match inner.as_ref() {
-			Expression::Terminal(t) => out.push(Role {
+			Expression::Terminal(t) | Expression::NameSlot(t) => out.push(Role {
 				name: name.clone(),
 				target: RoleTarget::Terminal(t.name().to_owned()),
 				cardinality: cardinality(in_opt, in_repeat),
@@ -378,7 +378,7 @@ fn collect(expr: &Expression, in_opt: bool, in_repeat: bool, out: &mut Vec<Role>
 				collect(item, in_opt, in_repeat, out);
 			}
 		}
-		Expression::Terminal(_) | Expression::Rule(_) => {}
+		Expression::Terminal(_) | Expression::Rule(_) | Expression::NameSlot(_) => {}
 		// A Pratt or category rule declares no roles of its own — its members are the
 		// concrete kinds, each with its own roles. (Pratt operator-node roles are
 		// synthesized separately in `roles()`.)

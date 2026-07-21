@@ -15,4 +15,10 @@
 pub enum Symbol {
 	Terminal(usize),
 	NonTerminal(usize),
+	/// A **name slot**: a terminal position (indexing [`ParseTable::terminal_names`]) that, in
+	/// addition to that terminal, accepts a name-fallback keyword re-kinded to it — a reserved
+	/// word usable as an identifier *here*, wherever the grammar declares the slot, without the
+	/// global acceptance of a contextual keyword. Generalizes what was hardwired to the Pratt
+	/// member led (`obj.class`).
+	NameSlot(usize),
 }

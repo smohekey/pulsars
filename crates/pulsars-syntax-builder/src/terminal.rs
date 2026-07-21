@@ -87,13 +87,13 @@ impl Terminal {
 		self.0.contextual_fallback.as_deref()
 	}
 
-	/// Mark this terminal as a **member-name keyword**: a reserved word (`class`,
-	/// `catch`, `default`, …) that the parser additionally accepts — re-kinded to
-	/// `fallback` (the identifier terminal) — in member-access position (`obj.class`,
-	/// `promise.catch`). Unlike [`contextual`](Self::contextual) this acceptance is
-	/// *scoped to the Pratt member led*, so it does not make the keyword an identifier
-	/// at statement/atom position (which would make `class`/`function`/… ambiguous).
-	pub fn member_name(&self, fallback: &Terminal) -> Terminal {
+	/// Mark this terminal as a **name-fallback keyword**: a reserved word that the parser
+	/// additionally accepts — re-kinded to `fallback` (the identifier terminal) — at a
+	/// [`name_slot`](crate::name_slot) declared for `fallback` (the Pratt member led is one such
+	/// position). Unlike [`contextual`](Self::contextual) the acceptance is *scoped to those
+	/// positions*, so it does not make the keyword an identifier everywhere an identifier is
+	/// expected.
+	pub fn name_fallback(&self, fallback: &Terminal) -> Terminal {
 		Terminal(Rc::new(Inner {
 			value: self.0.value.clone(),
 			name: self.0.name.clone(),

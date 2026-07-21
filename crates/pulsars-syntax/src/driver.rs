@@ -883,7 +883,7 @@ fn is_anchor(gss: &StackGss, table: &ParseTable, mut stack: NodeId, terminal: us
 	}
 	while stack != ROOT {
 		match top_frame(gss, stack) {
-			Some(Frame::Sym(Symbol::Terminal(t))) if t == terminal => return true,
+			Some(Frame::Sym(Symbol::Terminal(t) | Symbol::NameSlot(t))) if t == terminal => return true,
 			Some(Frame::Sym(Symbol::NonTerminal(s))) => {
 				if !table.lookup_all(s, terminal).is_empty() || table.is_recovery(s, terminal) {
 					return true;
@@ -999,6 +999,20 @@ where
 						let rekind = (id != t && table.contextual_fallback(id) == Some(t)).then_some(t);
 						fork.stack = pop_frame(gss, fork.stack);
 						fork.consume(end, mode, rekind);
+						dedup_or_dead!();
+					} else {
+						return Step::Dead;
+					}
+				}
+				Some(Frame::Sym(Symbol::NameSlot(name))) => {
+					// A name slot accepts the identifier `name`, its contextual fallback, or a
+					// name-fallback keyword re-kinded to `name` — a reserved word usable as an
+					// identifier at this declared position only.
+					let mode = fork.mode();
+					let (id, _, end) = look!(mode);
+					if table.member_name_matches(id, name) {
+						fork.stack = pop_frame(gss, fork.stack);
+						fork.consume(end, mode, Some(name));
 						dedup_or_dead!();
 					} else {
 						return Step::Dead;
@@ -1499,7 +1513,8 @@ where
 			.expect("recovery reveals all bytes, so never parks");
 
 		// An expected terminal still on top: insert it when an ancestor anchors the current token.
-		if let Some(Frame::Sym(Symbol::Terminal(_))) = top_frame(gss, fork.stack) {
+		if let Some(Frame::Sym(Symbol::Terminal(_) | Symbol::NameSlot(_))) = top_frame(gss, fork.stack)
+		{
 			let parent = pop_frame(gss, fork.stack);
 			if current == EOF || is_anchor(gss, table, parent, current) {
 				fork.stack = parent;

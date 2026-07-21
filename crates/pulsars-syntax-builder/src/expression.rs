@@ -26,6 +26,9 @@ pub enum Expression {
 	/// The typed AST layer turns it into a genuine sum (`enum Statement { … }`), the
 	/// statement analogue of what `pratt` does for expressions.
 	Category(Vec<Expression>),
+	/// A **name slot** for the identifier terminal (see [`name_slot`]): matches it, or a
+	/// name-fallback keyword ([`Terminal::name_fallback`]) re-kinded to it, at this position.
+	NameSlot(Terminal),
 }
 
 /// A Pratt expression: the operand it bottoms out at, plus its operators.
@@ -464,6 +467,15 @@ pub fn category(values: impl Expressions) -> Expression {
 
 pub fn opt(v: impl Into<Expression>) -> Expression {
 	Expression::Optional(Box::new(v.into()))
+}
+
+/// A **name slot** for identifier terminal `ident`: this position matches `ident`, or any
+/// keyword marked [`name_fallback(ident)`](Terminal::name_fallback) re-kinded to it. Lets a
+/// grammar accept a reserved word as a name at a *declared* position (`obj . name_slot(ident)`,
+/// an object key, an import specifier) without the global acceptance of a contextual keyword —
+/// the generalization of the fallback that used to be fixed to the Pratt member led.
+pub fn name_slot(ident: &Terminal) -> Expression {
+	Expression::NameSlot(ident.clone())
 }
 
 pub fn repeat(v: impl Into<Expression>) -> Expression {

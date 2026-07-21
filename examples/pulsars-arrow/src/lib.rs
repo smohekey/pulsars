@@ -107,6 +107,17 @@ pub mod cast_mode {
 	include!(concat!(env!("OUT_DIR"), "/cast_mode.rs"));
 }
 
+/// A `name_slot` at a non-led position, with and without the slot — a name-fallback keyword
+/// accepted outside the Pratt member led (A8). See `tests/name_slot.rs`.
+pub mod name_slot {
+	pub mod slot {
+		include!(concat!(env!("OUT_DIR"), "/name_slot_slot.rs"));
+	}
+	pub mod plain {
+		include!(concat!(env!("OUT_DIR"), "/name_slot_plain.rs"));
+	}
+}
+
 /// A plain zero-width break guard (`no_line_terminator`), with and without it — see
 /// `tests/break_guard.rs`.
 pub mod break_guard {
@@ -164,7 +175,7 @@ pub mod adjacent_led {
 	}
 }
 
-/// A member-name keyword (`member_name`), accepted only in member position — see
+/// A member-name keyword (`name_fallback`), accepted only in member position — see
 /// `tests/member_fallback.rs`.
 pub mod member_fallback {
 	pub mod marked {

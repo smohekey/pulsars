@@ -24,9 +24,9 @@
 use std::{env, fs, path::Path};
 
 use pulsars_syntax_builder::{
-	adjacent, adjacent_gap, alt, any, assert, break_before, cast, infix, member, named, named_regex,
-	named_token, no_break_before, node, not, not_followed_after, not_followed_by_one_of, opt,
-	postfix, postfix_guarded, postfix_restricted, pratt, repeat, rule, seq, terminal, token_in,
+	adjacent, adjacent_gap, alt, any, assert, break_before, cast, infix, member, name_slot, named,
+	named_regex, named_token, no_break_before, node, not, not_followed_after, not_followed_by_one_of,
+	opt, postfix, postfix_guarded, postfix_restricted, pratt, repeat, rule, seq, terminal, token_in,
 	trivia_regex, Grammar, Language, Rule, Terminal, TriviaPolicy,
 };
 
@@ -278,6 +278,43 @@ fn cast_mode() -> Language {
 			})])
 	})
 	.expect("the cast-mode grammar is well-formed")
+}
+
+/// A **name slot at a non-led position** — `obj . name_slot(ident)` as a plain production, not
+/// the Pratt member led. The reserved word `Kw` (marked `name_fallback(ident)`) is accepted as
+/// the name only when the position is a `name_slot`, showing the fallback is no longer confined
+/// to the member led (A8). The `use_slot`/plain pair attributes the acceptance to the slot.
+///
+/// ```text
+/// root = obj Dot (name_slot(Ident) | Ident)
+/// obj  = Ident | Kw
+/// ```
+fn name_slot_pos(use_slot: bool) -> Language {
+	Grammar::build((), |language| {
+		fn ident() -> Terminal {
+			terminal("Ident", || named_regex("Ident", "[a-z]+"))
+		}
+		fn kw() -> Terminal {
+			terminal("Kw", || named_token("Kw", "kw").name_fallback(&ident()))
+		}
+		fn dot() -> Terminal {
+			terminal("Dot", || named_token("Dot", "."))
+		}
+		fn obj() -> Rule {
+			rule("obj", |_me| alt((&ident(), &kw())))
+		}
+		let slot = if use_slot {
+			rule("slot", move |_me| name_slot(&ident()))
+		} else {
+			rule("slot", move |_me| seq((&ident(),)))
+		};
+		let root = rule("root", move |_me| seq((&obj(), &dot(), &slot)));
+		language
+			.name("name_slot")
+			.root(root)
+			.trivia(vec![whitespace()])
+	})
+	.expect("the name-slot grammar is well-formed")
 }
 
 /// A minimal `item*` grammar, generated per direction and per whether line breaks are a
@@ -791,7 +828,7 @@ fn adjacent_led(guarded: bool) -> Language {
 
 /// `expr = pratt(atom, [member(Dot, Ident, member, 5)])`, `atom = Ident | Kw`. The reserved
 /// word `Kw` is accepted as a member name (re-kinded to `Ident`) only when marked with
-/// `member_name` — and, unlike a contextual keyword, only in member position. With and
+/// `name_fallback` — and, unlike a contextual keyword, only in member position. With and
 /// without the marking, so a test can attribute the acceptance to it.
 fn member_fallback(guarded: bool) -> Language {
 	Grammar::build((), |language| {
@@ -803,7 +840,7 @@ fn member_fallback(guarded: bool) -> Language {
 			terminal("Kw", move || {
 				let base = named_token("Kw", "kw");
 				if guarded {
-					base.member_name(&ident())
+					base.name_fallback(&ident())
 				} else {
 					base
 				}
@@ -939,6 +976,8 @@ fn main() {
 		(greedy_opt(), "greedy_opt"),
 		(cast_follow(), "cast_follow"),
 		(cast_mode(), "cast_mode"),
+		(name_slot_pos(true), "name_slot_slot"),
+		(name_slot_pos(false), "name_slot_plain"),
 		// Slice 1 — the previously untested engine machinery, each as a guarded/plain pair.
 		(break_guard(true), "break_guard_guarded"),
 		(break_guard(false), "break_guard_plain"),

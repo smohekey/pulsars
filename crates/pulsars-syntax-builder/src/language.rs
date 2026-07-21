@@ -217,7 +217,7 @@ fn collect_expr(
 	pratt_nodes: &mut HashSet<usize>,
 ) {
 	match expr {
-		Expression::Terminal(t) => {
+		Expression::Terminal(t) | Expression::NameSlot(t) => {
 			if terminal_seen.insert(t.value().to_owned()) {
 				terminals.push(t.clone());
 			}
