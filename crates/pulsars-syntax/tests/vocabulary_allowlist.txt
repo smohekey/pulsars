@@ -1,0 +1,29 @@
+src/builder.rs	/// The line terminators this crate recognises: LF, CR, and the Unicode LINE and PARAGRAPH
+src/builder.rs	/// separators (ECMAScript §12.3 treats all four as line terminators, and the removed
+src/driver.rs	//     its reading; ASI rule 3),
+src/driver.rs	//   • whose symbol is a non-assertion terminal (a `[no LineTerminator here]`
+src/driver.rs	// A `[no LineTerminator here]` postfix led (ASI rule 3) is dropped when a line
+src/driver.rs	// A start-anchored kind (e.g. the `#!` hashbang, §12.5) is only a token at byte offset 0;
+src/driver.rs	// ECMAScript `ExpressionStatement` `let` restriction — `let x` / `let [` are
+src/driver.rs	// at any other start it is not a match (so ` #!` / `//c⏎#!` are not hashbangs).
+src/driver.rs	// terminates the statement — the rival reading (ASI, then `;` as a separate
+src/driver.rs	/// the highest-priority complete reading. Validated against Babel's AST: priority ordering
+src/gss.rs	//! is ~85% of wall time on ambiguous TypeScript (we dedup by *path*, not *state*). This
+src/pratt.rs	/// `[no LineTerminator here]`: when set, this led only applies if no line terminator
+src/pratt.rs	/// consequent can be `[+In]` even inside a no-in expression (§13.10).
+src/pratt.rs	/// precedes its trigger token. Realizes ASI's restricted postfix `++`/`--` — a newline
+src/table.rs	/// (`next`) is not in the forbidden set, or a line terminator precedes it (the ASI
+src/table.rs	/// (unless a line terminator precedes it); `None` for any other terminal. Drives TS
+src/table.rs	/// ECMAScript `ExpressionStatement` lookahead restriction for `let` (`let x` / `let [` are
+src/table.rs	/// Whether the terminal with this id is a zero-width `[no LineTerminator here]`
+src/table.rs	/// `[no LineTerminator here]` assertion (a `no_line_terminator` guard). It is never
+src/table.rs	/// assertion (a `no_line_terminator` guard): never lexed, matches no bytes, and
+src/table.rs	/// escape). For a plain `no_line_terminator` assertion (`forbidden` is `None`) the
+src/table.rs	/// guard instead holds only when *no* line terminator precedes the lookahead.
+src/table.rs	/// succeeds only when no line terminator precedes the lookahead.
+src/table.rs	/// terminal ids the lookahead must not be; `None` for a plain `no_line_terminator`
+src/table.rs	/// terminator precedes the lookahead, which realizes ASI's restricted productions.
+src/table.rs	/// the gated token must not be); empty for a plain `no_line_terminator` assertion.
+src/token_kind.rs	/// start-of-input anchor. False for almost every kind; the `#!` hashbang comment (§12.5)
+src/token_kind.rs	/// uses it (it is only a hashbang at the very start). The lexer vetoes a match of this kind
+src/token_reader.rs	// A start-anchored kind (e.g. the `#!` hashbang, §12.5) is only a token at byte offset 0;

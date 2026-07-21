@@ -1,0 +1,28 @@
+src/codegen.rs	// (`anchored_start`, e.g. the `#!` hashbang); otherwise the trait default (false) stands.
+src/codegen.rs	/// crate; it references the crate's generated `Javascript`-style `Language` impl
+src/compile.rs	/// `no_line_terminator` guard): nullable, empty FIRST, never lexed.
+src/expression.rs	/// A `[no LineTerminator here]` postfix operator (ASI rule 3): like [`postfix`], but it
+src/expression.rs	/// `[no LineTerminator here]` postfix (ASI: `a [no LT] ++`).
+src/expression.rs	/// expression (a `for` header) still allows `in` between `?` and `:` (§13.10).
+src/expression.rs	/// only applies when no line terminator precedes the operator, so `a⏎++b` is `a` then
+src/expression.rs	/// operand (the consequent), which may differ from the enclosing rule: ECMAScript's
+src/lib.rs	adjacent, named_regex, named_token, no_line_terminator, not_followed_after,
+src/terminal.rs	/// A zero-width `[no LineTerminator here]` assertion (ECMAScript's restricted
+src/terminal.rs	/// When the current token is not `trigger`, it always succeeds. Realizes ECMAScript's
+src/terminal.rs	/// Whether this is a **zero-width assertion** (a [`no_line_terminator`] guard): it
+src/terminal.rs	/// `#!` hashbang comment (§12.5): it is only a hashbang at the very start of input, so a
+src/terminal.rs	/// `None` for a plain `[no LineTerminator here]` assertion.
+src/terminal.rs	/// `let.foo`, `let = 5` (sloppy-mode `let`-as-identifier) as expressions. The trigger scopes the
+src/terminal.rs	/// before the next token — so a newline makes the guarded reading die, and ASI inserts
+src/terminal.rs	/// is only a hashbang at the very start — leading trivia advances the offset, so a
+src/terminal.rs	/// it (the ASI escape hatch). Used for TS instantiation expressions (`f<T>`): the type
+src/terminal.rs	/// it matches no bytes and succeeds only when no line terminator sits in the trivia
+src/terminal.rs	/// line terminator precedes it). `None` for a plain `no_line_terminator` assertion.
+src/terminal.rs	/// matches no bytes — the parser checks a predicate (no line terminator precedes the
+src/terminal.rs	/// next significant token is **not** one of `forbidden` — *or* a line terminator precedes
+src/terminal.rs	/// only at byte offset 0 of the source. Used for the `#!` hashbang comment (§12.5), which
+src/terminal.rs	/// production before the symbol it guards (`seq((no_line_terminator(), &expression))`),
+src/terminal.rs	/// terminal *values* the lookahead must not be, unless a line terminator precedes it.
+src/terminal.rs	name: Some("no-line-terminator".to_owned()),
+src/terminal.rs	pub fn no_line_terminator() -> Terminal {
+src/terminal.rs	value: "\u{0}no-line-terminator".to_owned(),
