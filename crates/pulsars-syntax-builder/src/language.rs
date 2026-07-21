@@ -180,7 +180,7 @@ fn operator_position_terminals(operator_position: &OperatorPosition) -> Vec<&Ter
 		| OperatorPosition::Postfix { .. } => Vec::new(),
 		OperatorPosition::Ternary { separator, .. } => vec![separator],
 		OperatorPosition::Index { close, .. } => vec![close],
-		OperatorPosition::Slice { close, .. } => vec![close],
+		OperatorPosition::OptionalIndex { close, .. } => vec![close],
 		OperatorPosition::Call {
 			separator, close, ..
 		} => vec![separator, close],

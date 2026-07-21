@@ -72,7 +72,7 @@ pub enum LedForm {
 	Index { close: usize },
 	/// `lhs [ inner? ]` — an *optional* inner expression, then `close`. Covers TS array
 	/// (`T[]`, no inner) and indexed-access (`T[K]`) types with one operator.
-	Slice { close: usize },
+	OptionalIndex { close: usize },
 	/// `lhs op <rule>` — the tail is a whole non-terminal parsed as a bounded subtree,
 	/// *not* a sub-expression of the climb (e.g. TS `expr as Type` / `expr satisfies
 	/// Type`, where the tail is the `type` rule).

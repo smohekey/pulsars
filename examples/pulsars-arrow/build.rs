@@ -25,10 +25,9 @@ use std::{env, fs, path::Path};
 
 use pulsars_syntax_builder::{
 	adjacent, adjacent_gap, alt, any, assert, break_before, cast, infix, infix_seq, member,
-	name_slot, named, named_regex, named_token, no_break_before, node, not, not_followed_after,
-	not_followed_by_one_of, opt, opt_greedy, postfix, postfix_guarded, postfix_restricted, pratt,
-	repeat, rule, seq, terminal, token_in, trivia_regex, Grammar, Language, Rule, Terminal,
-	TriviaPolicy,
+	name_slot, named, named_regex, named_token, no_break_before, node, not, not_followed_by_one_of,
+	not_when_followed_by, opt, opt_greedy, postfix, postfix_guarded, postfix_no_break, pratt, repeat,
+	rule, seq, terminal, token_in, trivia_regex, Grammar, Language, Rule, Terminal, TriviaPolicy,
 };
 
 fn number() -> Terminal {
@@ -792,7 +791,7 @@ fn follow_gated(follow: Follow) -> Language {
 	.expect("the follow-gated grammar is well-formed")
 }
 
-/// `root = (not_followed_after(Kw, [LParen]))? body`, `body = Kw rest | word`,
+/// `root = (not_when_followed_by(Kw, [LParen]))? body`, `body = Kw rest | word`,
 /// `rest = LParen RParen | word`. The two-token assertion kills only the `Kw (` reading —
 /// when the current token is `Kw` *and* the one after is `(`. With and without the guard.
 fn two_token(guarded: bool) -> Language {
@@ -823,7 +822,7 @@ fn two_token(guarded: bool) -> Language {
 		}
 		let root = rule("root", move |_me| {
 			if guarded {
-				seq((&not_followed_after(&kw(), &[&lparen()]), &body()))
+				seq((&not_when_followed_by(&kw(), &[&lparen()]), &body()))
 			} else {
 				seq((&body(),))
 			}
@@ -833,7 +832,7 @@ fn two_token(guarded: bool) -> Language {
 	.expect("the two-token grammar is well-formed")
 }
 
-/// `expr = pratt(word, [postfix|postfix_restricted(Bang, unary, 5)])`, `root = expr`. The
+/// `expr = pratt(word, [postfix|postfix_no_break(Bang, unary, 5)])`, `root = expr`. The
 /// restricted led is dropped when a break precedes the operator, leaving the operator token
 /// unconsumed (a diagnostic); the plain led is not. Same Unicode-break trivia as the guard,
 /// so a test can pin the break gap the led scans (the second site of A3).
@@ -850,7 +849,7 @@ fn restricted_led(restricted: bool) -> Language {
 		}
 		let expr = rule("expr", move |_me| {
 			let led = if restricted {
-				postfix_restricted(&bang(), &unary(), 5)
+				postfix_no_break(&bang(), &unary(), 5)
 			} else {
 				postfix(&bang(), &unary(), 5)
 			};

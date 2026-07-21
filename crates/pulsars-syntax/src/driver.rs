@@ -319,7 +319,7 @@ enum Frame {
 	},
 	/// An *optional*-inner index `[ inner? ]` (TS `T[]` vs `T[K]`): peek after the `[` (now the
 	/// current token) and push the inner expression only if `close` doesn't follow immediately.
-	SliceTail {
+	OptionalIndexTail {
 		rule: usize,
 		close: usize,
 	},
@@ -1441,7 +1441,7 @@ where
 						return Step::Dead;
 					}
 				}
-				Some(Frame::SliceTail { rule, close }) => {
+				Some(Frame::OptionalIndexTail { rule, close }) => {
 					let mode = fork.mode();
 					let (tok, _, _) = look!(mode);
 					fork.stack = pop_frame(gss, fork.stack);
@@ -1533,7 +1533,7 @@ where
 				push(t(*close));
 				push(Frame::PrattExpr { rule, min_bp: 0 });
 			}
-			LedForm::Slice { close } => push(Frame::SliceTail {
+			LedForm::OptionalIndex { close } => push(Frame::OptionalIndexTail {
 				rule,
 				close: *close,
 			}),
@@ -1652,7 +1652,7 @@ where
 				// instead — see its step arm.
 				//
 				// `PrattLed` (the climb simply ended), `PrattClose` (a shared-call return
-				// marker) and `SliceTail` (which re-pushes its close as a terminal frame, caught
+				// marker) and `OptionalIndexTail` (which re-pushes its close as a terminal frame, caught
 				// by the arm above) are not obligations, and fall through to the silent drain.
 				Some(Frame::MemberName { name }) => {
 					fork.stack = pop_frame(gss, fork.stack);

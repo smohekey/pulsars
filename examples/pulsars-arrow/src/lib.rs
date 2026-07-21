@@ -89,8 +89,8 @@ pub mod pratt_trailing {
 	include!(concat!(env!("OUT_DIR"), "/pratt_trailing.rs"));
 }
 
-/// The greedy-optional shape (`;` as terminator vs. empty statement) the fork-pruning
-/// heuristic fires on — see `tests/greedy_opt.rs`.
+/// The greedy-optional shape (`;` as terminator vs. empty statement), pruned by a grammar-declared
+/// `opt_greedy` — see `tests/greedy_opt.rs`.
 pub mod greedy_opt {
 	include!(concat!(env!("OUT_DIR"), "/greedy_opt.rs"));
 }
@@ -158,7 +158,7 @@ pub mod follow_gated {
 	}
 }
 
-/// A two-token assertion (`not_followed_after`) — see `tests/assertions_extra.rs`.
+/// A two-token assertion (`not_when_followed_by`) — see `tests/assertions_extra.rs`.
 pub mod two_token {
 	pub mod guarded {
 		include!(concat!(env!("OUT_DIR"), "/two_token_guarded.rs"));
@@ -168,7 +168,7 @@ pub mod two_token {
 	}
 }
 
-/// A break-sensitive postfix led (`postfix_restricted`) vs the plain one — see
+/// A break-sensitive postfix led (`postfix_no_break`) vs the plain one — see
 /// `tests/restricted_led.rs`.
 pub mod restricted_led {
 	pub mod restricted {

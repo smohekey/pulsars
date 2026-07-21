@@ -699,7 +699,7 @@ impl Writer {
 				self.u8(5);
 				self.usize(*name);
 			}
-			LedForm::Slice { close } => {
+			LedForm::OptionalIndex { close } => {
 				self.u8(6);
 				self.usize(*close);
 			}
@@ -1124,7 +1124,7 @@ impl<'a> Reader<'a> {
 			5 => LedForm::Member {
 				name: self.usize()?,
 			},
-			6 => LedForm::Slice {
+			6 => LedForm::OptionalIndex {
 				close: self.usize()?,
 			},
 			7 => LedForm::Tail {

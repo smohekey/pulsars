@@ -1,5 +1,5 @@
 //! The two lookahead-set assertions: the negative lookahead `not_followed_by_one_of` (pure,
-//! and composed with a break escape) and the two-token `not_followed_after`. Each is compared
+//! and composed with a break escape) and the two-token `not_when_followed_by`. Each is compared
 //! against the same grammar without the guard, so a diagnostic is attributable to the guard
 //! alone.
 

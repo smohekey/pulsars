@@ -323,9 +323,9 @@ pub fn not_followed_by_one_of(forbidden: &[&Terminal]) -> Terminal {
 
 /// A zero-width **two-token lookahead**: it consumes nothing and its reading dies *only* when
 /// the current lookahead is `trigger` **and** the token immediately after it is one of
-/// `forbidden`. Placed at the front of a production, `not_followed_after(kw, [ident, open])`
+/// `forbidden`. Placed at the front of a production, `not_when_followed_by(kw, [ident, open])`
 /// makes that reading die on `kw ident` / `kw open` while leaving other continuations alone.
-pub fn not_followed_after(trigger: &Terminal, forbidden: &[&Terminal]) -> Terminal {
+pub fn not_when_followed_by(trigger: &Terminal, forbidden: &[&Terminal]) -> Terminal {
 	assert(not(all(vec![
 		token_in(0, &[trigger]),
 		token_in(1, forbidden),

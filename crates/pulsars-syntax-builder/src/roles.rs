@@ -205,7 +205,7 @@ impl Language {
 				Some(Expression::Category(items)) => {
 					for item in items {
 						// A member is a bare non-terminal, or a non-terminal fronted by zero-width
-						// assertion guards (`seq((not_followed_after(…), &expression_stmt))` — the
+						// assertion guards (`seq((not_when_followed_by(…), &expression_stmt))` — the
 						// statement-list `let` guard): the assertions emit no node, so the member's
 						// kind is still the inner non-terminal's.
 						let name = match item {

@@ -1,4 +1,4 @@
-//! The break-sensitive postfix led (`postfix_restricted`), exercised for the first time,
+//! The break-sensitive postfix led (`postfix_no_break`), exercised for the first time,
 //! against the plain `postfix` for contrast.
 //!
 //! `expr = pratt(word, [postfix(Bang, unary, 5)])`. When the led is restricted, a break

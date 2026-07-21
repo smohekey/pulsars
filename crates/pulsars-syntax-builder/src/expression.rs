@@ -128,7 +128,7 @@ pub enum OperatorPosition {
 	/// `lhs [ inner ]`.
 	Index { left_bp: u8, close: Terminal },
 	/// `lhs op [ inner? ]` — like `Index`, but the inner expression is optional.
-	Slice { left_bp: u8, close: Terminal },
+	OptionalIndex { left_bp: u8, close: Terminal },
 	/// `lhs op <rule>` — the tail is a whole rule, not a sub-expression (TS `expr as
 	/// Type` / `expr satisfies Type`).
 	TailRule { left_bp: u8, rule: Rule },
@@ -273,7 +273,7 @@ pub fn postfix_guarded(op: &Terminal, node: &Rule, left_bp: u8, guard: Guard) ->
 /// A **break-restricted** postfix operator: it only applies when no breaking trivia precedes
 /// the operator, so `a⏎++b` is `a` then `++b` rather than `a++` then `b`. A convenience for
 /// [`postfix_guarded`] with `not(break_before())`.
-pub fn postfix_restricted(op: &Terminal, node: &Rule, left_bp: u8) -> PrattOperator {
+pub fn postfix_no_break(op: &Terminal, node: &Rule, left_bp: u8) -> PrattOperator {
 	postfix_guarded(op, node, left_bp, not(break_before()))
 }
 
@@ -320,14 +320,14 @@ pub fn index(op: &Terminal, close: &Terminal, node: &Rule, left_bp: u8) -> Pratt
 	}
 }
 
-/// A slice operator `lhs op inner? close` (e.g. `[ … ]` with an optional inner)
+/// An optional-index operator `lhs op inner? close` (e.g. `[ … ]` with an optional inner)
 /// producing a `node` node (roles `element`, `index` — the optional inner). Models TS
 /// array (`T[]`) and indexed-access (`T[K]`) types with a single operator.
-pub fn slice(op: &Terminal, close: &Terminal, node: &Rule, left_bp: u8) -> PrattOperator {
+pub fn optional_index(op: &Terminal, close: &Terminal, node: &Rule, left_bp: u8) -> PrattOperator {
 	PrattOperator {
 		terminal: op.clone(),
 		node: node.clone(),
-		operator_position: OperatorPosition::Slice {
+		operator_position: OperatorPosition::OptionalIndex {
 			left_bp,
 			close: close.clone(),
 		},

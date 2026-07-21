@@ -361,12 +361,12 @@ impl Compiler {
 					form: LedForm::Member { name: term(name) },
 					guard: None,
 				}),
-				OperatorPosition::Slice { left_bp, close } => led.push(PrattLed {
+				OperatorPosition::OptionalIndex { left_bp, close } => led.push(PrattLed {
 					terminal,
 					left_bp: *left_bp,
 					right_bp: 0,
 					node_rule,
-					form: LedForm::Slice { close: term(close) },
+					form: LedForm::OptionalIndex { close: term(close) },
 					guard: None,
 				}),
 				OperatorPosition::TailRule { left_bp, rule } => led.push(PrattLed {
@@ -899,7 +899,7 @@ fn pratt_operand_followers(spec: &PrattSpec) -> Vec<usize> {
 		match &led.form {
 			LedForm::Infix | LedForm::Postfix | LedForm::Tail { .. } => {}
 			LedForm::Ternary { separator, .. } => out.push(*separator),
-			LedForm::Index { close } | LedForm::Slice { close } => out.push(*close),
+			LedForm::Index { close } | LedForm::OptionalIndex { close } => out.push(*close),
 			LedForm::Call { separator, close } => {
 				out.push(*separator);
 				out.push(*close);
@@ -966,7 +966,7 @@ fn direct_terminals(prods: &[Vec<Symbol>], pratt: Option<&PrattSpec>) -> Vec<usi
 			terms.push(led.terminal);
 			match &led.form {
 				LedForm::Ternary { separator, .. } => terms.push(*separator),
-				LedForm::Index { close } | LedForm::Slice { close } => terms.push(*close),
+				LedForm::Index { close } | LedForm::OptionalIndex { close } => terms.push(*close),
 				LedForm::Call { separator, close } => {
 					terms.push(*separator);
 					terms.push(*close);
