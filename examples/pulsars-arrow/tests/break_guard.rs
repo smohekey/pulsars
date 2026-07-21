@@ -5,11 +5,10 @@
 //! failure to the guard rather than to anything in the token stream — the same technique the
 //! adjacency test uses.
 //!
-//! One case here pins a **known defect (A3)**: the engine decides "did a break precede this?"
-//! by scanning only for `\n`/`\r` (`driver.rs`), while the trivia splitter also counts the
-//! Unicode LINE/PARAGRAPH separators. So a U+2028 in the gap does *not* trip the guard today.
-//! The assertion below records that contradiction on purpose; the slice that unifies the
-//! engine's notion of a break flips it.
+//! What counts as a break is the grammar's: this grammar's trivia declares a `breaking`
+//! newline kind whose alphabet includes the Unicode LINE/PARAGRAPH separators, so the guard
+//! fires on any of them. The engine holds no notion of a break of its own, so placement and
+//! parsing cannot disagree about one (the mismatch A3 named is gone).
 
 use pulsars_syntax::ParseTable;
 
@@ -59,22 +58,18 @@ fn a_break_in_the_gap_fails_the_guard() {
 }
 
 #[test]
-fn a_unicode_separator_does_not_trip_the_guard_today() {
-	// PINNED DEFECT (A3). U+2028 (LINE SEPARATOR) sits in the gap. The trivia splitter treats
-	// it as a break, but the guard's break test scans only for `\n`/`\r`, so the guarded
-	// reading *survives* — the engine contradicts itself about what a break is.
-	//
-	// This asserts today's wrong answer so the fix is a visible one-line flip here: when the
-	// engine's notion of a break is unified, `errors` becomes `> 0` and this test's name and
-	// body change to say so.
+fn a_unicode_separator_trips_the_guard_because_the_grammar_declares_it_a_break() {
+	// U+2028 (LINE SEPARATOR) sits in the gap. This grammar's breaking newline kind matches it,
+	// so it is a break here and the guarded reading dies — the same answer trivia placement
+	// gives, because both consult the one grammar-declared notion (the fix for A3).
 	use pulsars_arrow::break_guard::guarded;
 
 	let table = guarded::table();
 
 	let (text, errors) = parsed!(guarded, &table, "a\u{2028}b");
 	assert_eq!(text, "a\u{2028}b", "recovery stays lossless regardless");
-	assert_eq!(
-		errors, 0,
-		"A3: U+2028 is not counted as a break by the guard today, so the reading survives"
+	assert!(
+		errors > 0,
+		"U+2028 is in the grammar's breaking kind, so the guard treats it as a break"
 	);
 }

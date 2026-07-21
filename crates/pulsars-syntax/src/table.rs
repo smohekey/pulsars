@@ -80,57 +80,47 @@ pub enum Event {
 ///
 /// Per-grammar config, held in the [`ParseTable`] (and serialized with it) rather than on
 /// the `Language` trait, so a grammar chooses it without changing the language's type.
+///
+/// A break is not defined here: a grammar declares one by tagging a trivia token kind
+/// [`breaking`](crate::TokenKind::is_breaking). Wherever a breaking token falls in a run, the
+/// run divides — everything up to and including it trails the preceding node, the rest leads the
+/// following one — regardless of direction. Direction decides only where a *breakless* run goes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TriviaPolicy {
-	/// An undivided run attaches as *leading* to the following node, so a node owns
-	/// nothing after its last significant token.
-	Leading {
-		/// Whether a line break divides the run: everything up to and including the first
-		/// break trails the preceding node, the rest leads the following one. A run with no
-		/// break is undivided and goes leading.
-		split_at_newline: bool,
-	},
-	/// An undivided run attaches as *trailing* to the preceding node — so a same-line
-	/// comment stays with what it follows.
-	Trailing {
-		/// As for [`Leading`](Self::Leading), but a run with no break goes trailing.
-		split_at_newline: bool,
-	},
+	/// A breakless run attaches as *leading* to the following node, so a node owns nothing
+	/// after its last significant token.
+	Leading,
+	/// A breakless run attaches as *trailing* to the preceding node — so a same-line comment
+	/// stays with what it follows.
+	Trailing,
 }
 
 impl Default for TriviaPolicy {
-	/// [`Leading`](Self::Leading) without splitting: a node owns nothing past its last
-	/// token, which is the least surprising thing for a grammar that has not thought
-	/// about trivia ownership.
+	/// [`Leading`](Self::Leading): a node owns nothing past its last token, the least
+	/// surprising thing for a grammar that has not thought about trivia ownership.
 	fn default() -> Self {
-		TriviaPolicy::Leading {
-			split_at_newline: false,
-		}
+		TriviaPolicy::Leading
 	}
 }
 
 impl TriviaPolicy {
-	/// Bit 0 is the direction, bit 1 whether a break divides the run.
+	/// The direction: `0` = [`Leading`](Self::Leading), `1` = [`Trailing`](Self::Trailing).
 	fn tag(self) -> u8 {
 		match self {
-			TriviaPolicy::Leading { split_at_newline } => u8::from(split_at_newline) << 1,
-			TriviaPolicy::Trailing { split_at_newline } => 1 | (u8::from(split_at_newline) << 1),
+			TriviaPolicy::Leading => 0,
+			TriviaPolicy::Trailing => 1,
 		}
 	}
 
 	fn from_tag(tag: u8) -> Result<Self, DeserializeError> {
-		if tag > 0b11 {
-			return Err(DeserializeError::InvalidTag {
+		match tag {
+			0 => Ok(TriviaPolicy::Leading),
+			1 => Ok(TriviaPolicy::Trailing),
+			value => Err(DeserializeError::InvalidTag {
 				field: "TriviaPolicy",
-				value: tag,
-			});
+				value,
+			}),
 		}
-		let split_at_newline = tag & 0b10 != 0;
-		Ok(if tag & 0b1 == 0 {
-			TriviaPolicy::Leading { split_at_newline }
-		} else {
-			TriviaPolicy::Trailing { split_at_newline }
-		})
 	}
 }
 

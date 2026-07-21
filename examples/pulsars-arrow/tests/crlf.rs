@@ -1,9 +1,11 @@
-//! A `\r\n` break whose halves are lexed as two separate tokens.
+//! A `\r\n` break whose halves land in two separate tokens.
 //!
-//! A line comment that stops before `\n` swallows the `\r` on a CRLF file, so the break
-//! straddles the comment token and the whitespace token that follows it. `SplitAtNewline`
-//! divides a run at the first break, and it must treat `\r\n` as one — dividing between
-//! the two halves leaves a stray `\r` trailing one node and a `\n` leading the next.
+//! A line comment that stops before `\n` swallows the `\r` on a CRLF file, so the `\r` rides
+//! inside the comment token and only the `\n` is the breaking newline token. Because a run
+//! divides *up to and including* the first breaking token, both halves trail the preceding
+//! node together — the comment (with its `\r`) and the newline — with no need to reunite the
+//! `\r\n` or divide any token. (The old byte-level split had to repair this seam; the
+//! grammar-declared breaking kind dissolves it.)
 
 use pulsars_arrow::crlf;
 use pulsars_syntax::{Cursor, Language};
@@ -32,15 +34,14 @@ fn a_crlf_lexed_as_two_tokens_stays_one_break() {
 
 	assert_eq!(text, source, "lossless");
 	assert_eq!(diagnostics, 0);
-	// The whole `\r\n` trails the first item; only the indentation leads the second.
-	// Splitting between the halves gave `[[one //note\r][\n\ttwo]]`.
+	// The comment (carrying the `\r`) and the newline both trail the first item — they fall on
+	// or before the first breaking token — so only the indentation leads the second.
 	assert_eq!(shape, "[[one //note\r\n][\ttwo]]");
 }
 
 #[test]
 fn a_crlf_inside_one_token_is_unaffected() {
-	// The ordinary case, where the whitespace token holds both halves — the seam-crossing
-	// fix must not disturb it.
+	// The ordinary case, where a single breaking newline token holds both halves.
 	let source = "one\r\n\ttwo";
 	let (text, shape, diagnostics) = parse(source);
 
@@ -51,9 +52,10 @@ fn a_crlf_inside_one_token_is_unaffected() {
 
 #[test]
 fn a_bare_cr_still_counts_as_a_break() {
-	// `\r` alone is a break, and the seam-crossing fix must not require an `\n` to follow.
-	// The break comes from whitespace here rather than after a comment: `//[^\n]*` runs to
-	// end of *line*, so with no `\n` in the input it would swallow the rest of the file.
+	// `\r` alone is a break: the grammar's breaking kind matches `[\r\n]+`, so a lone `\r`
+	// is a breaking token and needs no `\n` to follow. The break comes from a bare newline
+	// here rather than after a comment: `//[^\n]*` runs to end of *line*, so with no `\n` in
+	// the input it would swallow the rest of the file.
 	let source = "one\r\ttwo";
 	let (text, shape, diagnostics) = parse(source);
 

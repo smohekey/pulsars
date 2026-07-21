@@ -38,6 +38,15 @@ fn ident() -> Terminal {
 fn whitespace() -> Terminal {
 	terminal("Whitespace", || trivia_regex("Whitespace", r"[ \t\r\n]+"))
 }
+/// Spaces and tabs — a non-breaking trivia kind, for grammars that split whitespace so a
+/// separate line-break kind can carry the boundary.
+fn spaces() -> Terminal {
+	terminal("Ws", || trivia_regex("Ws", r"[ \t]+"))
+}
+/// ASCII line breaks — a **breaking** trivia kind: the grammar's boundary marker.
+fn line_break() -> Terminal {
+	terminal("Newline", || trivia_regex("Newline", r"[\r\n]+").breaking())
+}
 fn plus() -> Terminal {
 	terminal("Plus", || named_token("Plus", "+"))
 }
@@ -97,9 +106,11 @@ fn arrow_language() -> Language {
 	.expect("the arrow grammar is well-formed (though not LL(1))")
 }
 
-/// A minimal `item*` grammar, generated once per [`TriviaPolicy`], so the three can be
-/// compared on identical input. Only the policy differs between them.
-fn items(policy: TriviaPolicy) -> Language {
+/// A minimal `item*` grammar, generated per direction and per whether line breaks are a
+/// breaking trivia kind, so the four combinations can be compared on identical input. A
+/// non-breaking variant lumps breaks into one whitespace kind; a breaking variant splits them
+/// out so a break divides the run.
+fn items(policy: TriviaPolicy, breaking: bool) -> Language {
 	Grammar::build((), |language| {
 		fn item() -> Rule {
 			rule("item", |_me| {
@@ -109,11 +120,16 @@ fn items(policy: TriviaPolicy) -> Language {
 		fn doc() -> Rule {
 			rule("doc", |_me| repeat(&item()))
 		}
+		let trivia = if breaking {
+			vec![spaces(), line_break()]
+		} else {
+			vec![whitespace()]
+		};
 		language
 			.name("items")
 			.root(doc())
 			.trivia_policy(policy)
-			.trivia(vec![whitespace()])
+			.trivia(trivia)
 	})
 	.expect("the items grammar is well-formed")
 }
@@ -220,7 +236,7 @@ fn mini_sequence() -> Language {
 /// immediately before a token lexed in a *different* mode. Under a policy that places
 /// trailing trivia, the close has to decide the split before the next token's mode is
 /// known, which is the case that can re-lex a run and emit it twice.
-fn mode_switch(policy: TriviaPolicy) -> Language {
+fn mode_switch(policy: TriviaPolicy, breaking: bool) -> Language {
 	Grammar::build((), |language| {
 		fn word() -> Terminal {
 			terminal("Word", || {
@@ -239,21 +255,36 @@ fn mode_switch(policy: TriviaPolicy) -> Language {
 		fn doc() -> Rule {
 			rule("doc", |_me| seq((&pinned(), &semi())))
 		}
+		// Trivia lives in both modes, so the run at the mode-change boundary lexes either way.
+		// The breaking variant splits the line break into its own kind, in both modes.
+		let trivia = if breaking {
+			vec![
+				terminal("Ws", || {
+					trivia_regex("Ws", r"[ \t]+").in_modes(["default", "inner"])
+				}),
+				terminal("Newline", || {
+					trivia_regex("Newline", r"[\r\n]+")
+						.breaking()
+						.in_modes(["default", "inner"])
+				}),
+			]
+		} else {
+			vec![terminal("Ws", || {
+				trivia_regex("Ws", r"[ \t\r\n]+").in_modes(["default", "inner"])
+			})]
+		};
 		language
 			.name("modeswitch")
 			.root(doc())
 			.trivia_policy(policy)
-			.trivia(vec![terminal("Ws", || {
-				// Newlines included, so the split policy has a break to divide on.
-				trivia_regex("Ws", r"[ \t\r\n]+").in_modes(["default", "inner"])
-			})])
+			.trivia(trivia)
 	})
 	.expect("the mode-switch grammar is well-formed")
 }
 
 /// `doc = outer item*`, `outer = inner`, `inner = Word` — two nested closes at the same
 /// point, so a run divided by the innermost close is seen again by its ancestors.
-fn nested(policy: TriviaPolicy) -> Language {
+fn nested() -> Language {
 	Grammar::build((), |language| {
 		fn word() -> Terminal {
 			terminal("Word", || named_regex("Word", "[a-z]+"))
@@ -273,8 +304,8 @@ fn nested(policy: TriviaPolicy) -> Language {
 		language
 			.name("nested")
 			.root(doc())
-			.trivia_policy(policy)
-			.trivia(vec![whitespace()])
+			.trivia_policy(TriviaPolicy::Trailing)
+			.trivia(vec![spaces(), line_break()])
 	})
 	.expect("the nested grammar is well-formed")
 }
@@ -299,10 +330,8 @@ fn crlf() -> Language {
 		language
 			.name("crlf")
 			.root(doc())
-			.trivia_policy(TriviaPolicy::Trailing {
-				split_at_newline: true,
-			})
-			.trivia(vec![whitespace(), comment()])
+			.trivia_policy(TriviaPolicy::Trailing)
+			.trivia(vec![spaces(), line_break(), comment()])
 	})
 	.expect("the crlf grammar is well-formed")
 }
@@ -324,12 +353,13 @@ fn unicode_breaks() -> Language {
 		language
 			.name("unicodebreaks")
 			.root(doc())
-			.trivia_policy(TriviaPolicy::Trailing {
-				split_at_newline: true,
-			})
-			.trivia(vec![terminal("Ws", || {
-				trivia_regex("Ws", "[ \\t\\r\\n\u{2028}\u{2029}]+")
-			})])
+			.trivia_policy(TriviaPolicy::Trailing)
+			.trivia(vec![
+				terminal("Ws", || trivia_regex("Ws", r"[ \t]+")),
+				terminal("Newline", || {
+					trivia_regex("Newline", "[\\r\\n\u{2028}\u{2029}]+").breaking()
+				}),
+			])
 	})
 	.expect("the unicode-breaks grammar is well-formed")
 }
@@ -357,9 +387,7 @@ fn nullable() -> Language {
 		language
 			.name("nullable")
 			.root(root())
-			.trivia_policy(TriviaPolicy::Trailing {
-				split_at_newline: false,
-			})
+			.trivia_policy(TriviaPolicy::Trailing)
 			.trivia(vec![whitespace()])
 	})
 	.expect("the nullable grammar is well-formed")
@@ -394,19 +422,23 @@ fn pratt_trailing() -> Language {
 		language
 			.name("pratttrailing")
 			.root(doc())
-			.trivia_policy(TriviaPolicy::Trailing {
-				split_at_newline: false,
-			})
+			.trivia_policy(TriviaPolicy::Trailing)
 			.trivia(vec![whitespace()])
 	})
 	.expect("the pratt-trailing grammar is well-formed")
 }
 
-/// Whitespace whose alphabet includes the Unicode LINE (U+2028) and PARAGRAPH (U+2029)
-/// separators as well as the ASCII breaks, so a test can probe whether the engine treats
-/// those as breaks in a zero-width guard — it does not today (see `tests/break_guard.rs`).
-fn break_whitespace() -> Terminal {
-	terminal("Ws", || trivia_regex("Ws", "[ \\t\\r\\n\u{2028}\u{2029}]+"))
+/// Trivia for the break-sensitive grammars: spaces and tabs as a non-breaking kind, and the
+/// ASCII plus Unicode LINE (U+2028) / PARAGRAPH (U+2029) breaks as a **breaking** kind. The
+/// grammar decides that alphabet — the engine has no notion of a break of its own — so a
+/// zero-width guard fires on any of these and a test can probe which characters count.
+fn break_trivia() -> Vec<Terminal> {
+	vec![
+		terminal("Ws", || trivia_regex("Ws", r"[ \t]+")),
+		terminal("Newline", || {
+			trivia_regex("Newline", "[\\r\\n\u{2028}\u{2029}]+").breaking()
+		}),
+	]
 }
 
 /// `root = word (no_line_terminator())? word` — the plain zero-width break guard, with and
@@ -429,7 +461,7 @@ fn break_guard(guarded: bool) -> Language {
 		language
 			.name("break_guard")
 			.root(root)
-			.trivia(vec![break_whitespace()])
+			.trivia(break_trivia())
 	})
 	.expect("the break-guard grammar is well-formed")
 }
@@ -461,7 +493,7 @@ fn follow_gated(guarded: bool) -> Language {
 		language
 			.name("follow_gated")
 			.root(root)
-			.trivia(vec![break_whitespace()])
+			.trivia(break_trivia())
 	})
 	.expect("the follow-gated grammar is well-formed")
 }
@@ -502,10 +534,7 @@ fn two_token(guarded: bool) -> Language {
 				seq((&body(),))
 			}
 		});
-		language
-			.name("two_token")
-			.root(root)
-			.trivia(vec![break_whitespace()])
+		language.name("two_token").root(root).trivia(break_trivia())
 	})
 	.expect("the two-token grammar is well-formed")
 }
@@ -537,7 +566,7 @@ fn restricted_led(restricted: bool) -> Language {
 		language
 			.name("restricted_led")
 			.root(root)
-			.trivia(vec![break_whitespace()])
+			.trivia(break_trivia())
 	})
 	.expect("the restricted-led grammar is well-formed")
 }
@@ -647,35 +676,17 @@ fn main() {
 	let out_dir = env::var("OUT_DIR").expect("OUT_DIR is set by cargo");
 	let out = Path::new(&out_dir);
 
-	// One language per trivia policy — the tests compare where a line break lands.
-	for (policy, stem) in [
-		(
-			TriviaPolicy::Leading {
-				split_at_newline: false,
-			},
-			"items_leading",
-		),
-		(
-			TriviaPolicy::Trailing {
-				split_at_newline: false,
-			},
-			"items_trailing",
-		),
-		(
-			TriviaPolicy::Leading {
-				split_at_newline: true,
-			},
-			"items_leading_split",
-		),
-		(
-			TriviaPolicy::Trailing {
-				split_at_newline: true,
-			},
-			"items_trailing_split",
-		),
+	// One language per (direction, breaking) — the tests compare where a line break lands. A
+	// non-breaking variant treats a newline like any other whitespace; a breaking one splits it
+	// out as its own kind so it divides the run (the old `split_at_newline: true`).
+	for (policy, breaking, stem) in [
+		(TriviaPolicy::Leading, false, "items_leading"),
+		(TriviaPolicy::Trailing, false, "items_trailing"),
+		(TriviaPolicy::Leading, true, "items_leading_split"),
+		(TriviaPolicy::Trailing, true, "items_trailing_split"),
 	] {
 		// Each is `include!`d into its own module, so identical type names do not collide.
-		let source = items(policy).generate().expect("LL(1)");
+		let source = items(policy, breaking).generate().expect("LL(1)");
 		fs::write(out.join(format!("{stem}.rs")), source).expect("write generated language");
 	}
 
@@ -695,23 +706,14 @@ fn main() {
 		(contextual_keyword(), "contextual"),
 		(mini_sequence(), "mini_seq"),
 		(
-			mode_switch(TriviaPolicy::Trailing {
-				split_at_newline: false,
-			}),
+			mode_switch(TriviaPolicy::Trailing, false),
 			"mode_switch_trailing",
 		),
 		(
-			mode_switch(TriviaPolicy::Trailing {
-				split_at_newline: true,
-			}),
+			mode_switch(TriviaPolicy::Trailing, true),
 			"mode_switch_split",
 		),
-		(
-			nested(TriviaPolicy::Trailing {
-				split_at_newline: true,
-			}),
-			"nested_split",
-		),
+		(nested(), "nested_split"),
 		(crlf(), "crlf"),
 		(unicode_breaks(), "unicode_breaks"),
 		(nullable(), "nullable"),

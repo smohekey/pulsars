@@ -1,8 +1,5 @@
-src/builder.rs	/// The line terminators this crate recognises: LF, CR, and the Unicode LINE and PARAGRAPH
-src/builder.rs	/// separators (ECMAScript §12.3 treats all four as line terminators, and the removed
 src/driver.rs	//     its reading; ASI rule 3),
 src/driver.rs	//   • whose symbol is a non-assertion terminal (a `[no LineTerminator here]`
-src/driver.rs	// A `[no LineTerminator here]` postfix led (ASI rule 3) is dropped when a line
 src/driver.rs	// A start-anchored kind (e.g. the `#!` hashbang, §12.5) is only a token at byte offset 0;
 src/driver.rs	// ECMAScript `ExpressionStatement` `let` restriction — `let x` / `let [` are
 src/driver.rs	// at any other start it is not a match (so ` #!` / `//c⏎#!` are not hashbangs).

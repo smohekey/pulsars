@@ -1,11 +1,5 @@
 use std::rc::Rc;
 
-/// The line terminators this crate recognises: LF, CR, and the Unicode LINE and PARAGRAPH
-/// separators (ECMAScript §12.3 treats all four as line terminators, and the removed
-/// `newline_before` did too). Kept in one place so break *detection* and the *split point*
-/// cannot drift apart.
-const LINE_BREAKS: [char; 4] = ['\n', '\r', '\u{2028}', '\u{2029}'];
-
 use crate::{
 	Cache, Event, Language, Node, Source, Syntax, SyntaxKind, SyntaxTree, Token, TokenKind,
 	TokenReader, TriviaPolicy,
@@ -365,46 +359,35 @@ where
 	/// Runs before every `close`, the only point where "preceding node" and "following
 	/// node" are both determined.
 	fn place_trailing_trivia(&mut self, next_mode: usize) {
-		let (trailing, split_at_newline) = match self.trivia_policy {
-			TriviaPolicy::Leading { split_at_newline } => (false, split_at_newline),
-			TriviaPolicy::Trailing { split_at_newline } => (true, split_at_newline),
-		};
-		if !trailing && !split_at_newline {
-			return; // nothing can trail, so the run stays with the token that follows
-		}
 		if self.boundary_divided {
-			// A nested close already divided this run. Under a splitting policy it left the
-			// remainder for the *next* node deliberately, and an ancestor closing at the same
-			// point must not drain it — that put the indentation after a line break inside the
-			// outer node instead of leading the following sibling.
+			// A nested close already divided this run. It left the remainder for the *next* node
+			// deliberately, and an ancestor closing at the same point must not drain it — that put
+			// the indentation after a break inside the outer node instead of leading the sibling.
 			return;
 		}
+		let trailing = matches!(self.trivia_policy, TriviaPolicy::Trailing);
 
 		let before = self.diagnostic_offset;
 		// The run is only known once the next significant token has been lexed, and it must
 		// be lexed in the mode that token will use.
 		self.ensure_lexed(next_mode);
 
-		// The token holding the first line break, when a break is what divides the run.
-		let break_at = split_at_newline
-			.then(|| {
-				self
-					.leading
-					.iter()
-					.position(|token| token.value().contains(LINE_BREAKS))
-			})
-			.flatten();
+		// A breaking token divides the run wherever it falls: everything up to and including it
+		// trails the closing node, and the remainder leads the following one. The break is the
+		// grammar's — a trivia kind tagged `breaking` — so no byte of the token is inspected, and
+		// no token is ever split (a break arrives as its own token). With no breaking token, the
+		// whole run goes whichever way the direction says.
+		let break_at = self
+			.leading
+			.iter()
+			.position(|token| token.kind().is_breaking());
 
 		match break_at {
-			// A break divides the run: everything before it trails whole, and the token
-			// holding it is split.
 			Some(at) => {
-				for token in self.leading.drain(..at).collect::<Vec<_>>() {
+				for token in self.leading.drain(..=at).collect::<Vec<_>>() {
 					self.place(token);
 				}
-				self.place_through_break();
 			}
-			// Nothing divides the run, so it goes whichever way the base says.
 			None if trailing => {
 				for token in std::mem::take(&mut self.leading) {
 					self.place(token);
@@ -423,68 +406,6 @@ where
 		// from another mode turned `a ;` into `a  ;`. Re-lexing the *remainder* in the new
 		// mode is correct and still wanted; re-lexing the placed part is not.
 		self.pending_start = self.offset;
-	}
-
-	/// Split the leading token at its first line break: the break and everything before it
-	/// is placed (trailing the closing node), the remainder goes back at the front of the
-	/// run to lead the next node.
-	///
-	/// This is the one place a lexed token is divided, so the tree can hold trivia tokens
-	/// the lexer would not emit as a single match. Concatenation is unchanged, so the
-	/// source still round-trips.
-	fn place_through_break(&mut self) {
-		let token = self.leading.remove(0);
-		let kind = token.kind();
-		let text = token.value();
-
-		let at = text
-			.find(LINE_BREAKS)
-			.expect("only called for a token holding a break");
-		// Past the break itself — which may be several bytes, for U+2028 / U+2029.
-		let mut end = at
-			+ text[at..]
-				.chars()
-				.next()
-				.expect("find returned a char boundary")
-				.len_utf8();
-		// `\r\n` is one break, not two.
-		if text[at..].starts_with('\r') && text[end..].starts_with('\n') {
-			end += 1;
-		}
-
-		let (through_break, rest) = text.split_at(end);
-		// A `\r` at the very end of this token may have its `\n` in the *next* one — a comment
-		// pattern like `//[^\n]*` swallows the `\r` and leaves the `\n` to begin the following
-		// whitespace token. `\r\n` is one break, so it must not be divided across that seam.
-		let dangling_cr = through_break.ends_with('\r');
-		let through_break = self.cache.token(kind, through_break);
-		if !rest.is_empty() {
-			let rest = self.cache.token(kind, rest);
-			self.leading.insert(0, rest);
-		}
-		self.place(through_break);
-
-		if dangling_cr {
-			self.place_leading_newline();
-		}
-	}
-
-	/// Place a `\n` beginning the next trivia token, completing a `\r\n` whose halves were
-	/// lexed as separate tokens. Does nothing if the next token does not start with one.
-	fn place_leading_newline(&mut self) {
-		if !matches!(self.leading.first(), Some(token) if token.value().starts_with('\n')) {
-			return;
-		}
-
-		let token = self.leading.remove(0);
-		let kind = token.kind();
-		let (newline, rest) = token.value().split_at(1);
-		let newline = self.cache.token(kind, newline);
-		if !rest.is_empty() {
-			let rest = self.cache.token(kind, rest);
-			self.leading.insert(0, rest);
-		}
-		self.place(newline);
 	}
 
 	fn error(&mut self, message: &str) {

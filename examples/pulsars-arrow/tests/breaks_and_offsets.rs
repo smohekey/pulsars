@@ -1,9 +1,10 @@
-//! Two things a trivia policy must not disturb: what counts as a line break, and where a
+//! Two things trivia placement must get right: what counts as a break, and where a
 //! diagnostic points.
 //!
-//! `newline_before` — removed with the deterministic driver — treated U+2028 and U+2029 as
-//! line terminators alongside LF and CR, per ECMAScript §12.3. The splitter was written
-//! with a narrower definition and silently stopped splitting on them.
+//! What counts as a break is entirely the grammar's: `unicode_breaks` declares a breaking
+//! trivia kind whose alphabet includes U+2028 and U+2029 as well as LF and CR, so a run
+//! divides on any of them. The engine holds no definition of its own to fall out of step
+//! with the grammar's.
 //!
 //! Separately, placing trailing trivia advances the builder's placement cursor. A
 //! diagnostic replayed after a close would then point past that trivia — and across a

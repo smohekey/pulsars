@@ -5,9 +5,9 @@
 //! before the operator drops it, so the operator token is left unconsumed (a diagnostic);
 //! the plain led binds across the break.
 //!
-//! The restricted led scans the same gap the plain break guard does, with the same defect:
-//! it counts only `\n`/`\r`, not the Unicode separators (the second site of A3). One case
-//! pins that.
+//! The restricted led consults the same grammar-declared notion of a break as the plain break
+//! guard: this grammar's breaking newline kind includes the Unicode separators, so they drop
+//! the led too. One case checks that.
 
 use pulsars_syntax::ParseTable;
 
@@ -52,18 +52,18 @@ fn a_break_before_the_operator_drops_the_restricted_led() {
 }
 
 #[test]
-fn a_unicode_separator_does_not_drop_the_restricted_led_today() {
-	// PINNED DEFECT (A3, second site). U+2028 before the operator should count as a break and
-	// drop the restricted led, but the led's scan counts only `\n`/`\r`, so it binds anyway.
-	// Asserts today's wrong answer; unifying the engine's notion of a break flips it.
+fn a_unicode_separator_drops_the_restricted_led_because_the_grammar_declares_it_a_break() {
+	// U+2028 before the operator is in this grammar's breaking newline kind, so it counts as a
+	// break and drops the restricted led — the same notion trivia placement uses (fixes A3's
+	// second site, where the led's byte scan used to disagree).
 	use pulsars_arrow::restricted_led::restricted;
 
 	let table = restricted::table();
 
 	let (text, errors) = parsed!(restricted, &table, "a\u{2028}!");
 	assert_eq!(text, "a\u{2028}!", "recovery stays lossless regardless");
-	assert_eq!(
-		errors, 0,
-		"A3: U+2028 is not counted as a break, so the restricted led binds"
+	assert!(
+		errors > 0,
+		"U+2028 is in the grammar's breaking kind, so the restricted led is dropped"
 	);
 }

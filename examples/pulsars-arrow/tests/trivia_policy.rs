@@ -4,12 +4,14 @@
 //! that has one: `doc = item*`, `item = Ident`. Two items give exactly one boundary and
 //! exactly one run to divide.
 //!
-//! The policy is two independent choices — which way an *undivided* run goes, and whether
-//! a line break divides it — so the four combinations run against two inputs: one with a
-//! break and one without. The second is what separates the two splitting policies from
-//! each other, since with no break there is nothing to split on.
+//! Two independent choices decide ownership — the [`TriviaPolicy`] direction (which way an
+//! *undivided* run goes), and whether the grammar declares a `breaking` trivia kind (which
+//! divides a run wherever it falls). The `leading`/`trailing` languages here declare no
+//! breaking kind; `leading_split`/`trailing_split` declare one. So the four run against two
+//! inputs: one with a break and one without. The break-free input is what separates a
+//! breaking grammar from a non-breaking one, since with no break there is nothing to divide.
 //!
-//! Every policy is lossless; that is asserted on every parse. What differs is ownership.
+//! Every combination is lossless; that is asserted on every parse. What differs is ownership.
 
 use pulsars_arrow::trivia::{leading, leading_split, trailing, trailing_split};
 use pulsars_syntax::{Cursor, Language};
@@ -40,7 +42,7 @@ macro_rules! shaped {
 	}};
 }
 
-/// A run containing a line break — the case `split_at_newline` exists for.
+/// A run containing a line break — the case a breaking trivia kind exists for.
 const BROKEN: &str = "one\n\ttwo";
 /// A run with no break, so there is nothing to split on.
 const SPACED: &str = "one  two";
@@ -73,8 +75,8 @@ fn with_no_break_the_direction_decides_again() {
 }
 
 #[test]
-fn splitting_is_a_modifier_not_a_third_direction() {
-	// With no break in the run, `split_at_newline` changes nothing at all.
+fn a_breaking_kind_is_orthogonal_to_direction_not_a_third_direction() {
+	// With no break in the run, declaring a breaking kind changes nothing at all.
 	assert_eq!(shaped!(leading, SPACED), shaped!(leading_split, SPACED));
 	assert_eq!(shaped!(trailing, SPACED), shaped!(trailing_split, SPACED));
 

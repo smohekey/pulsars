@@ -1,13 +1,13 @@
 //! A trivia run divided by one close, seen again by its ancestors.
 //!
-//! `doc = outer item*` with `outer = inner = Word` puts two closes at the same point.
-//! Under a splitting policy the innermost close divides the run and deliberately leaves
-//! the remainder for the *next* node — so an ancestor closing at the same boundary must
-//! not drain it.
+//! `doc = outer item*` with `outer = inner = Word` puts two closes at the same point. When a
+//! breaking token divides the run, the innermost close takes everything up to and including
+//! it and deliberately leaves the remainder for the *next* node — so an ancestor closing at
+//! the same boundary must not drain it.
 //!
-//! It did: for `one\n\ttwo` the tab landed inside `outer` rather than leading the
-//! following item, because the ancestor's close saw a run with no line break left in it
-//! and took the whole thing under the `Trailing` fallback.
+//! It did: for `one\n\ttwo` the tab landed inside `outer` rather than leading the following
+//! item, because the ancestor's close saw a run with no breaking token left in it and took
+//! the whole thing under the `Trailing` fallback.
 
 use pulsars_arrow::nested;
 use pulsars_syntax::{Cursor, Language};

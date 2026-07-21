@@ -33,9 +33,9 @@ fn trailing_trivia_is_not_re_emitted_when_the_mode_changes() {
 }
 
 #[test]
-fn splitting_a_run_across_a_mode_change_is_also_lossless() {
-	// The split policy divides a token before the close, so the rewind starts mid-run —
-	// the same hazard, one step further in.
+fn dividing_a_run_at_a_break_across_a_mode_change_is_also_lossless() {
+	// A breaking token before the close makes part of the run trail it, so the rewind starts
+	// partway through the run — the same hazard, one step further in.
 	let table = split::table();
 
 	for source in ["a\n;", "a \n\t;", "a\n\n;"] {

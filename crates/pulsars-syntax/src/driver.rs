@@ -75,11 +75,14 @@ pub(crate) enum LexStep {
 	///
 	/// `trivia` is decided here, from [`TokenKind::is_trivia`], because this is where the kind is
 	/// known — the id alone cannot answer it without a second source of truth to disagree with.
+	/// `breaking` ([`TokenKind::is_breaking`]) is decided here for the same reason: it is the
+	/// grammar's notion of a break, consulted by the zero-width break guards.
 	Token {
 		id: usize,
 		start: usize,
 		end: usize,
 		trivia: bool,
+		breaking: bool,
 	},
 }
 
@@ -138,6 +141,7 @@ impl<L: Language> ByteLexer<L> {
 						start: bytes.len(),
 						end: bytes.len(),
 						trivia: false,
+						breaking: false,
 					};
 				}
 				return self.finalize(bytes, token_id);
@@ -191,11 +195,12 @@ impl<L: Language> ByteLexer<L> {
 					token_id(kind),
 					end,
 					kind.is_trivia(),
+					kind.is_breaking(),
 				))
 			}
 			_ => None,
 		};
-		let (id, end, trivia) = match matched {
+		let (id, end, trivia, breaking) = match matched {
 			Some(hit) => hit,
 			// No terminal matched at the start: emit a 1-char error token so lexing stays lossless.
 			// An error token is never trivia — it must reach the parser to be reported.
@@ -204,6 +209,7 @@ impl<L: Language> ByteLexer<L> {
 				(
 					token_id(<L::TokenKind as TokenKind>::error()),
 					self.token_start + len.max(1),
+					false,
 					false,
 				)
 			}
@@ -215,6 +221,7 @@ impl<L: Language> ByteLexer<L> {
 			start,
 			end,
 			trivia,
+			breaking,
 		}
 	}
 }
@@ -451,12 +458,18 @@ impl Drop for Rank {
 struct Fork<L: Language> {
 	lexer: ByteLexer<L>,
 	pos: usize,
-	/// The peeked lookahead: `(token id, start, end, the mode it was lexed in)`. Mode-tagged
-	/// because the same position lexes differently per mode, so a peek in a new mode invalidates it.
-	pending: Option<(usize, usize, usize, usize)>,
+	/// The peeked lookahead: `(token id, start, end, the mode it was lexed in, whether any trivia
+	/// skipped to reach it was breaking)`. Mode-tagged because the same position lexes differently
+	/// per mode, so a peek in a new mode invalidates it.
+	pending: Option<(usize, usize, usize, usize, bool)>,
 	/// The mode the lexer is *currently* lexing the lookahead in (so a resume-after-park
 	/// continues rather than restarting). `None` once the lookahead is found.
 	look_mode: Option<usize>,
+	/// Whether any trivia skipped so far while lexing the current lookahead was breaking — the
+	/// grammar's notion of a break in the gap. Accumulated across park/resume (a run can be
+	/// revealed in pieces), so it lives on the fork rather than in `lookahead`'s loop. Frozen into
+	/// `pending` once the lookahead is found, and reset when a fresh lookahead starts.
+	look_breaking: bool,
 	/// The lexer-mode stack — one entry per open rule, top is the current mode. The byte model's
 	/// payoff: this rides *inside* the cloneable fork, so each reading lexes in its own mode with
 	/// no shared cursor.
@@ -489,6 +502,7 @@ impl<L: Language> Clone for Fork<L> {
 			pos: self.pos,
 			pending: self.pending,
 			look_mode: self.look_mode,
+			look_breaking: self.look_breaking,
 			modes: self.modes.clone(),
 			stack: self.stack,
 			markers_open: self.markers_open,
@@ -578,16 +592,18 @@ impl<L: Language> Fork<L> {
 	where
 		FromKind: Fn(L::TokenKind) -> usize,
 	{
-		if let Some((id, start, end, m)) = self.pending
+		if let Some((id, start, end, m, _)) = self.pending
 			&& m == needed
 		{
 			return Ok((id, start, end));
 		}
 		// (Re)lex in `needed` unless the lexer is already mid-lexing this lookahead in that mode.
+		// A re-lex re-scans the trivia gap from `self.pos`, so the break accumulation restarts.
 		if self.pending.is_some() || self.look_mode != Some(needed) {
 			self.lexer.reset_to(bytes, self.pos, needed);
 			self.pending = None;
 			self.look_mode = Some(needed);
+			self.look_breaking = false;
 		}
 		loop {
 			match self.lexer.step(bytes, frontier, token_id) {
@@ -597,16 +613,25 @@ impl<L: Language> Fork<L> {
 					start,
 					end,
 					trivia,
+					breaking,
 				} => {
 					if id != EOF && trivia {
+						self.look_breaking |= breaking;
 						continue;
 					}
-					self.pending = Some((id, start, end, needed));
+					self.pending = Some((id, start, end, needed, self.look_breaking));
 					self.look_mode = None;
 					return Ok((id, start, end));
 				}
 			}
 		}
+	}
+
+	/// Whether any trivia skipped to reach the current lookahead was breaking — the grammar's
+	/// notion of a break in the gap before it. Valid after a [`lookahead`](Self::lookahead) at the
+	/// committed position; the zero-width break guards consult it in place of a byte scan.
+	fn lookahead_breaking(&self) -> bool {
+		self.pending.is_some_and(|(.., breaking)| breaking)
 	}
 
 	/// Peek the significant token starting at byte `at` (in `mode`), *without* disturbing this
@@ -642,6 +667,9 @@ impl<L: Language> Fork<L> {
 		self.events.push(Event::Advance { mode, rekind });
 		self.pos = end;
 		self.pending = None;
+		// A fresh lookahead begins at the new position; its break scan starts clean. The re-lex
+		// branch may not fire (same mode, `pending` already `None`), so clear it here too.
+		self.look_breaking = false;
 	}
 }
 
@@ -908,9 +936,9 @@ where
 							}
 							return Step::Dead;
 						}
-						let line_break = bytes[fork.pos..start]
-							.iter()
-							.any(|&b| b == b'\n' || b == b'\r');
+						// Whether a break precedes the lookahead is the grammar's notion — did any
+						// trivia skipped to reach it bear a breaking kind — not a byte scan here.
+						let line_break = fork.lookahead_breaking();
 						if table.assertion_holds(t, next, line_break) {
 							fork.stack = pop_frame(gss, fork.stack);
 						} else {
@@ -1166,19 +1194,18 @@ where
 						.pratt_spec(rule)
 						.expect("pratt frame names a pratt rule");
 					let mode = fork.mode();
-					let (tok, start, _) = look!(mode);
+					let (tok, _, _) = look!(mode);
 					let candidates_all = spec.led_candidates(tok, min_bp);
-					// A `[no LineTerminator here]` postfix led (ASI rule 3) is dropped when a line
-					// terminator precedes the trigger, so e.g. `a⏎++b` ends the climb at `a` and
-					// `++b` becomes a prefix increment. Only scan the trivia when such a led is in play.
+					// A break-restricted postfix led is dropped when a break precedes the trigger,
+					// so e.g. `a⏎++b` ends the climb at `a` and `++b` becomes a prefix increment.
+					// The break is the grammar's notion (a breaking trivia kind in the gap), and is
+					// only consulted when such a led is in play.
 					let drop_restricted = (candidates_all.iter().any(|o| o.restricted)
 						|| spec
 							.led
 							.iter()
 							.any(|o| o.terminal == tok && o.left_bp < min_bp && o.restricted))
-						&& bytes[fork.pos..start]
-							.iter()
-							.any(|&b| b == b'\n' || b == b'\r');
+						&& fork.lookahead_breaking();
 					let candidates: Vec<PrattLed> = candidates_all
 						.into_iter()
 						.filter(|o| !(drop_restricted && o.restricted))
@@ -1494,6 +1521,7 @@ where
 		pos: 0,
 		pending: None,
 		look_mode: None,
+		look_breaking: false,
 		modes: Vec::new(),
 		stack: push_frame(&mut gss, ROOT, Frame::Sym(Symbol::NonTerminal(start))),
 		markers_open: 0,
