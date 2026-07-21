@@ -107,6 +107,53 @@ fn arrow_language() -> Language {
 	.expect("the arrow grammar is well-formed (though not LL(1))")
 }
 
+/// The greedy-optional shape, stripped of any one language: a `;` is *both* a statement
+/// terminator and a standalone (empty) statement, so at every `;` a `word` statement's
+/// `opt(;)` conflicts with starting a fresh empty statement. That conflict is `[[Semi], []]`
+/// with `Semi ∈ FOLLOW`, the exact shape the driver's greedy-optional prune fires on:
+///
+/// ```text
+/// doc        = stmt*
+/// stmt       = word_stmt | empty_stmt
+/// word_stmt  = Word opt(Semi)
+/// empty_stmt = Semi
+/// ```
+///
+/// Without the prune, each `;` forks (terminator vs. empty statement) and the empty reading
+/// survives to EOF under the byte lockstep, so `w;w;…w;` is super-linear. The prune keeps the
+/// priority-0 winner (`;` as a terminator) and makes it linear — see `tests/greedy_opt.rs`,
+/// which both pins that winner and guards the cliff by parsing a large input.
+fn greedy_opt() -> Language {
+	Grammar::build((), |language| {
+		fn word() -> Terminal {
+			terminal("Word", || named_regex("Word", "[a-z]+"))
+		}
+		fn semi() -> Terminal {
+			terminal("Semi", || named_token("Semi", ";"))
+		}
+		fn term() -> Rule {
+			rule("term", |_me| opt(&semi()))
+		}
+		fn word_stmt() -> Rule {
+			rule("word_stmt", |_me| seq((&word(), &term())))
+		}
+		fn empty_stmt() -> Rule {
+			rule("empty_stmt", |_me| seq((&semi(),)))
+		}
+		fn stmt() -> Rule {
+			rule("stmt", |_me| alt((&word_stmt(), &empty_stmt())))
+		}
+		fn doc() -> Rule {
+			rule("doc", |_me| repeat(&stmt()))
+		}
+		language
+			.name("greedy_opt")
+			.root(doc())
+			.trivia(vec![whitespace()])
+	})
+	.expect("the greedy-opt grammar is well-formed")
+}
+
 /// A minimal `item*` grammar, generated per direction and per whether line breaks are a
 /// breaking trivia kind, so the four combinations can be compared on identical input. A
 /// non-breaking variant lumps breaks into one whitespace kind; a breaking variant splits them
@@ -763,6 +810,7 @@ fn main() {
 		(unicode_breaks(), "unicode_breaks"),
 		(nullable(), "nullable"),
 		(pratt_trailing(), "pratt_trailing"),
+		(greedy_opt(), "greedy_opt"),
 		// Slice 1 — the previously untested engine machinery, each as a guarded/plain pair.
 		(break_guard(true), "break_guard_guarded"),
 		(break_guard(false), "break_guard_plain"),

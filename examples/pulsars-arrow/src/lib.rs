@@ -89,6 +89,12 @@ pub mod pratt_trailing {
 	include!(concat!(env!("OUT_DIR"), "/pratt_trailing.rs"));
 }
 
+/// The greedy-optional shape (`;` as terminator vs. empty statement) the fork-pruning
+/// heuristic fires on — see `tests/greedy_opt.rs`.
+pub mod greedy_opt {
+	include!(concat!(env!("OUT_DIR"), "/greedy_opt.rs"));
+}
+
 /// A plain zero-width break guard (`no_line_terminator`), with and without it — see
 /// `tests/break_guard.rs`.
 pub mod break_guard {
