@@ -400,6 +400,22 @@ fn token_mode_impl(
 	let compressed_len = dfa.compressed.len();
 	let decompressed_len = dfa.decompressed_len;
 
+	// A mode with no terminals (every terminal lives in other modes) has no pattern ids, so the
+	// body is just the fallthrough — emit it directly rather than a single-arm `match`.
+	let to_kind_body = if to_kind_arms.is_empty() {
+		quote! {
+			let _ = value;
+			::core::unreachable!("unknown DFA pattern id")
+		}
+	} else {
+		quote! {
+			match value {
+				#(#to_kind_arms,)*
+				_ => ::core::unreachable!("unknown DFA pattern id"),
+			}
+		}
+	};
+
 	quote! {
 		pub struct #mode_ident;
 
@@ -433,10 +449,7 @@ fn token_mode_impl(
 			}
 
 			fn to_kind(value: u32) -> <Self::Language as ::pulsars_syntax::Language>::TokenKind {
-				match value {
-					#(#to_kind_arms,)*
-					_ => ::core::unreachable!("unknown DFA pattern id"),
-				}
+				#to_kind_body
 			}
 		}
 	}
