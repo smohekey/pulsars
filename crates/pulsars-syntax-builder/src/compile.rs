@@ -364,7 +364,7 @@ impl Compiler {
 					form: LedForm::Slice { close: term(close) },
 					guard: None,
 				}),
-				OperatorPosition::Cast { left_bp, rule } => led.push(PrattLed {
+				OperatorPosition::TailRule { left_bp, rule } => led.push(PrattLed {
 					terminal,
 					left_bp: *left_bp,
 					right_bp: 0,

@@ -187,7 +187,7 @@ fn operator_position_terminals(operator_position: &OperatorPosition) -> Vec<&Ter
 		OperatorPosition::Member { name, .. } => vec![name],
 		OperatorPosition::InfixSeq { tail, .. } => tail.iter().collect(),
 		// A cast's tail is a rule, not a terminal — collected via `operator_position_rules`.
-		OperatorPosition::Cast { .. } => Vec::new(),
+		OperatorPosition::TailRule { .. } => Vec::new(),
 	}
 }
 
@@ -196,7 +196,7 @@ fn operator_position_terminals(operator_position: &OperatorPosition) -> Vec<&Ter
 /// productions.
 fn operator_position_rules(operator_position: &OperatorPosition) -> Vec<&Rule> {
 	match operator_position {
-		OperatorPosition::Cast { rule, .. } => vec![rule],
+		OperatorPosition::TailRule { rule, .. } => vec![rule],
 		OperatorPosition::Ternary { mid, .. } => vec![mid],
 		_ => Vec::new(),
 	}

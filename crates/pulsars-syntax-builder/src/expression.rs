@@ -118,11 +118,11 @@ pub enum OperatorPosition {
 	},
 	/// `lhs [ inner ]`.
 	Index { left_bp: u8, close: Terminal },
-	/// `lhs [ inner? ]` — optional inner (TS `T[]` array / `T[K]` indexed access).
+	/// `lhs op [ inner? ]` — like `Index`, but the inner expression is optional.
 	Slice { left_bp: u8, close: Terminal },
 	/// `lhs op <rule>` — the tail is a whole rule, not a sub-expression (TS `expr as
 	/// Type` / `expr satisfies Type`).
-	Cast { left_bp: u8, rule: Rule },
+	TailRule { left_bp: u8, rule: Rule },
 	/// `lhs ( a , b , … )`.
 	Call {
 		left_bp: u8,
@@ -355,7 +355,7 @@ pub fn tail_led(
 	PrattOperator {
 		terminal: op.clone(),
 		node: node.clone(),
-		operator_position: OperatorPosition::Cast {
+		operator_position: OperatorPosition::TailRule {
 			left_bp,
 			rule: tail_rule.clone(),
 		},
