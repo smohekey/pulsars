@@ -1,8 +1,8 @@
 use std::rc::Rc;
 
 use crate::{
-	Cache, Event, Language, Node, ParseDriver, ParseTable, Source, Syntax, SyntaxKind, SyntaxTree,
-	Token, TokenKind, TokenReader,
+	Cache, Event, Language, Node, Source, Syntax, SyntaxKind, SyntaxTree, Token, TokenKind,
+	TokenReader, TriviaPolicy,
 };
 
 /// Lookahead id meaning "end of input" (matches the table's EOF sentinel).
@@ -94,28 +94,27 @@ impl Drop for EventLog {
 	}
 }
 
-/// A [`ParseDriver`] that lexes on demand and builds an interned green tree in
+/// Lexes on demand and builds an interned green tree in
 /// one pass.
 ///
 /// Lexing is *lazy*: the next significant token (with its leading trivia) is
 /// produced only when the parser peeks or advances, so the lexer can run in the
 /// mode the parser is currently in (modes layer on top of this). Trivia attaches
 /// as leading to the following token.
-struct LexDriver<'src, 't, L, FromKind, ToKind>
+struct LexDriver<'src, L, FromKind, ToKind>
 where
 	L: Language,
 	FromKind: Fn(L::TokenKind) -> usize,
 	ToKind: Fn(usize) -> L::SyntaxKind,
 {
-	table: &'t ParseTable,
 	reader: TokenReader<'src, L>,
-	/// Raw source bytes, for scanning leading trivia when evaluating
-	/// `[no LineTerminator here]` assertions.
-	src: &'src [u8],
 	cache: Cache<L>,
+	/// How trivia at a node boundary is divided between the closing node and the next.
+	trivia_policy: TriviaPolicy,
 	token_id: FromKind,
 	rule_kind: ToKind,
 	children: Vec<Node<L>>,
+	/// Open nodes: where their children start, and their kind.
 	nodes: Vec<(usize, L::SyntaxKind)>,
 	diagnostics: Vec<Diagnostic>,
 	offset: usize,
@@ -130,25 +129,33 @@ where
 	pending_start: usize,
 	/// The lexer mode the pending token was lexed in.
 	pending_mode: usize,
+	/// Where a diagnostic replayed now should point. Tracks `offset` for ordinary
+	/// placement, but boundary trivia does not move it: a close placing trailing trivia
+	/// must not shift a diagnostic that follows it in the event stream onto later bytes —
+	/// or, across a line break, onto the next line.
+	diagnostic_offset: usize,
+	/// Whether the run at the current boundary has already been divided by a close, so
+	/// ancestors closing at the same point leave the remainder alone. Cleared once a
+	/// significant token moves past the boundary.
+	boundary_divided: bool,
 }
 
-impl<'src, 't, L, FromKind, ToKind> LexDriver<'src, 't, L, FromKind, ToKind>
+impl<'src, L, FromKind, ToKind> LexDriver<'src, L, FromKind, ToKind>
 where
 	L: Language,
 	FromKind: Fn(L::TokenKind) -> usize,
 	ToKind: Fn(usize) -> L::SyntaxKind,
 {
 	fn new(
-		table: &'t ParseTable,
 		source: &'src Source<'src>,
+		trivia_policy: TriviaPolicy,
 		token_id: FromKind,
 		rule_kind: ToKind,
 	) -> Self {
 		Self {
-			table,
 			reader: TokenReader::new(source),
-			src: source.value(),
 			cache: Cache::new(),
+			trivia_policy,
 			token_id,
 			rule_kind,
 			children: Vec::new(),
@@ -160,6 +167,8 @@ where
 			lexed: false,
 			pending_start: 0,
 			pending_mode: 0,
+			diagnostic_offset: 0,
+			boundary_divided: false,
 		}
 	}
 
@@ -181,7 +190,7 @@ where
 			let next = self.reader.next_in_mode(mode, &mut self.cache);
 			match next {
 				Ok(Some(token)) => {
-					if self.table.is_trivia((self.token_id)(token.kind())) {
+					if token.kind().is_trivia() {
 						trivia.push(token);
 					} else {
 						break Some(token);
@@ -199,6 +208,7 @@ where
 
 	fn place(&mut self, token: Token<L>) {
 		self.offset += token.len();
+		self.diagnostic_offset = self.offset;
 		self.children.push(token.into());
 	}
 
@@ -254,7 +264,7 @@ where
 	}
 }
 
-impl<L, FromKind, ToKind> ParseDriver for LexDriver<'_, '_, L, FromKind, ToKind>
+impl<L, FromKind, ToKind> LexDriver<'_, L, FromKind, ToKind>
 where
 	L: Language,
 	FromKind: Fn(L::TokenKind) -> usize,
@@ -266,20 +276,6 @@ where
 			Some(token) => (self.token_id)(token.kind()),
 			None => EOF,
 		}
-	}
-
-	fn newline_before(&mut self, mode: usize) -> bool {
-		self.ensure_lexed(mode);
-		// Leading trivia occupies `[pending_start, pending_start + Σ lens)`.
-		let end = self.pending_start + self.leading.iter().map(Token::len).sum::<usize>();
-		let slice = &self.src[self.pending_start..end];
-		// ECMAScript LineTerminators (§12.3): LF, CR, and the LINE/PARAGRAPH SEPARATORs
-		// U+2028 (E2 80 A8) / U+2029 (E2 80 A9). The latter are whitespace trivia, so they
-		// must also count as line breaks for `[no LineTerminator here]` (ASI).
-		slice.iter().any(|&b| b == b'\n' || b == b'\r')
-			|| slice
-				.windows(3)
-				.any(|w| w == [0xE2, 0x80, 0xA8] || w == [0xE2, 0x80, 0xA9])
 	}
 
 	fn open(&mut self, rule: usize) {
@@ -310,6 +306,7 @@ where
 		// peek, in whatever mode the parser has moved into by then.
 		self.place_pending();
 		self.lexed = false;
+		self.boundary_divided = false;
 	}
 
 	fn advance_as(&mut self, terminal: usize) {
@@ -329,16 +326,91 @@ where
 		self.advance();
 	}
 
-	fn close(&mut self) {
+	/// `next_mode` is the mode of the upcoming `Advance`, which the replay knows from the
+	/// event stream. The run at this boundary has to be lexed the way the parser will
+	/// actually read it — trivia can be mode-specific (`Terminal::in_modes`), so lexing it
+	/// in the *previous* token's mode can classify it as significant, or consume bytes the
+	/// parser recorded differently.
+	fn close(&mut self, next_mode: usize) {
+		// A node that closes without having spanned any source — a nullable rule whose
+		// alternative was absent — has nothing for trivia to *trail*. Handing it the run
+		// would give an absent construct a non-zero width and put the leading trivia of the
+		// following token inside it, so the run stays with what comes next.
+		//
+		// The question is asked of the children it is about to enclose, not of `self.offset`:
+		// a Pratt product opens *retroactively* at a checkpoint before its operand, so its
+		// open replays at the offset where it closes and any offset comparison reads it as
+		// empty. The width of what it encloses is the same question without the proxy.
+		let spans_source = self
+			.nodes
+			.last()
+			.is_some_and(|&(start, _)| self.children[start..].iter().any(|child| child.width() > 0));
+		if spans_source {
+			self.place_trailing_trivia(next_mode);
+		}
 		let (start, kind) = self.nodes.pop().expect("close without a matching open");
 		let len = self.children.len();
 		let syntax = self.cache.syntax(kind, &mut self.children, start..len);
 		self.children.push(syntax.into());
 	}
 
+	/// Place the share of the pending trivia that belongs to the node about to close.
+	///
+	/// Runs before every `close`, the only point where "preceding node" and "following
+	/// node" are both determined.
+	fn place_trailing_trivia(&mut self, next_mode: usize) {
+		if self.boundary_divided {
+			// A nested close already divided this run. It left the remainder for the *next* node
+			// deliberately, and an ancestor closing at the same point must not drain it — that put
+			// the indentation after a break inside the outer node instead of leading the sibling.
+			return;
+		}
+		let trailing = matches!(self.trivia_policy, TriviaPolicy::Trailing);
+
+		let before = self.diagnostic_offset;
+		// The run is only known once the next significant token has been lexed, and it must
+		// be lexed in the mode that token will use.
+		self.ensure_lexed(next_mode);
+
+		// A breaking token divides the run wherever it falls: everything up to and including it
+		// trails the closing node, and the remainder leads the following one. The break is the
+		// grammar's — a trivia kind tagged `breaking` — so no byte of the token is inspected, and
+		// no token is ever split (a break arrives as its own token). With no breaking token, the
+		// whole run goes whichever way the direction says.
+		let break_at = self
+			.leading
+			.iter()
+			.position(|token| token.kind().is_breaking());
+
+		match break_at {
+			Some(at) => {
+				for token in self.leading.drain(..=at).collect::<Vec<_>>() {
+					self.place(token);
+				}
+			}
+			None if trailing => {
+				for token in std::mem::take(&mut self.leading) {
+					self.place(token);
+				}
+			}
+			None => {}
+		}
+
+		self.boundary_divided = true;
+		// Trivia moved into the closing node is tree structure, not parser progress.
+		self.diagnostic_offset = before;
+
+		// The placed trivia is now in the tree, so the pending run starts after it. Without
+		// this, a `peek` in a different mode rewinds to `pending_start` and re-lexes what
+		// was just placed, emitting it twice — a rule closing immediately before a token
+		// from another mode turned `a ;` into `a  ;`. Re-lexing the *remainder* in the new
+		// mode is correct and still wanted; re-lexing the placed part is not.
+		self.pending_start = self.offset;
+	}
+
 	fn error(&mut self, message: &str) {
 		self.diagnostics.push(Diagnostic {
-			offset: self.offset,
+			offset: self.diagnostic_offset,
 			message: message.to_owned(),
 		});
 	}
@@ -351,8 +423,8 @@ where
 /// token lexes identically), and `OpenAt(at, _)`'s event index is mapped to the children
 /// checkpoint captured just before that event.
 pub(crate) fn replay<L, FromKind, ToKind>(
-	table: &ParseTable,
 	source: &Source,
+	trivia_policy: TriviaPolicy,
 	events: &[Event],
 	token_id: FromKind,
 	rule_kind: ToKind,
@@ -362,7 +434,7 @@ where
 	FromKind: Fn(L::TokenKind) -> usize,
 	ToKind: Fn(usize) -> L::SyntaxKind,
 {
-	let mut driver = LexDriver::new(table, source, token_id, rule_kind);
+	let mut driver = LexDriver::new(source, trivia_policy, token_id, rule_kind);
 	// `child_cp[i]` is the children checkpoint just before event `i` is played, so an
 	// `OpenAt(at, _)` (whose `at` is an event index) resolves to `child_cp[at]`.
 	let mut child_cp: Vec<usize> = Vec::with_capacity(events.len());
@@ -371,7 +443,25 @@ where
 	// climbs left-associatively), and `MarkerEnd` pops. The marker-relative alternative to
 	// `OpenAt`'s absolute event index (see `Event::Marker`).
 	let mut markers: Vec<usize> = Vec::new();
-	for event in events {
+
+	// The mode of the next `Advance` at or after each event — the mode the trivia run at a
+	// close will actually be read in, since trivia can be mode-specific. Computed once in a
+	// reverse pass: rescanning the suffix at every close is quadratic in the number of
+	// consecutive closes, which is exactly what a deeply nested tree unwinding at EOF is.
+	// Past the last token there is no run left to divide, so mode 0 will do.
+	let next_modes: Vec<usize> = {
+		let mut modes = vec![0usize; events.len()];
+		let mut current = 0usize;
+		for (index, event) in events.iter().enumerate().rev() {
+			if let Event::Advance { mode, .. } = event {
+				current = *mode;
+			}
+			modes[index] = current;
+		}
+		modes
+	};
+
+	for (index, event) in events.iter().enumerate() {
 		child_cp.push(driver.checkpoint());
 		match event {
 			Event::Open(rule) => driver.open(*rule),
@@ -385,7 +475,7 @@ where
 				markers.pop().expect("MarkerEnd without an open Marker");
 			}
 			Event::OpenError => driver.open_error(),
-			Event::Close => driver.close(),
+			Event::Close => driver.close(next_modes[index]),
 			Event::Advance { mode, rekind } => {
 				driver.peek(*mode);
 				match rekind {

@@ -24,8 +24,8 @@ use regex_automata::{dfa::Automaton, Anchored, Input};
 use crate::{
 	builder::EventLog,
 	gss::{Gss, NodeId, ROOT},
-	Event, Language, LedForm, Node, ParseTable, PrattAtom, PrattLed, Source, Symbol, SyntaxTree,
-	TokenKind,
+	Event, Language, LedForm, Node, ParseTable, PrattAtom, PrattLed, Predicate, Source, Symbol,
+	SyntaxTree, TokenKind,
 };
 
 /// Lookahead id meaning "end of input" (matches the table's EOF sentinel).
@@ -70,8 +70,20 @@ pub(crate) enum LexStep {
 	/// fork parks here until the lockstep scheduler reveals it.
 	Need(usize),
 	/// A token finalized: its terminal `id`, the byte it `start`ed at (after any leading trivia),
-	/// and the offset just past it (`end`). The lexer has reset to lex the next token at `end`.
-	Token { id: usize, start: usize, end: usize },
+	/// the offset just past it (`end`), and whether the kind is `trivia`. The lexer has reset to
+	/// lex the next token at `end`.
+	///
+	/// `trivia` is decided here, from [`TokenKind::is_trivia`], because this is where the kind is
+	/// known — the id alone cannot answer it without a second source of truth to disagree with.
+	/// `breaking` ([`TokenKind::is_breaking`]) is decided here for the same reason: it is the
+	/// grammar's notion of a break, consulted by the zero-width break guards.
+	Token {
+		id: usize,
+		start: usize,
+		end: usize,
+		trivia: bool,
+		breaking: bool,
+	},
 }
 
 impl<L: Language> ByteLexer<L> {
@@ -128,6 +140,8 @@ impl<L: Language> ByteLexer<L> {
 						id: EOF,
 						start: bytes.len(),
 						end: bytes.len(),
+						trivia: false,
+						breaking: false,
 					};
 				}
 				return self.finalize(bytes, token_id);
@@ -172,29 +186,43 @@ impl<L: Language> ByteLexer<L> {
 	where
 		FromKind: Fn(L::TokenKind) -> usize,
 	{
-		// A start-anchored kind (e.g. the `#!` hashbang, §12.5) is only a token at byte offset 0;
-		// at any other start it is not a match (so ` #!` / `//c⏎#!` are not hashbangs).
+		// A start-anchored kind is only a token at byte offset 0; at any other start it is not a
+		// match, since leading trivia (a space or comment) advances the offset past 0.
 		let matched = match self.last_match {
 			Some((pattern, end)) if end > self.token_start => {
 				let kind = <L::TokenKind as TokenKind>::mode_to_kind(self.mode, pattern);
-				(!kind.is_start_anchored() || self.token_start == 0).then_some((token_id(kind), end))
+				(!kind.is_start_anchored() || self.token_start == 0).then_some((
+					token_id(kind),
+					end,
+					kind.is_trivia(),
+					kind.is_breaking(),
+				))
 			}
 			_ => None,
 		};
-		let (id, end) = match matched {
+		let (id, end, trivia, breaking) = match matched {
 			Some(hit) => hit,
 			// No terminal matched at the start: emit a 1-char error token so lexing stays lossless.
+			// An error token is never trivia — it must reach the parser to be reported.
 			None => {
 				let len = utf8_char_len(bytes[self.token_start]).min(bytes.len() - self.token_start);
 				(
 					token_id(<L::TokenKind as TokenKind>::error()),
 					self.token_start + len.max(1),
+					false,
+					false,
 				)
 			}
 		};
 		let start = self.token_start;
 		self.restart(bytes, end);
-		LexStep::Token { id, start, end }
+		LexStep::Token {
+			id,
+			start,
+			end,
+			trivia,
+			breaking,
+		}
 	}
 }
 
@@ -215,12 +243,7 @@ fn utf8_char_len(lead: u8) -> usize {
 /// revealed), returning the significant-token id stream — for diffing the byte-stepped DFA
 /// against the token-at-a-time [`TokenReader`](crate::TokenReader).
 #[doc(hidden)]
-pub fn token_ids<L, FromKind>(
-	table: &ParseTable,
-	source: &str,
-	mode: usize,
-	token_id: FromKind,
-) -> Vec<usize>
+pub fn token_ids<L, FromKind>(source: &str, mode: usize, token_id: FromKind) -> Vec<usize>
 where
 	L: Language,
 	FromKind: Fn(L::TokenKind) -> usize,
@@ -230,11 +253,11 @@ where
 	let mut ids = Vec::new();
 	loop {
 		match lexer.step(bytes, bytes.len(), &token_id) {
-			LexStep::Token { id, .. } => {
+			LexStep::Token { id, trivia, .. } => {
 				if id == EOF {
 					return ids;
 				}
-				if !table.is_trivia(id) {
+				if !trivia {
 					ids.push(id);
 				}
 			}
@@ -296,7 +319,7 @@ enum Frame {
 	},
 	/// An *optional*-inner index `[ inner? ]` (TS `T[]` vs `T[K]`): peek after the `[` (now the
 	/// current token) and push the inner expression only if `close` doesn't follow immediately.
-	SliceTail {
+	OptionalIndexTail {
 		rule: usize,
 		close: usize,
 	},
@@ -428,6 +451,62 @@ impl Drop for Rank {
 	}
 }
 
+/// The lexer-mode stack — one entry per open rule, top is the current mode.
+///
+/// Persistent and **O(1) to clone**, for the same reason as [`Rank`]: a node conses onto its
+/// parent (`Rc`), so a fork — and every shared-call continuation ([`CallerCont`]) that snapshots the
+/// mode stack — shares its common prefix structurally instead of deep-copying a `Vec<usize>`. That
+/// snapshot is the reason the shape matters: a right-recursive rule (`inner*` normalizes to
+/// `S = inner S | ε`) is *n* frames deep at the fold point, and a continuation is recorded per call,
+/// so the old `Vec` clone made mode-stack copying alone `O(n²)` on a flat list of length n.
+#[derive(Clone, Default)]
+struct ModeStack {
+	head: Option<Rc<ModeNode>>,
+}
+
+struct ModeNode {
+	mode: usize,
+	parent: Option<Rc<ModeNode>>,
+}
+
+impl ModeStack {
+	/// The current mode (top of the stack), or 0 when empty.
+	fn top(&self) -> usize {
+		self.head.as_ref().map_or(0, |n| n.mode)
+	}
+
+	/// Push a mode (O(1)).
+	fn push(&mut self, mode: usize) {
+		self.head = Some(Rc::new(ModeNode {
+			mode,
+			parent: self.head.take(),
+		}));
+	}
+
+	/// Pop the top mode (O(1)); a no-op when empty. Dropping the popped node touches only itself —
+	/// its parent stays alive through the new head — so no chain unwinds here.
+	fn pop(&mut self) {
+		if let Some(rc) = self.head.take() {
+			self.head = rc.parent.clone();
+		}
+	}
+}
+
+impl Drop for ModeStack {
+	/// Unlink iteratively (mirrors [`Rank`] / `EventLog`): a right-recursive parse makes the stack
+	/// thousands deep, and the recursive `Rc<ModeNode>` drop would recurse one frame per element and
+	/// overflow. Walk down, freeing each solely-owned node, stopping at the first still shared.
+	fn drop(&mut self) {
+		let mut node = self.head.take();
+		while let Some(rc) = node {
+			match Rc::try_unwrap(rc) {
+				Ok(mut inner) => node = inner.parent.take(),
+				Err(_) => break,
+			}
+		}
+	}
+}
+
 /// One reading. **Plain and `Clone`** — forking is literally `fork.clone()`, which an async
 /// future could never be. It carries its own byte lexer (with DFA state), parse stack, the
 /// committed parser position, the next significant token (peeked, not yet consumed), and the
@@ -435,16 +514,22 @@ impl Drop for Rank {
 struct Fork<L: Language> {
 	lexer: ByteLexer<L>,
 	pos: usize,
-	/// The peeked lookahead: `(token id, start, end, the mode it was lexed in)`. Mode-tagged
-	/// because the same position lexes differently per mode, so a peek in a new mode invalidates it.
-	pending: Option<(usize, usize, usize, usize)>,
+	/// The peeked lookahead: `(token id, start, end, the mode it was lexed in, whether any trivia
+	/// skipped to reach it was breaking)`. Mode-tagged because the same position lexes differently
+	/// per mode, so a peek in a new mode invalidates it.
+	pending: Option<(usize, usize, usize, usize, bool)>,
 	/// The mode the lexer is *currently* lexing the lookahead in (so a resume-after-park
 	/// continues rather than restarting). `None` once the lookahead is found.
 	look_mode: Option<usize>,
+	/// Whether any trivia skipped so far while lexing the current lookahead was breaking — the
+	/// grammar's notion of a break in the gap. Accumulated across park/resume (a run can be
+	/// revealed in pieces), so it lives on the fork rather than in `lookahead`'s loop. Frozen into
+	/// `pending` once the lookahead is found, and reset when a fresh lookahead starts.
+	look_breaking: bool,
 	/// The lexer-mode stack — one entry per open rule, top is the current mode. The byte model's
 	/// payoff: this rides *inside* the cloneable fork, so each reading lexes in its own mode with
-	/// no shared cursor.
-	modes: Vec<usize>,
+	/// no shared cursor. A persistent cons-list ([`ModeStack`]) so the per-call snapshot is O(1).
+	modes: ModeStack,
 	/// Top of this fork's parse stack in the shared GSS — a `NodeId`, so cloning a fork (to fork)
 	/// is O(1), and two forks with identical stacks share this node (the merge point).
 	stack: NodeId,
@@ -458,11 +543,11 @@ struct Fork<L: Language> {
 	/// The byte this fork is waiting for (set when it parks).
 	parked_at: usize,
 	/// This reading's **priority path**: the fork-branch indices taken to reach it (branch 0 is
-	/// highest priority at each split — declaration before expression-statement, tightest-binding
+	/// highest priority at each split — the earlier-declared alternative first, tightest-binding
 	/// led first, prefix before atom). A lexicographically smaller path is higher priority, so
 	/// scheduling forks smallest-path-first makes the dedup keep — and the first `Accept` return —
-	/// the highest-priority complete reading. Validated against Babel's AST: priority ordering
-	/// conforms strictly better than FIFO order (it is *not* about agreeing with `fork_parse`).
+	/// the highest-priority complete reading: the ordering a grammar's alternative and
+	/// binding-power declarations imply, which conforms strictly better than FIFO order.
 	rank: Rank,
 }
 
@@ -473,6 +558,7 @@ impl<L: Language> Clone for Fork<L> {
 			pos: self.pos,
 			pending: self.pending,
 			look_mode: self.look_mode,
+			look_breaking: self.look_breaking,
 			modes: self.modes.clone(),
 			stack: self.stack,
 			markers_open: self.markers_open,
@@ -529,24 +615,40 @@ enum Step<L: Language> {
 /// the stack below the call is the GSS parent; this holds the rest of the per-fork state.
 struct CallerCont {
 	events: EventLog,
-	modes: Vec<usize>,
+	modes: ModeStack,
 	markers_open: usize,
 	rank: Rank,
 }
 
 /// A completed parse of a shared callee, kept so a *late* caller (one that arrives after the body
-/// finished) still receives the result. `ev_delta`/`rk_delta` are the body's contribution past the
-/// first caller's prefix (`call_base`), grafted onto each caller's own prefix.
+/// finished) still receives the result. The body's contribution past the first caller's prefix
+/// (`call_base`) is held **lazily** — the full event log and rank at close, plus the base to
+/// measure the delta against — and materialized (`delta_since` / `suffix_from`) only when a late
+/// caller actually consumes it. Late callers are rare, so recording a completion stays O(1);
+/// eagerly copying the delta on every pop was O(depth) per pop, i.e. O(n²) on a right-recursive
+/// (list) rule, whose n-deep unwind grafts a linearly-growing suffix at each level.
 struct Completion {
 	end_pos: usize,
-	ev_delta: Vec<Event>,
-	rk_delta: Vec<u32>,
+	events: EventLog,
+	ev_base: EventLog,
+	rank: Rank,
+	rk_base: usize,
+}
+
+impl Completion {
+	/// Materialize the body delta (events/rank past the first caller's base) for a late caller.
+	fn deltas(&self) -> (Vec<Event>, Vec<u32>) {
+		(
+			self.events.delta_since(&self.ev_base),
+			self.rank.suffix_from(self.rk_base),
+		)
+	}
 }
 
 impl<L: Language> Fork<L> {
 	/// The current lexer mode (top of the mode stack).
 	fn mode(&self) -> usize {
-		self.modes.last().copied().unwrap_or(0)
+		self.modes.top()
 	}
 
 	/// Peek the next significant token at the committed position, lexed in `needed` mode. Drives
@@ -558,30 +660,38 @@ impl<L: Language> Fork<L> {
 		bytes: &[u8],
 		frontier: usize,
 		token_id: &FromKind,
-		table: &ParseTable,
 	) -> Result<(usize, usize, usize), usize>
 	where
 		FromKind: Fn(L::TokenKind) -> usize,
 	{
-		if let Some((id, start, end, m)) = self.pending
+		if let Some((id, start, end, m, _)) = self.pending
 			&& m == needed
 		{
 			return Ok((id, start, end));
 		}
 		// (Re)lex in `needed` unless the lexer is already mid-lexing this lookahead in that mode.
+		// A re-lex re-scans the trivia gap from `self.pos`, so the break accumulation restarts.
 		if self.pending.is_some() || self.look_mode != Some(needed) {
 			self.lexer.reset_to(bytes, self.pos, needed);
 			self.pending = None;
 			self.look_mode = Some(needed);
+			self.look_breaking = false;
 		}
 		loop {
 			match self.lexer.step(bytes, frontier, token_id) {
 				LexStep::Need(p) => return Err(p),
-				LexStep::Token { id, start, end } => {
-					if id != EOF && table.is_trivia(id) {
+				LexStep::Token {
+					id,
+					start,
+					end,
+					trivia,
+					breaking,
+				} => {
+					if id != EOF && trivia {
+						self.look_breaking |= breaking;
 						continue;
 					}
-					self.pending = Some((id, start, end, needed));
+					self.pending = Some((id, start, end, needed, self.look_breaking));
 					self.look_mode = None;
 					return Ok((id, start, end));
 				}
@@ -589,18 +699,24 @@ impl<L: Language> Fork<L> {
 		}
 	}
 
-	/// Peek the significant token starting at byte `at` (in `mode`), *without* disturbing this
-	/// fork's own lookahead state — for a two-token assertion that must see the token after the
-	/// current one. Uses a scratch lexer; `Err(pos)` means it needs the byte at `pos` (park).
+	/// Whether any trivia skipped to reach the current lookahead was breaking — the grammar's
+	/// notion of a break in the gap before it. Valid after a [`lookahead`](Self::lookahead) at the
+	/// committed position; the zero-width break guards consult it in place of a byte scan.
+	fn lookahead_breaking(&self) -> bool {
+		self.pending.is_some_and(|(.., breaking)| breaking)
+	}
+
+	/// Peek the significant token (its id and end offset) starting at byte `at` in `mode`,
+	/// *without* disturbing this fork's own lookahead state — for a multi-token lookahead
+	/// predicate. Uses a scratch lexer; `Err(pos)` means it needs the byte at `pos` (park).
 	fn peek_after<FromKind>(
 		&self,
 		at: usize,
 		bytes: &[u8],
 		frontier: usize,
 		token_id: &FromKind,
-		table: &ParseTable,
 		mode: usize,
-	) -> Result<usize, usize>
+	) -> Result<(usize, usize), usize>
 	where
 		FromKind: Fn(L::TokenKind) -> usize,
 	{
@@ -608,14 +724,95 @@ impl<L: Language> Fork<L> {
 		loop {
 			match lexer.step(bytes, frontier, token_id) {
 				LexStep::Need(p) => return Err(p),
-				LexStep::Token { id, .. } => {
-					if id != EOF && table.is_trivia(id) {
+				LexStep::Token {
+					id, end, trivia, ..
+				} => {
+					if id != EOF && trivia {
 						continue;
 					}
-					return Ok(id);
+					return Ok((id, end));
 				}
 			}
 		}
+	}
+
+	/// The id of the significant token `offset` positions ahead (0 is the current lookahead),
+	/// for a lookahead predicate. Chains [`peek_after`](Self::peek_after) from each token's end;
+	/// once EOF is reached it stays EOF. `Err(pos)` parks on the byte at `pos`.
+	fn token_at<FromKind>(
+		&mut self,
+		offset: usize,
+		bytes: &[u8],
+		frontier: usize,
+		token_id: &FromKind,
+		mode: usize,
+	) -> Result<usize, usize>
+	where
+		FromKind: Fn(L::TokenKind) -> usize,
+	{
+		let (mut id, _, mut at) = self.lookahead(mode, bytes, frontier, token_id)?;
+		for _ in 0..offset {
+			if id == EOF {
+				break;
+			}
+			let (next_id, next_end) = self.peek_after(at, bytes, frontier, token_id, mode)?;
+			id = next_id;
+			at = next_end;
+		}
+		Ok(id)
+	}
+
+	/// Evaluate a zero-width guard `predicate` against the lookahead. `Ok(true)` / `Ok(false)`
+	/// is whether the reading survives; `Err(pos)` parks on the byte at `pos`. `Any` / `All`
+	/// short-circuit, so a deeper lookahead is only lexed when a member actually needs it.
+	fn eval_predicate<FromKind>(
+		&mut self,
+		predicate: &Predicate,
+		bytes: &[u8],
+		frontier: usize,
+		token_id: &FromKind,
+		mode: usize,
+	) -> Result<bool, usize>
+	where
+		FromKind: Fn(L::TokenKind) -> usize,
+	{
+		Ok(match predicate {
+			Predicate::Break => {
+				// A break in the gap before the lookahead — the grammar's notion, accumulated as
+				// the lookahead skipped trivia. Ensure it is lexed, then read the flag.
+				self.lookahead(mode, bytes, frontier, token_id)?;
+				self.lookahead_breaking()
+			}
+			Predicate::Adjacent => {
+				let (_, start, _) = self.lookahead(mode, bytes, frontier, token_id)?;
+				start == self.pos
+			}
+			Predicate::TokenIn { offset, set } => {
+				let tok = self.token_at(*offset, bytes, frontier, token_id, mode)?;
+				set.binary_search(&tok).is_ok()
+			}
+			Predicate::Not(inner) => !self.eval_predicate(inner, bytes, frontier, token_id, mode)?,
+			Predicate::All(members) => {
+				let mut holds = true;
+				for member in members {
+					if !self.eval_predicate(member, bytes, frontier, token_id, mode)? {
+						holds = false;
+						break;
+					}
+				}
+				holds
+			}
+			Predicate::Any(members) => {
+				let mut holds = false;
+				for member in members {
+					if self.eval_predicate(member, bytes, frontier, token_id, mode)? {
+						holds = true;
+						break;
+					}
+				}
+				holds
+			}
+		})
 	}
 
 	/// Commit the peeked token: record an `Advance` (in the mode it was lexed) and advance.
@@ -623,6 +820,9 @@ impl<L: Language> Fork<L> {
 		self.events.push(Event::Advance { mode, rekind });
 		self.pos = end;
 		self.pending = None;
+		// A fresh lookahead begins at the new position; its break scan starts clean. The re-lex
+		// branch may not fire (same mode, `pending` already `None`), so clear it here too.
+		self.look_breaking = false;
 	}
 }
 
@@ -692,35 +892,43 @@ fn top_frame(gss: &StackGss, stack: NodeId) -> Option<Frame> {
 }
 
 /// The shared-call **pop fan-out**: the callee body of `node` is complete at `fork`. Record the
-/// completion (for late callers) and resume every registered caller's continuation, grafting the
-/// body delta — events/rank past the first caller's base (`ev_base`/`rk_base` from `call_base`) —
-/// onto each caller's own saved prefix + modes + markers. Used by both a nonterminal `Close` and a
-/// shared Pratt-climb `PrattClose`.
+/// completion (for late callers) and resume every registered caller's continuation. Used by both a
+/// nonterminal `Close` and a shared Pratt-climb `PrattClose`.
 ///
-/// The body delta is extracted in **O(delta)**: `ev_snapshot` is the caller's event log captured at
-/// call time (`call_base`), and [`EventLog::delta_since`](crate::builder::EventLog) walks only the
-/// events pushed since — not the whole log. Pratt-climb sharing makes this hot (a pop per operand
-/// position), so the old `collect()`-and-slice (O(events-so-far) per pop → per-file quadratic on big
-/// type files) is replaced by the snapshot walk.
+/// The **first caller** (`primary`, from `call_base`) is the one whose prefix the body was actually
+/// built on, so `fork` already carries `primary-prefix ++ body` in its events and rank. That caller
+/// resumes by **reusing `fork`'s events/rank as-is** — no delta walk, no re-push (`fork.clone()` is
+/// O(1)); only its modes/markers reset to the caller's saved continuation. Every *other* caller (real
+/// sharing across forks — Pratt operand positions, ambiguity) genuinely needs the body grafted onto
+/// a *different* prefix, which a prefix-sharing cons-list can only do by re-consing — O(delta) each,
+/// inherent. The delta is therefore computed **lazily**, once, only if such a caller exists.
+///
+/// This is the fix for the O(n²) on a right-recursive (list) rule: its n-deep unwind has one caller
+/// per level (the primary), so eagerly copying a linearly-growing suffix at each level — the old
+/// behaviour — was quadratic; reusing the primary's own events makes it O(n).
+#[allow(clippy::too_many_arguments)]
 fn pop_fanout<L: Language>(
 	fork: &Fork<L>,
 	gss: &StackGss,
 	node: NodeId,
 	ev_snapshot: &EventLog,
 	rk_base: usize,
+	primary: NodeId,
 	edge_state: &HashMap<(NodeId, NodeId), CallerCont>,
 	pops: &mut HashMap<NodeId, Vec<Completion>>,
 ) -> Vec<Fork<L>> {
-	let ev_delta: Vec<Event> = fork.events.delta_since(ev_snapshot);
-	let rk_delta: Vec<u32> = fork.rank.suffix_from(rk_base);
 	let end_pos = fork.pos;
 	pops.entry(node).or_default().push(Completion {
 		end_pos,
-		ev_delta: ev_delta.clone(),
-		rk_delta: rk_delta.clone(),
+		events: fork.events.clone(),
+		ev_base: ev_snapshot.clone(),
+		rank: fork.rank.clone(),
+		rk_base,
 	});
 	let parents: Vec<NodeId> = gss.parents(node).to_vec();
 	let mut resumes = Vec::with_capacity(parents.len());
+	// The body delta, materialized at most once and only for non-primary callers (see the doc).
+	let mut graft: Option<(Vec<Event>, Vec<u32>)> = None;
 	for cont in parents {
 		let cs = &edge_state[&(node, cont)];
 		// Resume each caller's continuation: events/modes/markers/rank grafted onto that caller's
@@ -733,14 +941,27 @@ fn pop_fanout<L: Language>(
 		r.pos = end_pos;
 		r.pending = None;
 		r.look_mode = None;
-		r.events = cs.events.clone();
-		for e in &ev_delta {
-			r.events.push(e.clone());
+		if cont == primary {
+			// The body was built on this caller's prefix: `fork.events`/`fork.rank` are already
+			// `prefix ++ body`. Reuse them; only the mode/marker frames reset to the caller's.
+			r.modes = cs.modes.clone();
+			r.markers_open = cs.markers_open;
+		} else {
+			let (ev_delta, rk_delta) = graft.get_or_insert_with(|| {
+				(
+					fork.events.delta_since(ev_snapshot),
+					fork.rank.suffix_from(rk_base),
+				)
+			});
+			r.events = cs.events.clone();
+			for e in ev_delta.iter() {
+				r.events.push(e.clone());
+			}
+			r.modes = cs.modes.clone();
+			r.markers_open = cs.markers_open;
+			r.rank = cs.rank.clone();
+			r.rank.extend_from_slice(rk_delta);
 		}
-		r.modes = cs.modes.clone();
-		r.markers_open = cs.markers_open;
-		r.rank = cs.rank.clone();
-		r.rank.extend_from_slice(&rk_delta);
 		resumes.push(r);
 	}
 	resumes
@@ -755,7 +976,7 @@ fn is_anchor(gss: &StackGss, table: &ParseTable, mut stack: NodeId, terminal: us
 	}
 	while stack != ROOT {
 		match top_frame(gss, stack) {
-			Some(Frame::Sym(Symbol::Terminal(t))) if t == terminal => return true,
+			Some(Frame::Sym(Symbol::Terminal(t) | Symbol::NameSlot(t))) if t == terminal => return true,
 			Some(Frame::Sym(Symbol::NonTerminal(s))) => {
 				if !table.lookup_all(s, terminal).is_empty() || table.is_recovery(s, terminal) {
 					return true;
@@ -795,7 +1016,7 @@ where
 		seen: &mut HashMap<(NodeId, usize), Rank>,
 		edge_state: &mut HashMap<(NodeId, NodeId), CallerCont>,
 		pops: &mut HashMap<NodeId, Vec<Completion>>,
-		call_base: &mut HashMap<NodeId, (EventLog, usize)>,
+		call_base: &mut HashMap<NodeId, (EventLog, usize, NodeId)>,
 		table: &ParseTable,
 		bytes: &[u8],
 		frontier: usize,
@@ -808,7 +1029,7 @@ where
 		loop {
 			macro_rules! look {
 				($needed:expr) => {
-					match fork.lookahead($needed, bytes, frontier, token_id, table) {
+					match fork.lookahead($needed, bytes, frontier, token_id) {
 						Ok(tok) => tok,
 						Err(p) => return Step::Parked(p),
 					}
@@ -833,10 +1054,19 @@ where
 					if !table.is_transparent(rule) {
 						fork.events.push(Event::Close);
 					}
-					if let Some((ev_snapshot, rk_base)) = call_base.get(&node) {
+					if let Some((ev_snapshot, rk_base, primary)) = call_base.get(&node) {
 						// Shared call node: the callee's body is complete. Fan the return out to every
 						// registered caller's continuation (the partial-suffix sharing the cactus can't do).
-						let resumes = pop_fanout(fork, gss, node, ev_snapshot, *rk_base, edge_state, pops);
+						let resumes = pop_fanout(
+							fork,
+							gss,
+							node,
+							ev_snapshot,
+							*rk_base,
+							*primary,
+							edge_state,
+							pops,
+						);
 						return Step::Spawn(resumes);
 					}
 					// Regular (non-shared) Close — a Pratt rule's climb end, etc.
@@ -848,55 +1078,30 @@ where
 					// to every caller that climbed here. Always a call node — `PrattClose` is only ever
 					// minted as a `push_call` payload in the `PrattExpr` arm, with `call_base` set.
 					let node = fork.stack;
-					let (ev_snapshot, rk_base) = call_base
+					let (ev_snapshot, rk_base, primary) = call_base
 						.get(&node)
 						.expect("a PrattClose node is always a shared climb call");
-					let resumes = pop_fanout(fork, gss, node, ev_snapshot, *rk_base, edge_state, pops);
+					let resumes = pop_fanout(
+						fork,
+						gss,
+						node,
+						ev_snapshot,
+						*rk_base,
+						*primary,
+						edge_state,
+						pops,
+					);
 					return Step::Spawn(resumes);
 				}
 				Some(Frame::Sym(Symbol::Terminal(t))) => {
 					let mode = fork.mode();
-					// A zero-width assertion consumes no token and emits no event.
-					if table.is_assertion(t) {
-						// A two-token (`not_followed_after`) assertion: succeeds unless the current
-						// token is the trigger AND the token *after* it is forbidden. Used for the
-						// ECMAScript `ExpressionStatement` `let` restriction — `let x` / `let [` are
-						// declarations, not `let`-as-identifier expressions, so the expression reading
-						// must die here, committing to the (priority-0) declaration and keeping the
-						// statement-start `let` fork from compounding to O(n²).
-						if let Some(trigger) = table.assertion_trigger(t) {
-							let (cur, _, cur_end) = look!(mode);
-							if cur == trigger {
-								let second = match fork.peek_after(cur_end, bytes, frontier, token_id, table, mode)
-								{
-									Ok(tok) => tok,
-									Err(p) => return Step::Parked(p),
-								};
-								if table.assertion_forbidden_set(t).contains(&second) {
-									return Step::Dead;
-								}
-							}
-							fork.stack = pop_frame(gss, fork.stack);
-							continue;
-						}
-						let (next, start, _) = look!(mode);
-						// An adjacency assertion (`adjacent`) succeeds only when the previous token
-						// and the lookahead touch — i.e. the trivia gap between them is empty. `fork.pos`
-						// is the end of the last consumed token; `start` is the lookahead's start.
-						if table.is_assertion_adjacent(t) {
-							if start == fork.pos {
-								fork.stack = pop_frame(gss, fork.stack);
-								continue;
-							}
-							return Step::Dead;
-						}
-						let line_break = bytes[fork.pos..start]
-							.iter()
-							.any(|&b| b == b'\n' || b == b'\r');
-						if table.assertion_holds(t, next, line_break) {
-							fork.stack = pop_frame(gss, fork.stack);
-						} else {
-							return Step::Dead;
+					// A zero-width assertion consumes no token and emits no event: its reading
+					// survives only when its predicate holds against the lookahead.
+					if let Some(predicate) = table.predicate(t) {
+						match fork.eval_predicate(predicate, bytes, frontier, token_id, mode) {
+							Ok(true) => fork.stack = pop_frame(gss, fork.stack),
+							Ok(false) => return Step::Dead,
+							Err(p) => return Step::Parked(p),
 						}
 						continue;
 					}
@@ -905,6 +1110,20 @@ where
 						let rekind = (id != t && table.contextual_fallback(id) == Some(t)).then_some(t);
 						fork.stack = pop_frame(gss, fork.stack);
 						fork.consume(end, mode, rekind);
+						dedup_or_dead!();
+					} else {
+						return Step::Dead;
+					}
+				}
+				Some(Frame::Sym(Symbol::NameSlot(name))) => {
+					// A name slot accepts the identifier `name`, its contextual fallback, or a
+					// name-fallback keyword re-kinded to `name` — a reserved word usable as an
+					// identifier at this declared position only.
+					let mode = fork.mode();
+					let (id, _, end) = look!(mode);
+					if table.member_name_matches(id, name) {
+						fork.stack = pop_frame(gss, fork.stack);
+						fork.consume(end, mode, Some(name));
 						dedup_or_dead!();
 					} else {
 						return Step::Dead;
@@ -922,35 +1141,27 @@ where
 					}
 					let (id, _, _) = look!(table.lex_mode_or(a, fork.mode()));
 					let prods = table.lookup_all_contextual(a, id);
-					// Greedy optional: an `opt(t)` whose token is literally present (`a = opt(t)`
-					// returns the conflict `[[t], []]` because `t ∈ FOLLOW(a)` too) must *consume*
-					// `t` here, not also fork the empty reading. Concretely `stmt ;`: the `;`
-					// terminates the statement — the rival reading (ASI, then `;` as a separate
-					// EmptyStatement) is a valid-but-dispreferred parse the priority order already
-					// rejects, yet leaving it forked spawns one never-chosen reading per statement
-					// that survives to EOF under the byte lockstep, compounding to O(n³) on long
-					// statement lists. Pruning it here keeps the (unchanged, priority-0) winner and
-					// makes such inputs linear. Tightly restricted so it only fires on a benign,
-					// *reconverging* optional:
-					//   • a single-symbol production (a multi-symbol one could fail partway and
-					//     genuinely need the empty fallback),
-					//   • whose symbol is a non-assertion terminal (a `[no LineTerminator here]`
-					//     guard — e.g. `return`'s argument — must still fork so a newline can fail
-					//     its reading; ASI rule 3),
-					//   • that the lookahead matches *exactly* (no contextual re-kind), and
-					//   • that is not itself a contextual keyword. A contextual keyword (`type`,
-					//     `as`, …) has a genuine rival meaning — `export type Alias = …` is a
-					//     type-alias, not an `export type {…}` modifier — so consuming it greedily
-					//     would wrongly commit; punctuation terminators (`;`, trailing `,`) don't.
-					let greedy = prods.len() == 2
+					// Greedy optional: a rule the grammar declared greedy (`opt_greedy`) commits to
+					// its non-empty production wherever that production's first token is present,
+					// dropping the empty (ε) reading. `lookup_all_contextual` already returns only the
+					// productions applicable to this lookahead, so "a non-empty production is present"
+					// *is* "the lookahead is in FIRST(non-empty)". Without the prune both readings fork
+					// and the losing ε one survives to EOF under the byte lockstep — correct but
+					// super-linear on an ambiguous optional; the grammar declares where to prune.
+					//
+					// This carries no language-specific knowledge (no assertion / contextual-keyword /
+					// single-symbol special-casing): the preference lives in the grammar, so the engine
+					// applies it uniformly wherever `is_greedy` is set — the author owns the choice,
+					// including that a committed multi-symbol body has no ε fallback if it fails.
+					let greedy = table.is_greedy(a)
 						&& prods.iter().any(|p| p.is_empty())
-						&& prods.iter().any(|p| {
-							p.len() == 1
-								&& matches!(p[0], Symbol::Terminal(t)
-									if t == id && !table.is_assertion(t) && table.contextual_fallback(t).is_none())
-						});
+						&& prods.iter().any(|p| !p.is_empty());
 					let selected: Vec<Vec<Symbol>> = if greedy {
-						prods.iter().filter(|p| !p.is_empty()).map(|p| p.to_vec()).collect()
+						prods
+							.iter()
+							.filter(|p| !p.is_empty())
+							.map(|p| p.to_vec())
+							.collect()
 					} else {
 						prods.iter().map(|p| p.to_vec()).collect()
 					};
@@ -965,16 +1176,20 @@ where
 					let callpos = fork.pos;
 					let cont = pop_frame(gss, fork.stack);
 					let (callnode, is_new) = push_call(gss, cont, Frame::Close(a), callpos);
-					edge_state.entry((callnode, cont)).or_insert_with(|| CallerCont {
-						events: fork.events.clone(),
-						modes: fork.modes.clone(),
-						markers_open: fork.markers_open,
-						rank: fork.rank.clone(),
-					});
+					edge_state
+						.entry((callnode, cont))
+						.or_insert_with(|| CallerCont {
+							events: fork.events.clone(),
+							modes: fork.modes.clone(),
+							markers_open: fork.markers_open,
+							rank: fork.rank.clone(),
+						});
 					if is_new {
 						// First caller: seed the body once, on top of the shared call node. `call_base`
-						// records where the body delta begins (this caller's events/rank lengths).
-						call_base.insert(callnode, (fork.events.clone(), fork.rank.len()));
+						// records where the body delta begins (this caller's events/rank lengths) and which
+						// continuation is the primary — the one whose prefix the body is built on, so the
+						// pop fan-out can resume it without re-materializing the delta.
+						call_base.insert(callnode, (fork.events.clone(), fork.rank.len(), cont));
 						if selected.len() == 1 {
 							fork.stack = callnode;
 							expand_body(fork, gss, table, a, &selected[0]);
@@ -997,15 +1212,16 @@ where
 						let resumes: Vec<Fork<L>> = comps
 							.iter()
 							.map(|c| {
+								let (ev_delta, rk_delta) = c.deltas();
 								let mut r = fork.clone();
 								r.stack = cont;
 								r.pos = c.end_pos;
 								r.pending = None;
 								r.look_mode = None;
-								for e in &c.ev_delta {
+								for e in &ev_delta {
 									r.events.push(e.clone());
 								}
-								r.rank.extend_from_slice(&c.rk_delta);
+								r.rank.extend_from_slice(&rk_delta);
 								r
 							})
 							.collect();
@@ -1039,13 +1255,16 @@ where
 					// and re-climb the same operand position at the same `min_bp` across many forks.
 					let callpos = fork.pos;
 					let cont = pop_frame(gss, fork.stack);
-					let (callnode, is_new) = push_call(gss, cont, Frame::PrattClose { rule, min_bp }, callpos);
-					edge_state.entry((callnode, cont)).or_insert_with(|| CallerCont {
-						events: fork.events.clone(),
-						modes: fork.modes.clone(),
-						markers_open: fork.markers_open,
-						rank: fork.rank.clone(),
-					});
+					let (callnode, is_new) =
+						push_call(gss, cont, Frame::PrattClose { rule, min_bp }, callpos);
+					edge_state
+						.entry((callnode, cont))
+						.or_insert_with(|| CallerCont {
+							events: fork.events.clone(),
+							modes: fork.modes.clone(),
+							markers_open: fork.markers_open,
+							rank: fork.rank.clone(),
+						});
 					if !is_new {
 						if let Some(comps) = pops.get(&callnode) {
 							// Late caller: the climb already completed — resume from each recorded
@@ -1053,15 +1272,16 @@ where
 							let resumes: Vec<Fork<L>> = comps
 								.iter()
 								.map(|c| {
+									let (ev_delta, rk_delta) = c.deltas();
 									let mut r = fork.clone();
 									r.stack = cont;
 									r.pos = c.end_pos;
 									r.pending = None;
 									r.look_mode = None;
-									for e in &c.ev_delta {
+									for e in &ev_delta {
 										r.events.push(e.clone());
 									}
-									r.rank.extend_from_slice(&c.rk_delta);
+									r.rank.extend_from_slice(&rk_delta);
 									r
 								})
 								.collect();
@@ -1072,8 +1292,8 @@ where
 					}
 					// First caller: seed the climb body once, on top of the shared call node. `call_base`
 					// marks where the body delta begins (this caller's events/rank lengths, before the
-					// opening `Marker`).
-					call_base.insert(callnode, (fork.events.clone(), fork.rank.len()));
+					// opening `Marker`) and the primary continuation (reused without a delta on the pop).
+					call_base.insert(callnode, (fork.events.clone(), fork.rank.len(), cont));
 					fork.stack = callnode;
 					// Open a climb level with a marker-*relative* checkpoint (`Event::Marker`) rather
 					// than an absolute event index: the wrap encloses from the marker, so the event
@@ -1139,28 +1359,42 @@ where
 						.pratt_spec(rule)
 						.expect("pratt frame names a pratt rule");
 					let mode = fork.mode();
-					let (tok, start, _) = look!(mode);
+					let (tok, _, _) = look!(mode);
 					let candidates_all = spec.led_candidates(tok, min_bp);
-					// A `[no LineTerminator here]` postfix led (ASI rule 3) is dropped when a line
-					// terminator precedes the trigger, so e.g. `a⏎++b` ends the climb at `a` and
-					// `++b` becomes a prefix increment. Only scan the trivia when such a led is in play.
-					let drop_restricted = (candidates_all.iter().any(|o| o.restricted)
-						|| spec
-							.led
-							.iter()
-							.any(|o| o.terminal == tok && o.left_bp < min_bp && o.restricted))
-						&& bytes[fork.pos..start]
-							.iter()
-							.any(|&b| b == b'\n' || b == b'\r');
-					let candidates: Vec<PrattLed> = candidates_all
-						.into_iter()
-						.filter(|o| !(drop_restricted && o.restricted))
-						.copied()
-						.collect();
-					let has_stop = spec
-						.led
-						.iter()
-						.any(|o| o.terminal == tok && o.left_bp < min_bp && !(drop_restricted && o.restricted));
+					// A led with a guard applies only when its predicate holds against the operator
+					// token — e.g. a break-restricted postfix (`Not(Break)`) drops across a break, so
+					// `a⏎++b` ends the climb at `a` and `++b` becomes a prefix increment. Evaluate
+					// each candidate's guard (park-aware); leds with no guard always apply.
+					let mut candidates: Vec<PrattLed> = Vec::with_capacity(candidates_all.len());
+					for op in candidates_all {
+						match op.guard.as_ref() {
+							None => candidates.push(op.clone()),
+							Some(guard) => match fork.eval_predicate(guard, bytes, frontier, token_id, mode) {
+								Ok(true) => candidates.push(op.clone()),
+								Ok(false) => {}
+								Err(p) => return Step::Parked(p),
+							},
+						}
+					}
+					// A stop is a lower-precedence led on `tok` (`left_bp < min_bp`) whose guard
+					// holds: it would bind at an outer climb level, so this level must be able to end.
+					let mut has_stop = false;
+					for op in &spec.led {
+						if op.terminal != tok || op.left_bp >= min_bp {
+							continue;
+						}
+						let holds = match op.guard.as_ref() {
+							None => true,
+							Some(guard) => match fork.eval_predicate(guard, bytes, frontier, token_id, mode) {
+								Ok(holds) => holds,
+								Err(p) => return Step::Parked(p),
+							},
+						};
+						if holds {
+							has_stop = true;
+							break;
+						}
+					}
 					let n = candidates.len();
 					fork.stack = pop_frame(gss, fork.stack);
 					if n == 0 {
@@ -1207,7 +1441,7 @@ where
 						return Step::Dead;
 					}
 				}
-				Some(Frame::SliceTail { rule, close }) => {
+				Some(Frame::OptionalIndexTail { rule, close }) => {
 					let mode = fork.mode();
 					let (tok, _, _) = look!(mode);
 					fork.stack = pop_frame(gss, fork.stack);
@@ -1277,48 +1511,48 @@ where
 			node_rule: op.node_rule,
 		});
 		let t = |sym| Frame::Sym(Symbol::Terminal(sym));
-		match op.form {
+		match &op.form {
 			LedForm::Infix => push(Frame::PrattExpr {
 				rule,
 				min_bp: op.right_bp,
 			}),
 			LedForm::Postfix => {}
 			LedForm::Ternary { separator, mid } => {
-				// The consequent uses its own pratt rule (`[+In]` even in a no-in context).
+				// The consequent uses its own pratt rule (a distinct middle-operand rule).
 				push(Frame::PrattExpr {
 					rule,
 					min_bp: op.right_bp,
 				});
-				push(t(separator));
-				push(Frame::PrattExpr { rule: mid, min_bp: 0 });
+				push(t(*separator));
+				push(Frame::PrattExpr {
+					rule: *mid,
+					min_bp: 0,
+				});
 			}
 			LedForm::Index { close } => {
-				push(t(close));
+				push(t(*close));
 				push(Frame::PrattExpr { rule, min_bp: 0 });
 			}
-			LedForm::Slice { close } => push(Frame::SliceTail { rule, close }),
-			LedForm::Tail { rule: tail } => push(Frame::Sym(Symbol::NonTerminal(tail))),
+			LedForm::OptionalIndex { close } => push(Frame::OptionalIndexTail {
+				rule,
+				close: *close,
+			}),
+			LedForm::Tail { rule: tail } => push(Frame::Sym(Symbol::NonTerminal(*tail))),
 			LedForm::Call { separator, close } => push(Frame::PrattArgs {
 				rule,
-				separator,
-				close,
+				separator: *separator,
+				close: *close,
 				expect_arg: true,
 			}),
-			LedForm::Member { name } => push(Frame::MemberName { name }),
-			LedForm::InfixRep {
-				extra,
-				count,
-				trailing,
-			} => {
+			LedForm::Member { name } => push(Frame::MemberName { name: *name }),
+			LedForm::InfixSeq { tail } => {
 				push(Frame::PrattExpr {
 					rule,
 					min_bp: op.right_bp,
 				});
-				if let Some(t2) = trailing {
-					push(t(t2));
-				}
-				for _ in 0..count {
-					push(t(extra));
+				// Consume the tail tokens in order after the trigger (pushed reversed onto the stack).
+				for &tok in tail.iter().rev() {
+					push(t(tok));
 				}
 			}
 		}
@@ -1375,11 +1609,12 @@ where
 	{
 		let mode = fork.mode();
 		let (current, _, end) = fork
-			.lookahead(mode, bytes, bytes.len(), token_id, table)
+			.lookahead(mode, bytes, bytes.len(), token_id)
 			.expect("recovery reveals all bytes, so never parks");
 
 		// An expected terminal still on top: insert it when an ancestor anchors the current token.
-		if let Some(Frame::Sym(Symbol::Terminal(_))) = top_frame(gss, fork.stack) {
+		if let Some(Frame::Sym(Symbol::Terminal(_) | Symbol::NameSlot(_))) = top_frame(gss, fork.stack)
+		{
 			let parent = pop_frame(gss, fork.stack);
 			if current == EOF || is_anchor(gss, table, parent, current) {
 				fork.stack = parent;
@@ -1417,7 +1652,7 @@ where
 				// instead — see its step arm.
 				//
 				// `PrattLed` (the climb simply ended), `PrattClose` (a shared-call return
-				// marker) and `SliceTail` (which re-pushes its close as a terminal frame, caught
+				// marker) and `OptionalIndexTail` (which re-pushes its close as a terminal frame, caught
 				// by the arm above) are not obligations, and fall through to the silent drain.
 				Some(Frame::MemberName { name }) => {
 					fork.stack = pop_frame(gss, fork.stack);
@@ -1457,14 +1692,15 @@ where
 	// begins in the first caller's events/rank.
 	let mut edge_state: HashMap<(NodeId, NodeId), CallerCont> = HashMap::new();
 	let mut pops: HashMap<NodeId, Vec<Completion>> = HashMap::new();
-	let mut call_base: HashMap<NodeId, (EventLog, usize)> = HashMap::new();
+	let mut call_base: HashMap<NodeId, (EventLog, usize, NodeId)> = HashMap::new();
 	let seed = Fork::<L> {
 		// The root inherits the default mode (0) when unpinned — the stack starts empty.
 		lexer: ByteLexer::new(bytes, 0, table.lex_mode_or(start, 0)),
 		pos: 0,
 		pending: None,
 		look_mode: None,
-		modes: Vec::new(),
+		look_breaking: false,
+		modes: ModeStack::default(),
 		stack: push_frame(&mut gss, ROOT, Frame::Sym(Symbol::NonTerminal(start))),
 		markers_open: 0,
 		events: EventLog::default(),
@@ -1511,8 +1747,16 @@ where
 				continue;
 			}
 			match step_fork(
-				&mut fork, &mut gss, &mut seen, &mut edge_state, &mut pops, &mut call_base, table,
-				bytes, frontier, token_id,
+				&mut fork,
+				&mut gss,
+				&mut seen,
+				&mut edge_state,
+				&mut pops,
+				&mut call_base,
+				table,
+				bytes,
+				frontier,
+				token_id,
 			) {
 				Step::Parked(p) => {
 					fork.parked_at = p;
@@ -1624,7 +1868,7 @@ where
 	let bytes = source.as_bytes();
 	let start = table.start();
 	let events = run::<L, _>(table, bytes, &token_id, start).unwrap_or_default();
-	crate::builder::replay(table, &src, &events, token_id, rule_kind)
+	crate::builder::replay(&src, table.trivia_policy(), &events, token_id, rule_kind)
 }
 
 /// Lex and parse `source` *as the rule `rule`*, returning its green node — the engine behind a
@@ -1645,6 +1889,7 @@ where
 {
 	let src = Source::from(source);
 	let events = run::<L, _>(table, source.as_bytes(), &token_id, rule).unwrap_or_default();
-	let (tree, diagnostics) = crate::builder::replay(table, &src, &events, token_id, rule_kind);
+	let (tree, diagnostics) =
+		crate::builder::replay(&src, table.trivia_policy(), &events, token_id, rule_kind);
 	(tree.root().clone(), diagnostics)
 }

@@ -78,6 +78,7 @@ impl Language {
 		let mut forbidden_following_arms = Vec::new();
 		let mut start_anchored_arms = Vec::new();
 		let mut trivia_arms = Vec::new();
+		let mut breaking_arms = Vec::new();
 		for (id, terminal) in terminals.iter().enumerate() {
 			let variant = format_ident!("{}", pascal_case(terminal.name()));
 			let name = terminal.name();
@@ -95,6 +96,9 @@ impl Language {
 			}
 			if terminal.is_trivia() {
 				trivia_arms.push(quote! { #token::#variant });
+			}
+			if terminal.is_breaking() {
+				breaking_arms.push(quote! { #token::#variant });
 			}
 		}
 
@@ -156,7 +160,7 @@ impl Language {
 		};
 
 		// Override `is_start_anchored` only when some terminal is start-anchored
-		// (`anchored_start`, e.g. the `#!` hashbang); otherwise the trait default (false) stands.
+		// (`anchored_start`); otherwise the trait default (false) stands.
 		let is_start_anchored_fn = if start_anchored_arms.is_empty() {
 			quote! {}
 		} else {
@@ -175,6 +179,18 @@ impl Language {
 			quote! {
 				fn is_trivia(&self) -> bool {
 					::core::matches!(self, #(#trivia_arms)|*)
+				}
+			}
+		};
+
+		// Override `is_breaking` only when the language declares a breaking trivia terminal
+		// (`Terminal::breaking`); otherwise the trait default (false) stands.
+		let is_breaking_fn = if breaking_arms.is_empty() {
+			quote! {}
+		} else {
+			quote! {
+				fn is_breaking(&self) -> bool {
+					::core::matches!(self, #(#breaking_arms)|*)
 				}
 			}
 		};
@@ -291,6 +307,7 @@ impl Language {
 				#forbidden_following_fn
 
 				#is_start_anchored_fn
+				#is_breaking_fn
 
 				#is_trivia_fn
 			}
@@ -383,6 +400,22 @@ fn token_mode_impl(
 	let compressed_len = dfa.compressed.len();
 	let decompressed_len = dfa.decompressed_len;
 
+	// A mode with no terminals (every terminal lives in other modes) has no pattern ids, so the
+	// body is just the fallthrough — emit it directly rather than a single-arm `match`.
+	let to_kind_body = if to_kind_arms.is_empty() {
+		quote! {
+			let _ = value;
+			::core::unreachable!("unknown DFA pattern id")
+		}
+	} else {
+		quote! {
+			match value {
+				#(#to_kind_arms,)*
+				_ => ::core::unreachable!("unknown DFA pattern id"),
+			}
+		}
+	};
+
 	quote! {
 		pub struct #mode_ident;
 
@@ -416,10 +449,7 @@ fn token_mode_impl(
 			}
 
 			fn to_kind(value: u32) -> <Self::Language as ::pulsars_syntax::Language>::TokenKind {
-				match value {
-					#(#to_kind_arms,)*
-					_ => ::core::unreachable!("unknown DFA pattern id"),
-				}
+				#to_kind_body
 			}
 		}
 	}
@@ -448,8 +478,8 @@ impl Language {
 	/// edit still names the right node afterwards (path rebasing in the editor).
 	///
 	/// Emitted to `OUT_DIR` and `include!`d into a `pub mod ast` of the language
-	/// crate; it references the crate's generated `Javascript`-style `Language` impl
-	/// (and its free `table`/`token_id`/`rule_kind` fns) as `super::{Prefix}`.
+	/// crate; it references the crate's generated `Language` impl (and its free
+	/// `table`/`token_id`/`rule_kind` fns) as `super::{Prefix}`.
 	pub fn generate_ast(&self) -> String {
 		let prefix = pascal_case(self.name());
 		// Trivia kind names — so the operator-token accessor skips whitespace/comments

@@ -1,6 +1,6 @@
 use thiserror::Error;
 
-use crate::{EventDriver, LedForm, ParseDriver, PrattLed, PrattSpec, Symbol};
+use crate::{LedForm, PrattSpec, Symbol};
 
 /// Sentinel `lex_mode` value marking a rule that **inherits** its caller's lexer mode
 /// rather than pinning one. Resolved to the active mode by
@@ -60,40 +60,156 @@ pub enum Event {
 	Diagnostic(String),
 }
 
-/// How a run of trivia between two significant tokens is split between the
-/// preceding token (trailing) and the following one (leading).
+/// How a run of trivia between two significant tokens is divided between the node that
+/// ends before it (trailing) and the node that starts after it (leading).
 ///
-/// Per-grammar config: lives in the [`ParseTable`] (serialized), not on the `Language` trait.
-/// A trait method is fixed per language *type*, so it cannot vary for a language whose
-/// grammar is chosen or loaded at runtime; a table field can.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// The direction decides only where a *breakless* run goes. A break — a trivia kind the
+/// grammar tagged [`breaking`](crate::TokenKind::is_breaking); the engine has no notion of its
+/// own — divides a run wherever it falls: everything up to and including the breaking token
+/// trails the preceding node, the rest leads the following one, in either direction. A grammar
+/// with no breaking kind therefore never divides a run.
+///
+/// | policy | `foo⏎\ttwo`, no breaking kind | `foo⏎\ttwo`, `⏎` breaking | `foo /*c*/ two` |
+/// |---|---|---|---|
+/// | `Leading`  | all leads `two`  | `⏎` trails, `\t` leads | all leads `two`  |
+/// | `Trailing` | all trails `foo` | `⏎` trails, `\t` leads | all trails `foo` |
+///
+/// Only observable at a node boundary: within a node every policy places the same tokens
+/// in the same order, so the source always round-trips byte for byte. What changes is
+/// which node *owns* a line break or a comment — what a formatter or a
+/// comment-attachment pass needs to know.
+///
+/// Per-grammar config, held in the [`ParseTable`] (and serialized with it) rather than on
+/// the `Language` trait, so a grammar chooses it without changing the language's type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TriviaPolicy {
-	/// All trivia attaches as *leading* to the following token.
-	AllLeading,
-	/// Trivia up to and including the first newline attaches as *trailing* to
-	/// the preceding token; the rest attaches as leading to the following one.
-	/// (rust-analyzer's model.)
-	#[default]
-	NewlineAware,
+	/// A breakless run attaches as *leading* to the following node, so a node owns nothing
+	/// after its last significant token.
+	Leading,
+	/// A breakless run attaches as *trailing* to the preceding node — so a same-line comment
+	/// stays with what it follows.
+	Trailing,
+}
+
+impl Default for TriviaPolicy {
+	/// [`Leading`](Self::Leading): a node owns nothing past its last token, the least
+	/// surprising thing for a grammar that has not thought about trivia ownership.
+	fn default() -> Self {
+		TriviaPolicy::Leading
+	}
 }
 
 impl TriviaPolicy {
+	/// The direction: `0` = [`Leading`](Self::Leading), `1` = [`Trailing`](Self::Trailing).
 	fn tag(self) -> u8 {
 		match self {
-			TriviaPolicy::AllLeading => 0,
-			TriviaPolicy::NewlineAware => 1,
+			TriviaPolicy::Leading => 0,
+			TriviaPolicy::Trailing => 1,
 		}
 	}
 
 	fn from_tag(tag: u8) -> Result<Self, DeserializeError> {
 		match tag {
-			0 => Ok(TriviaPolicy::AllLeading),
-			1 => Ok(TriviaPolicy::NewlineAware),
+			0 => Ok(TriviaPolicy::Leading),
+			1 => Ok(TriviaPolicy::Trailing),
 			value => Err(DeserializeError::InvalidTag {
 				field: "TriviaPolicy",
 				value,
 			}),
 		}
+	}
+}
+
+/// A composable predicate over the lookahead, evaluated at a zero-width guard point. It is the
+/// engine's single, general shape for a grammar's break guard, negative lookahead, adjacency
+/// guard, and multi-token lookahead — the engine holds no fixed notion of what any of those mean
+/// beyond three primitives (a breaking trivia token in the gap, an empty gap, the token N ahead
+/// being in a set) combined with the usual boolean operators.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Predicate {
+	/// A breaking trivia token precedes the lookahead — the grammar's notion of a break.
+	Break,
+	/// The gap before the lookahead is empty: the previous token and the lookahead touch.
+	Adjacent,
+	/// The significant token `offset` positions ahead (0 is the current lookahead) is one of
+	/// `set` — a sorted, deduplicated set of terminal ids.
+	TokenIn { offset: usize, set: Vec<usize> },
+	/// Negation.
+	Not(Box<Predicate>),
+	/// Holds when *every* member holds (vacuously true when empty).
+	All(Vec<Predicate>),
+	/// Holds when *any* member holds (vacuously false when empty).
+	Any(Vec<Predicate>),
+}
+
+impl Predicate {
+	fn write(&self, w: &mut Writer) {
+		match self {
+			Predicate::Break => w.u8(0),
+			Predicate::Adjacent => w.u8(1),
+			Predicate::TokenIn { offset, set } => {
+				w.u8(2);
+				w.usize(*offset);
+				w.usize(set.len());
+				for &id in set {
+					w.usize(id);
+				}
+			}
+			Predicate::Not(inner) => {
+				w.u8(3);
+				inner.write(w);
+			}
+			Predicate::All(members) => {
+				w.u8(4);
+				w.usize(members.len());
+				for member in members {
+					member.write(w);
+				}
+			}
+			Predicate::Any(members) => {
+				w.u8(5);
+				w.usize(members.len());
+				for member in members {
+					member.write(w);
+				}
+			}
+		}
+	}
+
+	fn read(r: &mut Reader) -> Result<Self, DeserializeError> {
+		let tag = r.u8()?;
+		Ok(match tag {
+			0 => Predicate::Break,
+			1 => Predicate::Adjacent,
+			2 => {
+				let offset = r.usize()?;
+				let len = r.usize()?;
+				let mut set = Vec::with_capacity(len);
+				for _ in 0..len {
+					set.push(r.usize()?);
+				}
+				Predicate::TokenIn { offset, set }
+			}
+			3 => Predicate::Not(Box::new(Predicate::read(r)?)),
+			4 | 5 => {
+				let len = r.usize()?;
+				let mut members = Vec::with_capacity(len);
+				for _ in 0..len {
+					members.push(Predicate::read(r)?);
+				}
+				if tag == 4 {
+					Predicate::All(members)
+				} else {
+					Predicate::Any(members)
+				}
+			}
+			value => {
+				return Err(DeserializeError::InvalidTag {
+					field: "Predicate",
+					value,
+				});
+			}
+		})
 	}
 }
 
@@ -132,10 +248,6 @@ pub struct ParseTable {
 	/// recovery anchors for the rule (via `NonTerminal::recover_on`).  These act
 	/// as strong sync points anywhere inside the rule or its descendants.
 	recovery_sets: Vec<Vec<usize>>,
-	/// `terminal_trivia[terminal_id]` – whether the terminal is trivia
-	/// (whitespace / comments): lexed and kept in the tree, but filtered out of
-	/// the token stream the parser sees.
-	terminal_trivia: Vec<bool>,
 	/// `terminal_contextual[terminal_id]` – for a **contextual keyword**, the
 	/// fallback (identifier) terminal id; else `usize::MAX`. The token lexes as the
 	/// keyword but the parser also accepts it where the fallback is expected, so
@@ -147,34 +259,22 @@ pub struct ParseTable {
 	/// reserved word is accepted as a property name after `.` without becoming an
 	/// identifier at statement/atom position (which `terminal_contextual` would do).
 	terminal_member_contextual: Vec<usize>,
-	/// `terminal_assertion[terminal_id]` – whether the terminal is a zero-width
-	/// `[no LineTerminator here]` assertion (a `no_line_terminator` guard). It is never
-	/// lexed; on the parser stack it matches no bytes and succeeds only when no line
-	/// terminator precedes the lookahead, which realizes ASI's restricted productions.
-	terminal_assertion: Vec<bool>,
-	/// `terminal_assertion_forbidden[terminal_id]` – for a **follow-gated** assertion
-	/// (`not_followed_by_one_of`), the sorted set of terminal ids the lookahead must not be
-	/// (unless a line terminator precedes it); `None` for any other terminal. Drives TS
-	/// instantiation expressions (`f<T>`).
-	terminal_assertion_forbidden: Vec<Option<Vec<usize>>>,
-	/// `terminal_assertion_trigger[terminal_id]` – for a **two-token** assertion
-	/// (`not_followed_after`), the trigger terminal id: the `terminal_assertion_forbidden`
-	/// set is checked against the token *after* the current one, and only when the current
-	/// token equals this trigger. `None` for one-token / plain assertions. Drives the
-	/// ECMAScript `ExpressionStatement` lookahead restriction for `let` (`let x` / `let [` are
-	/// declarations, not `let`-as-identifier expressions).
-	terminal_assertion_trigger: Vec<Option<usize>>,
-	/// `terminal_assertion_adjacent[terminal_id]` – true for an **adjacency** assertion
-	/// (an `adjacent` guard): it matches no bytes and succeeds only when the trivia gap
-	/// before the lookahead is empty (the previous token and the lookahead touch). Lets a
-	/// token-adjacency rule (`name:` vs `name :`, `a.b` vs `a . b`) be expressed in an
-	/// otherwise whitespace-insensitive grammar. `false` for every other terminal.
-	terminal_assertion_adjacent: Vec<bool>,
+	/// `terminal_predicate[terminal_id]` – `Some(predicate)` for a zero-width assertion
+	/// terminal, `None` for a lexed one. It is never lexed; on the parser stack it matches no
+	/// bytes and its reading survives only when the [`Predicate`] holds at that point. One
+	/// general shape for every guard — break, negative lookahead, adjacency, multi-token.
+	terminal_predicate: Vec<Option<Predicate>>,
 	/// `rule_transparent[rule_id]` – whether the rule produces no node of its
 	/// own; its children inline into the parent. True for the synthetic rules
 	/// introduced when normalizing `Repeat`, so the tree isn't littered with
 	/// implementation-detail wrappers.
 	rule_transparent: Vec<bool>,
+	/// `rule_greedy[rule_id]` – whether a `__opt_*` rule was declared greedy ([`opt_greedy`] in the
+	/// builder). The driver drops the empty (ε) reading of such a rule wherever the non-empty
+	/// production's first token is present, committing to it. False for every non-greedy optional
+	/// and every non-optional rule — the engine applies the preference only where the grammar
+	/// declared it, with no language-specific heuristic of its own.
+	rule_greedy: Vec<bool>,
 	/// `lex_mode[rule_id]` – the lexer mode in which the rule's lookahead is
 	/// lexed (0 is the default mode). The PDA pushes it on entering the rule and
 	/// pops on leaving, so the active mode shadows the parse stack.
@@ -195,39 +295,6 @@ pub struct ParseTable {
 // Sentinel used internally to represent end-of-file.
 const EOF_ID: usize = usize::MAX;
 
-/// A pending item on the parse stack.
-#[derive(Clone)]
-enum Frame {
-	Symbol(Symbol),
-	/// Close the node for the rule we are currently inside; the id lets recovery
-	/// consult the rule's annotated anchors while it is open.
-	Close(usize),
-}
-
-/// One thread of the forking parser: its own explicit stack, mode stack, output, and
-/// input position. Forking is `clone()` — all plain data, which is exactly why the
-/// table-driven forker needs no continuation capture (the explicit stack stands in for
-/// the native call stack).
-#[derive(Clone)]
-struct ForkThread {
-	stack: Vec<Frame>,
-	modes: Vec<usize>,
-	pos: usize,
-	events: Vec<Event>,
-}
-
-/// What one step of a fork thread did.
-enum ForkStep {
-	/// Consumed one terminal; ready for the next lockstep round.
-	Parked,
-	/// Hit a conflict cell; replace this thread with these children.
-	Fork(Vec<ForkThread>),
-	/// Accepted: stack empty and all input consumed.
-	Accept,
-	/// A mismatch — prune.
-	Dead,
-}
-
 impl ParseTable {
 	/// Construct a parse table from already-compiled parts.
 	///
@@ -243,17 +310,14 @@ impl ParseTable {
 		conflicts: Vec<(usize, Vec<usize>)>,
 		follow_sets: Vec<Vec<usize>>,
 		recovery_sets: Vec<Vec<usize>>,
-		terminal_trivia: Vec<bool>,
 		rule_transparent: Vec<bool>,
+		rule_greedy: Vec<bool>,
 		lex_mode: Vec<usize>,
 		mode_count: usize,
 		trivia_policy: TriviaPolicy,
 		terminal_contextual: Vec<usize>,
 		terminal_member_contextual: Vec<usize>,
-		terminal_assertion: Vec<bool>,
-		terminal_assertion_forbidden: Vec<Option<Vec<usize>>>,
-		terminal_assertion_trigger: Vec<Option<usize>>,
-		terminal_assertion_adjacent: Vec<bool>,
+		terminal_predicate: Vec<Option<Predicate>>,
 	) -> Self {
 		Self {
 			terminal_count,
@@ -265,14 +329,11 @@ impl ParseTable {
 			conflicts,
 			follow_sets,
 			recovery_sets,
-			terminal_trivia,
 			terminal_contextual,
 			terminal_member_contextual,
-			terminal_assertion,
-			terminal_assertion_forbidden,
-			terminal_assertion_trigger,
-			terminal_assertion_adjacent,
+			terminal_predicate,
 			rule_transparent,
+			rule_greedy,
 			pratt_specs: vec![None; rule_count],
 			lex_mode,
 			mode_count,
@@ -314,19 +375,6 @@ impl ParseTable {
 		self.terminal_matches(lexed, name) || self.member_fallback(lexed) == Some(name)
 	}
 
-	/// Consume the current (already-matched) token, re-kinding it to `expected` when it is
-	/// a contextual keyword accepted via its identifier fallback — so `const from = 1`
-	/// records `from` as an identifier, not the keyword. The lookahead must already be
-	/// lexed in `mode` (the caller peeked to match).
-	fn advance_matched(&self, driver: &mut impl ParseDriver, mode: usize, expected: usize) {
-		let lexed = driver.peek(mode);
-		if lexed != expected && self.contextual_fallback(lexed) == Some(expected) {
-			driver.advance_as(expected);
-		} else {
-			driver.advance();
-		}
-	}
-
 	/// Attach Pratt specs (by rule id) to a freshly built table. Called by the
 	/// builder when a grammar declares a `pratt` rule; a no-op for grammars without.
 	pub fn set_pratt_specs(&mut self, specs: Vec<Option<PrattSpec>>) {
@@ -338,67 +386,33 @@ impl ParseTable {
 		self.pratt_specs.get(rule).and_then(Option::as_ref)
 	}
 
-	/// Whether the terminal with this id is trivia (whitespace / comments).
-	pub fn is_trivia(&self, terminal: usize) -> bool {
-		self.terminal_trivia.get(terminal).copied().unwrap_or(false)
-	}
-
-	/// Whether the terminal with this id is a zero-width `[no LineTerminator here]`
-	/// assertion (a `no_line_terminator` guard): never lexed, matches no bytes, and
-	/// succeeds only when no line terminator precedes the lookahead.
-	pub fn is_assertion_adjacent(&self, terminal: usize) -> bool {
-		self
-			.terminal_assertion_adjacent
-			.get(terminal)
-			.copied()
-			.unwrap_or(false)
-	}
-
+	/// Whether `terminal` is a zero-width assertion (it carries a [`Predicate`] rather than
+	/// being lexed).
 	pub fn is_assertion(&self, terminal: usize) -> bool {
 		self
-			.terminal_assertion
+			.terminal_predicate
 			.get(terminal)
-			.copied()
-			.unwrap_or(false)
+			.is_some_and(Option::is_some)
 	}
 
-	/// For a **follow-gated** assertion (`not_followed_by_one_of`), the sorted set of
-	/// terminal ids the lookahead must not be; `None` for a plain `no_line_terminator`
-	/// assertion (or any non-assertion).
-	/// For a **two-token** assertion (`not_followed_after`), the trigger terminal id — the
-	/// `assertion_forbidden` set is then matched against the token *after* the current one,
-	/// and only when the current token is this trigger. `None` for one-token / plain assertions.
-	pub(crate) fn assertion_trigger(&self, terminal: usize) -> Option<usize> {
-		self.terminal_assertion_trigger.get(terminal).copied().flatten()
-	}
-
-	/// The forbidden lookahead set for a follow-gated or two-token assertion (the terminal ids
-	/// the gated token must not be); empty for a plain `no_line_terminator` assertion.
-	pub(crate) fn assertion_forbidden_set(&self, terminal: usize) -> &[usize] {
-		self.assertion_forbidden(terminal).unwrap_or(&[])
-	}
-
-	fn assertion_forbidden(&self, terminal: usize) -> Option<&[usize]> {
+	/// The [`Predicate`] a zero-width assertion `terminal` must satisfy for its reading to
+	/// survive; `None` for a lexed terminal. The driver evaluates it against the lookahead.
+	pub(crate) fn predicate(&self, terminal: usize) -> Option<&Predicate> {
 		self
-			.terminal_assertion_forbidden
+			.terminal_predicate
 			.get(terminal)
-			.and_then(Option::as_deref)
-	}
-
-	/// Whether a follow-gated assertion `terminal` holds at this point: the next token
-	/// (`next`) is not in the forbidden set, or a line terminator precedes it (the ASI
-	/// escape). For a plain `no_line_terminator` assertion (`forbidden` is `None`) the
-	/// guard instead holds only when *no* line terminator precedes the lookahead.
-	pub(crate) fn assertion_holds(&self, terminal: usize, next: usize, line_break: bool) -> bool {
-		match self.assertion_forbidden(terminal) {
-			Some(forbidden) => line_break || forbidden.binary_search(&next).is_err(),
-			None => !line_break,
-		}
+			.and_then(Option::as_ref)
 	}
 
 	/// Whether the rule is transparent (produces no node; children inline).
 	pub fn is_transparent(&self, rule: usize) -> bool {
 		self.rule_transparent.get(rule).copied().unwrap_or(false)
+	}
+
+	/// Whether the rule is a greedy optional (`opt_greedy`): the driver drops its ε reading wherever
+	/// the non-empty production's first token is present. False for every other rule.
+	pub fn is_greedy(&self, rule: usize) -> bool {
+		self.rule_greedy.get(rule).copied().unwrap_or(false)
 	}
 
 	/// The lexer mode `rule` is pinned to, or [`INHERIT_MODE`] if it inherits its caller's
@@ -517,562 +531,6 @@ impl ParseTable {
 	pub(crate) fn is_recovery(&self, rule: usize, terminal: usize) -> bool {
 		self.recovery_sets[rule].binary_search(&terminal).is_ok()
 	}
-
-	/// Does any *ancestor* frame on the stack expect `terminal`?  Used to decide
-	/// whether an unexpected token should be skipped as garbage (no anchor) or
-	/// recovered to by abandoning the current construct (anchor found).
-	///
-	/// EOF is always an anchor (the outermost context expects it), so we never
-	/// "skip" at end of input.
-	fn is_anchor(&self, stack: &[Frame], terminal: usize) -> bool {
-		if terminal == EOF_ID {
-			return true;
-		}
-		for frame in stack.iter().rev() {
-			match frame {
-				Frame::Symbol(Symbol::Terminal(t)) => {
-					if *t == terminal {
-						return true;
-					}
-				}
-				Frame::Symbol(Symbol::NonTerminal(s)) => {
-					if self.lookup(*s, terminal).is_some() || self.is_recovery(*s, terminal) {
-						return true;
-					}
-				}
-				// We are inside `rule`; its annotated anchors are active sync points.
-				Frame::Close(rule) => {
-					if self.is_recovery(*rule, terminal) {
-						return true;
-					}
-				}
-			}
-		}
-		false
-	}
-
-	fn terminal_label(&self, terminal: usize) -> String {
-		if terminal == EOF_ID {
-			"end of file".to_owned()
-		} else {
-			format!(
-				"'{}'",
-				self
-					.terminal_names
-					.get(terminal)
-					.map_or("?", String::as_str)
-			)
-		}
-	}
-
-	/// Wrap a single unexpected token in a structural error node so it is never
-	/// dropped from the tree (losslessness), with an out-of-band message.
-	fn wrap_error(driver: &mut impl ParseDriver, message: String) {
-		driver.open_error();
-		driver.error(&message);
-		driver.advance();
-		driver.close();
-	}
-
-	/// Drive the **deterministic** push-down automaton against `driver`, which both
-	/// sources the lookahead (`peek`) and sinks the tree structure, in one pass.
-	/// The calls form a lossless, balanced node stream plus error-recovery nodes.
-	///
-	/// # Not the runtime parser
-	///
-	/// This PDA handles only LL(1) grammars and is **superseded** by the forking
-	/// byte-lockstep driver in `driver.rs`, which is what [`parse`](crate::parse) and
-	/// [`parse_fragment`](crate::parse_fragment) run. Nothing outside this module calls
-	/// it; it survives to exercise a compiled table without a lexer, from a fixed id
-	/// stream (see [`ParseTable::parse`](Self::parse)).
-	///
-	/// The two are separate implementations of the same grammar semantics and *have*
-	/// diverged in behaviour before — so a claim about parsing verified here does not
-	/// automatically hold at runtime, and vice versa.
-	pub fn drive(&self, driver: &mut impl ParseDriver) {
-		self.drive_from(self.start, driver);
-	}
-
-	/// Drive the PDA starting at an arbitrary rule rather than the grammar's start
-	/// symbol. This is what re-parses an edited fragment *as* a given rule: because
-	/// every rule carries its own [`lex_mode`](Self::lex_mode), opening `start`
-	/// reconstructs exactly the lexer-mode context that rule has anywhere in a full
-	/// parse — so a fragment lexes identically in isolation.
-	///
-	/// Note that [`parse_fragment`](crate::parse_fragment) does *not* come through here:
-	/// it runs the forking driver at `rule` and replays the result. See
-	/// [`drive`](Self::drive) for why this path still exists.
-	pub fn drive_from(&self, start: usize, driver: &mut impl ParseDriver) {
-		let mut stack: Vec<Frame> = vec![Frame::Symbol(Symbol::NonTerminal(start))];
-		// Lexer-mode stack, 1:1 with open `Close` frames: pushed on entering a
-		// rule, popped on leaving, so its top is the mode for the current
-		// lookahead. The lookahead for a not-yet-entered rule uses that rule's
-		// own `lex_mode` (we're about to enter it).
-		let mut modes: Vec<usize> = Vec::new();
-		self.drive_core(&mut stack, &mut modes, driver);
-
-		// Trailing tokens after the parse completed: retain them losslessly.
-		loop {
-			let current = driver.peek(0);
-			if current == EOF_ID {
-				break;
-			}
-			Self::wrap_error(
-				driver,
-				format!(
-					"unexpected '{}' after parse completed",
-					self.terminal_names.get(current).map_or("?", String::as_str),
-				),
-			);
-		}
-	}
-
-	/// The core PDA loop: expand rules and consume terminals against `driver` until
-	/// `stack` empties. Factored out of [`drive_from`] so a Pratt sub-parse can drive
-	/// an atom as a *bounded subtree* (stack seeded with just that rule) on the same
-	/// `driver`, without the trailing-token cleanup `drive_from` does at top level.
-	fn drive_core(
-		&self,
-		stack: &mut Vec<Frame>,
-		modes: &mut Vec<usize>,
-		driver: &mut impl ParseDriver,
-	) {
-		// Defensive termination guard (matklad-style fuel): the only step that
-		// can loop without progress is rule expansion, which is bounded between
-		// two token consumes for a well-formed LL(1) grammar. Replenish on every
-		// consume; the guard only fires on pathological (e.g. nullable-cycle)
-		// grammars and keeps `drive` total.
-		const FUEL: u32 = 100_000;
-		let mut fuel = FUEL;
-
-		while let Some(frame) = stack.pop() {
-			if fuel == 0 {
-				driver.error("parser exhausted fuel");
-				break;
-			}
-			fuel -= 1;
-
-			match frame {
-				Frame::Close(rule) => {
-					modes.pop();
-					if !self.is_transparent(rule) {
-						driver.close();
-					}
-				}
-
-				Frame::Symbol(Symbol::Terminal(t)) => {
-					let mode = modes.last().copied().unwrap_or(0);
-					// A zero-width `[no LineTerminator here]` assertion: consume nothing, and
-					// succeed only when no line terminator precedes the lookahead. On failure
-					// the guarded production is dead — fall through to recovery via an error.
-					if self.is_assertion(t) {
-						let line_break = driver.newline_before(mode);
-						let next = driver.peek(mode);
-						if self.assertion_holds(t, next, line_break) {
-							continue;
-						}
-						driver.error("unexpected token");
-						continue;
-					}
-					let current = driver.peek(mode);
-					if self.terminal_matches(current, t) {
-						// Happy path: terminal matches (incl. a contextual keyword as its
-						// identifier fallback, which is re-kinded on consume).
-						self.advance_matched(driver, mode, t);
-						fuel = FUEL;
-					} else if self.is_anchor(stack, current) {
-						// An ancestor wants the current token (or it's EOF): treat the
-						// expected terminal as missing/inserted and let recovery flow up.
-						driver.error(&format!(
-							"expected '{}', got {}",
-							self.terminal_names.get(t).map_or("?", String::as_str),
-							self.terminal_label(current),
-						));
-					} else {
-						// Garbage before the expected terminal: keep it in the tree and
-						// keep waiting for the terminal.
-						Self::wrap_error(
-							driver,
-							format!(
-								"unexpected '{}', expected '{}'",
-								self.terminal_names.get(current).map_or("?", String::as_str),
-								self.terminal_names.get(t).map_or("?", String::as_str),
-							),
-						);
-						fuel = FUEL;
-						stack.push(Frame::Symbol(Symbol::Terminal(t)));
-					}
-				}
-
-				Frame::Symbol(Symbol::NonTerminal(r)) => {
-					// A Pratt rule is parsed by the precedence-climbing loop, not table
-					// expansion. It's transparent (emits the operator/atom nodes directly,
-					// no wrapper), so we just run it and move on — replenishing fuel since
-					// it consumes input.
-					let active = modes.last().copied().unwrap_or(0);
-					if let Some(spec) = self.pratt_spec(r) {
-						self.drive_pratt(spec, driver, self.lex_mode_or(r, active), 0);
-						fuel = FUEL;
-						continue;
-					}
-					// Peek in the rule we're about to enter, so a mode change at the
-					// rule boundary re-lexes the lookahead correctly. An inheriting rule
-					// keeps the active mode.
-					let current = driver.peek(self.lex_mode_or(r, active));
-					// A contextual keyword falls back to its identifier productions.
-					match self.lookup_all_contextual(r, current).first().copied() {
-						Some(production) => {
-							// Enter the rule: push its mode (always — even transparent
-							// `Repeat` synthetics carry a mode) and a close frame; emit a
-							// node only if it isn't transparent.
-							if !self.is_transparent(r) {
-								driver.open(r);
-							}
-							modes.push(self.lex_mode_or(r, active));
-							stack.push(Frame::Close(r));
-							for sym in production.iter().rev() {
-								stack.push(Frame::Symbol(*sym));
-							}
-						}
-						None => {
-							if self.is_anchor(stack, current) {
-								// Give up on `r`: emit an incomplete node (none if transparent)
-								// and let an ancestor consume the current token. The rule is
-								// not entered, so no mode is pushed.
-								if !self.is_transparent(r) {
-									driver.open(r);
-								}
-								driver.error(&format!(
-									"incomplete '{}'",
-									self.rule_names.get(r).map_or("?", String::as_str),
-								));
-								if !self.is_transparent(r) {
-									driver.close();
-								}
-							} else {
-								// Garbage for `r` that nobody up the stack wants: skip it,
-								// retaining it in the tree, and retry the rule.
-								Self::wrap_error(
-									driver,
-									format!(
-										"unexpected '{}' while parsing '{}'",
-										self.terminal_names.get(current).map_or("?", String::as_str),
-										self.rule_names.get(r).map_or("?", String::as_str),
-									),
-								);
-								fuel = FUEL;
-								stack.push(Frame::Symbol(Symbol::NonTerminal(r)));
-							}
-						}
-					}
-				}
-			}
-		}
-	}
-
-	/// Precedence-climbing parse of a Pratt expression, emitting a **flat** tree on
-	/// `driver`: operators become `binary`/`unary`/… nodes (via [`open_at`] over a
-	/// [`checkpoint`] taken before the left operand), the atom bottoms out at a
-	/// terminal or a bounded subtree. Recurses with the right binding power and stops
-	/// when the next operator's left bp is below `min_bp`.
-	///
-	/// [`open_at`]: ParseDriver::open_at
-	/// [`checkpoint`]: ParseDriver::checkpoint
-	fn drive_pratt(&self, spec: &PrattSpec, driver: &mut impl ParseDriver, mode: usize, min_bp: u8) {
-		// The output position before the left operand: the node any operator we find
-		// will retroactively enclose.
-		let checkpoint = driver.checkpoint();
-
-		// Null denotation: a prefix operator, or the atom. When a terminal is *both* a prefix
-		// trigger and an atom head (`new` → `new x` vs `new.target`), the deterministic driver
-		// prefers the prefix reading (the forking driver explores both as a fork).
-		let lookahead = driver.peek(mode);
-		let prefix = spec.prefix_of(lookahead).copied();
-		let take_prefix = prefix.is_some();
-		if take_prefix {
-			let op = prefix.expect("take_prefix implies a prefix");
-			driver.advance(); // place the prefix operator token
-			self.drive_pratt(spec, driver, mode, op.right_bp);
-			driver.open_at(checkpoint, op.node_rule); // encloses [op, operand]
-			driver.close();
-		} else {
-			self.pratt_atom(spec, driver, mode);
-		}
-
-		// Left denotation: consume led operators (infix/postfix/mixfix) that bind at
-		// least `min_bp`.
-		loop {
-			let lookahead = driver.peek(mode);
-			// Candidate leds for this token that bind at `min_bp`, tightest first (e.g. TS `<`:
-			// less-than vs generic-call); the deterministic driver takes the tightest.
-			let candidates_all = spec.led_candidates(lookahead, min_bp);
-			// A `[no LineTerminator here]` postfix led (ASI rule 3) is dropped when a line
-			// terminator precedes the trigger. Only pay for the newline scan when one is in play.
-			let drop_restricted = (candidates_all.iter().any(|o| o.restricted)
-				|| spec
-					.led
-					.iter()
-					.any(|o| o.terminal == lookahead && o.left_bp < min_bp && o.restricted))
-				&& driver.newline_before(mode);
-			let candidates: Vec<&PrattLed> = candidates_all
-				.into_iter()
-				.filter(|o| !(drop_restricted && o.restricted))
-				.collect();
-			// No led binds at this power: the climb ends. The deterministic driver always takes
-			// the tightest binding led (`candidates[0]`); where a terminal also carries a looser
-			// led that could stop the climb, the forking driver explores that as a separate
-			// branch — here we keep climbing.
-			let Some(&op) = candidates.first() else {
-				break;
-			};
-			let op: PrattLed = *op;
-			driver.advance(); // place the trigger token
-			match op.form {
-				LedForm::Infix => self.drive_pratt(spec, driver, mode, op.right_bp),
-				LedForm::Postfix => {}
-				LedForm::Ternary { separator, mid } => {
-					// The consequent uses its own pratt rule (`[+In]` even in a no-in context);
-					// fall back to the enclosing spec if it is not itself a pratt rule.
-					let mid_spec = self.pratt_spec(mid).unwrap_or(spec);
-					self.drive_pratt(mid_spec, driver, mode, 0); // the middle operand
-					self.pratt_expect(driver, mode, separator);
-					self.drive_pratt(spec, driver, mode, op.right_bp); // the right operand
-				}
-				LedForm::Index { close } => {
-					self.drive_pratt(spec, driver, mode, 0);
-					self.pratt_expect(driver, mode, close);
-				}
-				LedForm::Slice { close } => {
-					// The inner is optional: `[]` (array) has none, `[K]` (indexed access) one.
-					if driver.peek(mode) != close {
-						self.drive_pratt(spec, driver, mode, 0);
-					}
-					self.pratt_expect(driver, mode, close);
-				}
-				LedForm::Tail { rule } => self.drive_subtree(rule, driver),
-				LedForm::InfixRep {
-					extra,
-					count,
-					trailing,
-				} => {
-					// The trigger was placed; consume `count` more of `extra`, an optional
-					// `trailing` token (`>=`/`>>=`/`>>>=`), then the rhs.
-					for _ in 0..count {
-						self.pratt_expect(driver, mode, extra);
-					}
-					if let Some(t) = trailing {
-						self.pratt_expect(driver, mode, t);
-					}
-					self.drive_pratt(spec, driver, mode, op.right_bp);
-				}
-				LedForm::Call { separator, close } => {
-					if driver.peek(mode) != close && driver.peek(mode) != EOF_ID {
-						self.drive_pratt(spec, driver, mode, 0);
-						while driver.peek(mode) == separator {
-							driver.advance(); // the separator
-												 // A trailing separator before the close (`f(a, b,)`) ends the list.
-							if driver.peek(mode) == close {
-								break;
-							}
-							self.drive_pratt(spec, driver, mode, 0);
-						}
-					}
-					self.pratt_expect(driver, mode, close);
-				}
-				LedForm::Member { name } => self.pratt_expect_member(driver, mode, name),
-			}
-			driver.open_at(checkpoint, op.node_rule); // encloses [lhs, op, tail…]
-			driver.close();
-		}
-	}
-
-	/// Consume `terminal` if it's the lookahead, else record a diagnostic (keeping the
-	/// parser total — a missing closer doesn't derail the climb).
-	fn pratt_expect(&self, driver: &mut impl ParseDriver, mode: usize, terminal: usize) {
-		// `terminal_matches` accepts a contextual keyword where its identifier fallback is
-		// expected — e.g. a member name `obj.type`, which is re-kinded to an identifier.
-		if self.terminal_matches(driver.peek(mode), terminal) {
-			self.advance_matched(driver, mode, terminal);
-		} else {
-			driver.error(&format!(
-				"expected '{}'",
-				self
-					.terminal_names
-					.get(terminal)
-					.map_or("?", String::as_str),
-			));
-		}
-	}
-
-	/// Like [`pratt_expect`](Self::pratt_expect), but for a member led's `name`: also
-	/// accepts a reserved word as a property name (`obj.class`), re-kinding it to the
-	/// identifier `name` so the `property` token is uniformly an identifier.
-	fn pratt_expect_member(&self, driver: &mut impl ParseDriver, mode: usize, name: usize) {
-		let lexed = driver.peek(mode);
-		if self.terminal_matches(lexed, name) {
-			self.advance_matched(driver, mode, name);
-		} else if self.member_fallback(lexed) == Some(name) {
-			driver.advance_as(name); // a reserved word used as a member name
-		} else {
-			driver.error(&format!(
-				"expected '{}'",
-				self.terminal_names.get(name).map_or("?", String::as_str),
-			));
-		}
-	}
-
-	/// Parse a Pratt rule's atom: a terminal placed directly, or a non-terminal run
-	/// as a bounded subtree on the same driver.
-	fn pratt_atom(&self, spec: &PrattSpec, driver: &mut impl ParseDriver, mode: usize) {
-		match spec.atom {
-			Some(crate::PrattAtom::Terminal(term)) => {
-				if self.terminal_matches(driver.peek(mode), term) {
-					self.advance_matched(driver, mode, term);
-				} else {
-					driver.error("expected an expression");
-				}
-			}
-			Some(crate::PrattAtom::Rule(rule)) => {
-				self.drive_subtree(rule, driver);
-			}
-			None => driver.error("expression rule has no atom"),
-		}
-	}
-
-	/// Parse `rule` as a bounded subtree on the same `driver` — used for a Pratt atom and a
-	/// `Tail` led's rule. A deterministic subtree (the forking driver runs the climb on its own
-	/// stack, so a forking atom is already resolved before replay reaches here).
-	fn drive_subtree(&self, rule: usize, driver: &mut impl ParseDriver) {
-		let mut stack = vec![Frame::Symbol(Symbol::NonTerminal(rule))];
-		let mut modes = Vec::new();
-		self.drive_core(&mut stack, &mut modes, driver);
-	}
-
-	/// Drive the deterministic PDA over a fixed id stream, collecting the flat [`Event`]
-	/// log. Tests a compiled table in isolation (no lexer, no forking); the runtime path
-	/// is [`parse`](crate::parse). See [`drive`](Self::drive).
-	pub fn parse(&self, terminals: impl IntoIterator<Item = usize>) -> Vec<Event> {
-		let mut driver = EventDriver::new(terminals.into_iter().collect());
-		self.drive(&mut driver);
-		driver.events
-	}
-
-	/// Parse a fixed id stream with the **forking** PDA, returning the winning
-	/// reading's [`Event`] log (or `None` if none accepts).
-	///
-	/// Where [`parse`](Self::parse) assumes a single LL(1) production per cell,
-	/// this branches on conflict cells ([`lookup_all`](Self::lookup_all)): at a
-	/// conflict it clones the thread once per production, advances all live threads
-	/// in lockstep, prunes those that mismatch, and accepts the first thread whose
-	/// stack empties with all input consumed (production order is the tie-break).
-	/// This is the engine behind handling constructs LL(1) can't express
-	/// (arrow-vs-paren, etc.); it operates on ids here, so lexer modes are tracked
-	/// on each thread's stack but don't yet affect tokenization (that arrives with
-	/// the lexer-fused forking driver). Bounded by a thread cap for safety.
-	pub fn fork_parse(&self, terminals: impl IntoIterator<Item = usize>) -> Option<Vec<Event>> {
-		const MAX_THREADS: usize = 10_000;
-		const MAX_ROUNDS: usize = 1_000_000;
-
-		let ids: Vec<usize> = terminals.into_iter().collect();
-		let mut work = vec![ForkThread {
-			stack: vec![Frame::Symbol(Symbol::NonTerminal(self.start))],
-			modes: Vec::new(),
-			pos: 0,
-			events: Vec::new(),
-		}];
-
-		for _round in 0..MAX_ROUNDS {
-			if work.is_empty() || work.len() > MAX_THREADS {
-				break;
-			}
-			let mut next = Vec::with_capacity(work.len());
-			for mut thread in work {
-				match self.fork_step(&mut thread, &ids) {
-					ForkStep::Parked => next.push(thread),
-					ForkStep::Fork(children) => next.extend(children),
-					// First acceptor wins; threads are kept in production order, so
-					// this is the production-priority tie-break.
-					ForkStep::Accept => return Some(thread.events),
-					ForkStep::Dead => {}
-				}
-			}
-			work = next;
-		}
-		None
-	}
-
-	/// Drive one thread until it consumes a terminal, forks, accepts, or dies.
-	fn fork_step(&self, thread: &mut ForkThread, ids: &[usize]) -> ForkStep {
-		loop {
-			let Some(frame) = thread.stack.pop() else {
-				// Stack empty: a full parse iff every input terminal was consumed.
-				return if thread.pos == ids.len() {
-					ForkStep::Accept
-				} else {
-					ForkStep::Dead
-				};
-			};
-
-			match frame {
-				Frame::Close(rule) => {
-					thread.modes.pop();
-					if !self.is_transparent(rule) {
-						thread.events.push(Event::Close);
-					}
-				}
-				Frame::Symbol(Symbol::Terminal(term)) => {
-					let current = ids.get(thread.pos).copied().unwrap_or(EOF_ID);
-					if current == term {
-						thread.events.push(Event::Advance {
-							mode: 0,
-							rekind: None,
-						});
-						thread.pos += 1;
-						return ForkStep::Parked;
-					}
-					return ForkStep::Dead;
-				}
-				Frame::Symbol(Symbol::NonTerminal(rule)) => {
-					let current = ids.get(thread.pos).copied().unwrap_or(EOF_ID);
-					let prods = self.lookup_all(rule, current);
-					match prods.len() {
-						0 => return ForkStep::Dead,
-						1 => {
-							let prod = prods[0].to_vec();
-							self.fork_expand(thread, rule, &prod);
-						}
-						_ => {
-							let prods: Vec<Vec<Symbol>> = prods.iter().map(|p| p.to_vec()).collect();
-							let children = prods
-								.iter()
-								.map(|prod| {
-									let mut child = thread.clone();
-									self.fork_expand(&mut child, rule, prod);
-									child
-								})
-								.collect();
-							return ForkStep::Fork(children);
-						}
-					}
-				}
-			}
-		}
-	}
-
-	/// Enter `rule` via `prod`: emit `Open` (unless transparent), push the rule's
-	/// mode and a `Close` marker, then the production's symbols (so the first is on
-	/// top).
-	fn fork_expand(&self, thread: &mut ForkThread, rule: usize, prod: &[Symbol]) {
-		if !self.is_transparent(rule) {
-			thread.events.push(Event::Open(rule));
-		}
-		let active = thread.modes.last().copied().unwrap_or(0);
-		thread.modes.push(self.lex_mode_or(rule, active));
-		thread.stack.push(Frame::Close(rule));
-		for sym in prod.iter().rev() {
-			thread.stack.push(Frame::Symbol(*sym));
-		}
-	}
 }
 
 /// Error returned by [`ParseTable::deserialize`].
@@ -1115,8 +573,8 @@ pub enum DeserializeError {
 //   [1]  trivia_policy (u8 tag)
 //   array terminal_names    (u64 len, then for each: u64 byte_len, UTF-8 bytes)
 //   array rule_names        (same)
-//   array terminal_trivia   (u64 len, then for each: u8 bool)
 //   array rule_transparent  (u64 len, then for each: u8 bool)
+//   array rule_greedy       (u64 len, then for each: u8 bool)
 //   array lex_mode          (u64 len, then for each: u64 mode index)
 //   array entries           (u64 len, then for each: u8 tag + optional u64 index)
 //   array productions       (u64 len, then for each: u64 sym_count,
@@ -1127,7 +585,13 @@ pub enum DeserializeError {
 //                              u64 prod_count, u64 prod indices…)
 
 const MAGIC: &[u8; 4] = b"LL1T";
-const VERSION: u8 = 13;
+/// Bumped whenever the layout below changes. 14 dropped the `terminal_trivia` array
+/// (trivia is a property of the token kind now, not the table) and re-encoded the
+/// trivia-policy tag as direction + splitting modifier. A v13 blob has a different layout
+/// from this byte on, so it must be rejected rather than misread.
+// 18 added the `rule_greedy` array (grammar-declared greedy optionals; the driver's fork prune is
+// no longer a runtime heuristic). A v17 blob lacks it, so its layout diverges from that array on.
+const VERSION: u8 = 18;
 
 struct Writer {
 	buf: Vec<u8>,
@@ -1192,6 +656,10 @@ impl Writer {
 				self.u8(1);
 				self.usize(*i);
 			}
+			Symbol::NameSlot(i) => {
+				self.u8(2);
+				self.usize(*i);
+			}
 		}
 	}
 
@@ -1209,50 +677,41 @@ impl Writer {
 		}
 	}
 
-	fn led_form(&mut self, form: LedForm) {
+	fn led_form(&mut self, form: &LedForm) {
 		match form {
 			LedForm::Infix => self.u8(0),
 			LedForm::Postfix => self.u8(1),
 			LedForm::Ternary { separator, mid } => {
 				self.u8(2);
-				self.usize(separator);
-				self.usize(mid);
+				self.usize(*separator);
+				self.usize(*mid);
 			}
 			LedForm::Index { close } => {
 				self.u8(3);
-				self.usize(close);
+				self.usize(*close);
 			}
 			LedForm::Call { separator, close } => {
 				self.u8(4);
-				self.usize(separator);
-				self.usize(close);
+				self.usize(*separator);
+				self.usize(*close);
 			}
 			LedForm::Member { name } => {
 				self.u8(5);
-				self.usize(name);
+				self.usize(*name);
 			}
-			LedForm::Slice { close } => {
+			LedForm::OptionalIndex { close } => {
 				self.u8(6);
-				self.usize(close);
+				self.usize(*close);
 			}
 			LedForm::Tail { rule } => {
 				self.u8(7);
-				self.usize(rule);
+				self.usize(*rule);
 			}
-			LedForm::InfixRep {
-				extra,
-				count,
-				trailing,
-			} => {
+			LedForm::InfixSeq { tail } => {
 				self.u8(8);
-				self.usize(extra);
-				self.u8(count);
-				match trailing {
-					Some(t) => {
-						self.u8(1);
-						self.usize(t);
-					}
-					None => self.u8(0),
+				self.usize(tail.len());
+				for &tok in tail {
+					self.usize(tok);
 				}
 			}
 		}
@@ -1279,11 +738,6 @@ impl ParseTable {
 		w.strings(&self.terminal_names);
 		w.strings(&self.rule_names);
 
-		w.usize(self.terminal_trivia.len());
-		for &is_trivia in &self.terminal_trivia {
-			w.u8(is_trivia as u8);
-		}
-
 		w.usize(self.terminal_contextual.len());
 		for &fallback in &self.terminal_contextual {
 			w.usize(fallback);
@@ -1294,38 +748,25 @@ impl ParseTable {
 			w.usize(fallback);
 		}
 
-		w.usize(self.terminal_assertion.len());
-		for &assertion in &self.terminal_assertion {
-			w.u8(assertion as u8);
-		}
-
-		w.usize(self.terminal_assertion_forbidden.len());
-		for forbidden in &self.terminal_assertion_forbidden {
-			match forbidden {
-				Some(ids) => {
+		w.usize(self.terminal_predicate.len());
+		for predicate in &self.terminal_predicate {
+			match predicate {
+				Some(predicate) => {
 					w.u8(1);
-					w.usize(ids.len());
-					for &id in ids {
-						w.usize(id);
-					}
+					predicate.write(&mut w);
 				}
 				None => w.u8(0),
 			}
 		}
 
-		w.usize(self.terminal_assertion_trigger.len());
-		for &trigger in &self.terminal_assertion_trigger {
-			w.option_usize(trigger);
-		}
-
-		w.usize(self.terminal_assertion_adjacent.len());
-		for &adjacent in &self.terminal_assertion_adjacent {
-			w.u8(adjacent as u8);
-		}
-
 		w.usize(self.rule_transparent.len());
 		for &transparent in &self.rule_transparent {
 			w.u8(transparent as u8);
+		}
+
+		w.usize(self.rule_greedy.len());
+		for &greedy in &self.rule_greedy {
+			w.u8(greedy as u8);
 		}
 
 		w.usize(self.lex_mode.len());
@@ -1381,8 +822,14 @@ impl ParseTable {
 				w.u8(op.left_bp);
 				w.u8(op.right_bp);
 				w.usize(op.node_rule);
-				w.led_form(op.form);
-				w.u8(op.restricted as u8);
+				w.led_form(&op.form);
+				match &op.guard {
+					Some(guard) => {
+						w.u8(1);
+						guard.write(&mut w);
+					}
+					None => w.u8(0),
+				}
 			}
 		}
 
@@ -1412,12 +859,6 @@ impl ParseTable {
 		let terminal_names = r.strings()?;
 		let rule_names = r.strings()?;
 
-		let trivia_len = r.usize()?;
-		let mut terminal_trivia = Vec::with_capacity(trivia_len);
-		for _ in 0..trivia_len {
-			terminal_trivia.push(r.u8()? != 0);
-		}
-
 		let contextual_len = r.usize()?;
 		let mut terminal_contextual = Vec::with_capacity(contextual_len);
 		for _ in 0..contextual_len {
@@ -1430,43 +871,26 @@ impl ParseTable {
 			terminal_member_contextual.push(r.usize()?);
 		}
 
-		let assertion_len = r.usize()?;
-		let mut terminal_assertion = Vec::with_capacity(assertion_len);
-		for _ in 0..assertion_len {
-			terminal_assertion.push(r.u8()? != 0);
-		}
-
-		let forbidden_len = r.usize()?;
-		let mut terminal_assertion_forbidden = Vec::with_capacity(forbidden_len);
-		for _ in 0..forbidden_len {
+		let predicate_len = r.usize()?;
+		let mut terminal_predicate = Vec::with_capacity(predicate_len);
+		for _ in 0..predicate_len {
 			if r.u8()? != 0 {
-				let n = r.usize()?;
-				let mut ids = Vec::with_capacity(n);
-				for _ in 0..n {
-					ids.push(r.usize()?);
-				}
-				terminal_assertion_forbidden.push(Some(ids));
+				terminal_predicate.push(Some(Predicate::read(&mut r)?));
 			} else {
-				terminal_assertion_forbidden.push(None);
+				terminal_predicate.push(None);
 			}
-		}
-
-		let trigger_len = r.usize()?;
-		let mut terminal_assertion_trigger = Vec::with_capacity(trigger_len);
-		for _ in 0..trigger_len {
-			terminal_assertion_trigger.push(r.option_usize()?);
-		}
-
-		let adjacent_len = r.usize()?;
-		let mut terminal_assertion_adjacent = Vec::with_capacity(adjacent_len);
-		for _ in 0..adjacent_len {
-			terminal_assertion_adjacent.push(r.u8()? != 0);
 		}
 
 		let transparent_len = r.usize()?;
 		let mut rule_transparent = Vec::with_capacity(transparent_len);
 		for _ in 0..transparent_len {
 			rule_transparent.push(r.u8()? != 0);
+		}
+
+		let greedy_len = r.usize()?;
+		let mut rule_greedy = Vec::with_capacity(greedy_len);
+		for _ in 0..greedy_len {
+			rule_greedy.push(r.u8()? != 0);
 		}
 
 		let lex_mode_len = r.usize()?;
@@ -1532,14 +956,18 @@ impl ParseTable {
 				let right_bp = r.u8()?;
 				let node_rule = r.usize()?;
 				let form = r.led_form()?;
-				let restricted = r.u8()? != 0;
+				let guard = if r.u8()? != 0 {
+					Some(Predicate::read(&mut r)?)
+				} else {
+					None
+				};
 				led.push(crate::PrattLed {
 					terminal,
 					left_bp,
 					right_bp,
 					node_rule,
 					form,
-					restricted,
+					guard,
 				});
 			}
 			if let Some(slot) = pratt_specs.get_mut(rule) {
@@ -1557,14 +985,11 @@ impl ParseTable {
 			conflicts,
 			follow_sets,
 			recovery_sets,
-			terminal_trivia,
 			terminal_contextual,
 			terminal_member_contextual,
-			terminal_assertion,
-			terminal_assertion_forbidden,
-			terminal_assertion_trigger,
-			terminal_assertion_adjacent,
+			terminal_predicate,
 			rule_transparent,
+			rule_greedy,
 			lex_mode,
 			mode_count,
 			trivia_policy,
@@ -1659,6 +1084,7 @@ impl<'a> Reader<'a> {
 		match tag {
 			0 => Ok(Symbol::Terminal(idx)),
 			1 => Ok(Symbol::NonTerminal(idx)),
+			2 => Ok(Symbol::NameSlot(idx)),
 			v => Err(DeserializeError::InvalidTag {
 				field: "Symbol",
 				value: v,
@@ -1698,20 +1124,20 @@ impl<'a> Reader<'a> {
 			5 => LedForm::Member {
 				name: self.usize()?,
 			},
-			6 => LedForm::Slice {
+			6 => LedForm::OptionalIndex {
 				close: self.usize()?,
 			},
 			7 => LedForm::Tail {
 				rule: self.usize()?,
 			},
-			8 => LedForm::InfixRep {
-				extra: self.usize()?,
-				count: self.u8()?,
-				trailing: match self.u8()? {
-					0 => None,
-					_ => Some(self.usize()?),
-				},
-			},
+			8 => {
+				let len = self.usize()?;
+				let mut tail = Vec::with_capacity(len);
+				for _ in 0..len {
+					tail.push(self.usize()?);
+				}
+				LedForm::InfixSeq { tail }
+			}
 			value => {
 				return Err(DeserializeError::InvalidTag {
 					field: "LedForm",
@@ -1719,167 +1145,5 @@ impl<'a> Reader<'a> {
 				})
 			}
 		})
-	}
-}
-
-#[cfg(test)]
-mod pratt_tests {
-	use super::*;
-	use crate::{PrattAtom, PrattLed, PrattPrefix};
-
-	// num=0, plus=1, star=2, bang=3 ; rules: expr=0 (pratt), binary=1, unary=2.
-	fn arithmetic_table() -> ParseTable {
-		let mut table = ParseTable::new(
-			4,
-			3,
-			vec!["expr".into(), "binary".into(), "unary".into()],
-			vec!["num".into(), "plus".into(), "star".into(), "bang".into()],
-			vec![None; 3 * (4 + 1)],
-			Vec::new(),
-			Vec::new(),
-			vec![Vec::new(); 3],
-			vec![Vec::new(); 3],
-			vec![false; 4],
-			vec![true, false, false], // expr transparent; binary/unary produce nodes
-			vec![0; 3],
-			1,
-			TriviaPolicy::default(),
-			vec![usize::MAX; 4], // no contextual keywords
-			vec![usize::MAX; 4], // no member-name keywords
-			vec![false; 4],      // no assertions
-			vec![None; 4],       // no follow-gated assertions
-			vec![None; 4],       // no two-token assertions
-			vec![false; 4],      // no adjacency assertions
-		);
-		let spec = PrattSpec {
-			atom: Some(PrattAtom::Terminal(0)),
-			prefix: vec![PrattPrefix {
-				terminal: 3,
-				right_bp: 9,
-				node_rule: 2,
-			}],
-			led: vec![
-				PrattLed {
-					terminal: 1,
-					left_bp: 5,
-					right_bp: 6,
-					node_rule: 1,
-					form: LedForm::Infix,
-					restricted: false,
-				},
-				PrattLed {
-					terminal: 2,
-					left_bp: 7,
-					right_bp: 8,
-					node_rule: 1,
-					form: LedForm::Infix,
-					restricted: false,
-				},
-			],
-		};
-		table.set_pratt_specs(vec![Some(spec), None, None]);
-		table
-	}
-
-	#[test]
-	fn precedence_yields_a_flat_right_nested_tree() {
-		// `num + num * num` ⇒ binary(num, +, binary(num, *, num)): `*` binds tighter,
-		// and the tree is flat (two `binary` (rule 1) nodes, no precedence tiers).
-		let events = arithmetic_table().parse([0, 1, 0, 2, 0]);
-		assert_eq!(
-			events,
-			vec![
-				Event::Open(1), // outer binary
-				Event::Advance {
-					mode: 0,
-					rekind: None
-				}, // num
-				Event::Advance {
-					mode: 0,
-					rekind: None
-				}, // +
-				Event::Open(1), // inner binary
-				Event::Advance {
-					mode: 0,
-					rekind: None
-				}, // num
-				Event::Advance {
-					mode: 0,
-					rekind: None
-				}, // *
-				Event::Advance {
-					mode: 0,
-					rekind: None
-				}, // num
-				Event::Close,   // inner
-				Event::Close,   // outer
-			]
-		);
-	}
-
-	#[test]
-	fn prefix_operator_wraps_its_operand() {
-		// `! num` ⇒ unary(!, num) (rule 2).
-		let events = arithmetic_table().parse([3, 0]);
-		assert_eq!(
-			events,
-			vec![
-				Event::Open(2),
-				Event::Advance {
-					mode: 0,
-					rekind: None
-				},
-				Event::Advance {
-					mode: 0,
-					rekind: None
-				},
-				Event::Close
-			]
-		);
-	}
-
-	#[test]
-	fn left_associativity_from_binding_powers() {
-		// `num + num + num` ⇒ binary(binary(num,+,num),+,num).
-		let events = arithmetic_table().parse([0, 1, 0, 1, 0]);
-		assert_eq!(
-			events,
-			vec![
-				Event::Open(1),
-				Event::Open(1),
-				Event::Advance {
-					mode: 0,
-					rekind: None
-				},
-				Event::Advance {
-					mode: 0,
-					rekind: None
-				},
-				Event::Advance {
-					mode: 0,
-					rekind: None
-				},
-				Event::Close,
-				Event::Advance {
-					mode: 0,
-					rekind: None
-				},
-				Event::Advance {
-					mode: 0,
-					rekind: None
-				},
-				Event::Close,
-			]
-		);
-	}
-
-	#[test]
-	fn pratt_spec_survives_serialization() {
-		let table = arithmetic_table();
-		let restored = ParseTable::deserialize(&table.serialize()).expect("round-trips");
-		assert_eq!(
-			restored.parse([0, 1, 0, 2, 0]),
-			table.parse([0, 1, 0, 2, 0])
-		);
 	}
 }

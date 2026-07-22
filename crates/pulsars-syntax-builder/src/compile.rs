@@ -5,8 +5,8 @@ use fxhash::FxHashMap;
 use crate::{
 	expression::{OperatorPosition, Pratt},
 	terminal::DEFAULT_MODE,
-	Conflict, Expression, LanguageError, LedForm, Rule, ParseTable, PrattAtom, PrattLed,
-	PrattPrefix, PrattSpec, Symbol, Terminal, TriviaPolicy,
+	Conflict, Expression, Guard, LanguageError, LedForm, ParseTable, PrattAtom, PrattLed,
+	PrattPrefix, PrattSpec, Predicate, Rule, Symbol, Terminal, TriviaPolicy,
 };
 
 /// Compile a validated set of terminals + rules into an LL(1) [`ParseTable`].
@@ -117,10 +117,30 @@ pub(crate) fn mode_layout(terminals: &[Terminal]) -> ModeLayout {
 	}
 }
 
+/// Lower a builder [`Guard`] (terminal references) into the runtime [`Predicate`] (terminal
+/// ids), resolving each `TokenIn` set through `idx` into a sorted, deduplicated id set.
+fn lower_guard(guard: &Guard, idx: &FxHashMap<String, usize>) -> Predicate {
+	match guard {
+		Guard::Break => Predicate::Break,
+		Guard::Adjacent => Predicate::Adjacent,
+		Guard::TokenIn { offset, set } => {
+			let mut ids: Vec<usize> = set.iter().map(|t| idx[t.value()]).collect();
+			ids.sort_unstable();
+			ids.dedup();
+			Predicate::TokenIn {
+				offset: *offset,
+				set: ids,
+			}
+		}
+		Guard::Not(inner) => Predicate::Not(Box::new(lower_guard(inner, idx))),
+		Guard::All(members) => Predicate::All(members.iter().map(|m| lower_guard(m, idx)).collect()),
+		Guard::Any(members) => Predicate::Any(members.iter().map(|m| lower_guard(m, idx)).collect()),
+	}
+}
+
 struct Compiler {
 	terminal_idx: FxHashMap<String, usize>,
 	terminal_names: Vec<String>,
-	terminal_trivia: Vec<bool>,
 	trivia_policy: TriviaPolicy,
 	rule_idx: FxHashMap<usize, usize>,
 	rule_names: Vec<String>,
@@ -130,6 +150,10 @@ struct Compiler {
 	recovery_sets: Vec<Vec<usize>>,
 	/// `rule_transparent[rule] = true` for synthetic `Repeat` rules (no node).
 	rule_transparent: Vec<bool>,
+	/// `rule_greedy[rule] = true` for a synthetic `Optional` rule marked greedy ([`opt_greedy`]):
+	/// the driver commits to the non-empty production wherever its first token is present, dropping
+	/// the empty reading. Set only on `__opt_*` rules; every other rule is non-greedy.
+	rule_greedy: Vec<bool>,
 	/// `pratt_specs[rule] = Some` for a Pratt expression rule (by original rule id).
 	pratt_specs: Vec<Option<PrattSpec>>,
 	/// `terminal_modes[terminal] = the lexer-mode indices the terminal lives in`.
@@ -148,18 +172,13 @@ struct Compiler {
 	/// `terminal_member_contextual[terminal] = the fallback (identifier) terminal id`
 	/// for a member-name keyword (`obj.class`), else `usize::MAX`.
 	terminal_member_contextual: Vec<usize>,
-	/// `terminal_assertion[terminal] = true` for a zero-width assertion (a
-	/// `no_line_terminator` guard): nullable, empty FIRST, never lexed.
+	/// `terminal_assertion[terminal] = true` for a zero-width assertion: nullable, empty FIRST,
+	/// never lexed. Kept for the compiler's own FIRST-set logic; the table derives it from
+	/// [`terminal_predicate`](Self::terminal_predicate) instead.
 	terminal_assertion: Vec<bool>,
-	/// `terminal_assertion_forbidden[terminal] = Some(forbidden ids)` for a follow-gated
-	/// assertion (`not_followed_by_one_of`); `None` otherwise.
-	terminal_assertion_forbidden: Vec<Option<Vec<usize>>>,
-	/// `terminal_assertion_trigger[terminal] = Some(trigger id)` for a two-token assertion
-	/// (`not_followed_after`); `None` otherwise.
-	terminal_assertion_trigger: Vec<Option<usize>>,
-	/// `terminal_assertion_adjacent[terminal] = true` for an adjacency assertion
-	/// (`adjacent`): the trivia gap before the guarded token must be empty. `false` otherwise.
-	terminal_assertion_adjacent: Vec<bool>,
+	/// `terminal_predicate[terminal] = Some(predicate)` for a zero-width assertion, `None`
+	/// otherwise — the guard the driver evaluates against the lookahead.
+	terminal_predicate: Vec<Option<Predicate>>,
 }
 
 impl Compiler {
@@ -173,24 +192,18 @@ impl Compiler {
 
 		let mut terminal_idx = FxHashMap::default();
 		let mut terminal_names = Vec::new();
-		let mut terminal_trivia = Vec::new();
 		let mut terminal_assertion = Vec::new();
-		let mut terminal_assertion_adjacent = Vec::new();
 		let mut contextual_value: Vec<Option<String>> = Vec::new();
 		let mut member_value: Vec<Option<String>> = Vec::new();
-		let mut forbidden_value: Vec<Option<Vec<String>>> = Vec::new();
-		let mut trigger_value: Vec<Option<String>> = Vec::new();
+		let mut guard_value: Vec<Option<Guard>> = Vec::new();
 		for t in terminals {
 			terminal_idx.entry(t.value().to_owned()).or_insert_with(|| {
 				let id = terminal_names.len();
 				terminal_names.push(t.name().to_owned());
-				terminal_trivia.push(t.is_trivia());
 				terminal_assertion.push(t.is_assertion());
-				terminal_assertion_adjacent.push(t.is_assertion_adjacent());
 				contextual_value.push(t.contextual_fallback().map(str::to_owned));
 				member_value.push(t.member_fallback().map(str::to_owned));
-				forbidden_value.push(t.assertion_forbidden().map(<[String]>::to_vec));
-				trigger_value.push(t.assertion_trigger().map(str::to_owned));
+				guard_value.push(t.guard().cloned());
 				id
 			});
 		}
@@ -206,23 +219,11 @@ impl Compiler {
 			.iter()
 			.map(|v| v.as_deref().map_or(usize::MAX, |val| terminal_idx[val]))
 			.collect();
-		// For a follow-gated assertion, the forbidden lookahead terminals, resolved to ids
-		// (a sorted set); `None` for every non-follow-assertion terminal.
-		let terminal_assertion_forbidden: Vec<Option<Vec<usize>>> = forbidden_value
+		// Lower each assertion's guard (terminal references) into the runtime predicate
+		// (terminal ids the driver evaluates against the lookahead).
+		let terminal_predicate: Vec<Option<Predicate>> = guard_value
 			.iter()
-			.map(|v| {
-				v.as_ref().map(|vals| {
-					let mut ids: Vec<usize> = vals.iter().map(|val| terminal_idx[val]).collect();
-					ids.sort_unstable();
-					ids.dedup();
-					ids
-				})
-			})
-			.collect();
-		// For a two-token assertion, the trigger terminal resolved to its id; `None` otherwise.
-		let terminal_assertion_trigger: Vec<Option<usize>> = trigger_value
-			.iter()
-			.map(|v| v.as_deref().map(|val| terminal_idx[val]))
+			.map(|g| g.as_ref().map(|g| lower_guard(g, &terminal_idx)))
 			.collect();
 
 		let mut rule_idx = FxHashMap::default();
@@ -246,25 +247,34 @@ impl Compiler {
 		Self {
 			terminal_idx,
 			terminal_names,
-			terminal_trivia,
 			trivia_policy,
 			rule_idx,
 			rule_names,
 			rule_prods: vec![Vec::new(); rules.len()],
 			recovery_sets,
 			rule_transparent: vec![false; rules.len()],
+			rule_greedy: vec![false; rules.len()],
 			pratt_specs: vec![None; rules.len()],
 			terminal_modes,
 			mode_count,
 			terminal_contextual,
 			terminal_member_contextual,
 			terminal_assertion,
-			terminal_assertion_forbidden,
-			terminal_assertion_trigger,
-			terminal_assertion_adjacent,
+			terminal_predicate,
 			mode_index,
 			rule_mode_name,
 		}
+	}
+
+	/// The lexer-mode index `rule` is pinned to (via `Rule::in_mode`), or `None` if it inherits
+	/// its caller's mode. Available during FOLLOW computation because it reads only the pinned
+	/// mode *names*, not the resolved `lex_mode` table (which is built later).
+	fn pinned_mode(&self, rule: usize) -> Option<usize> {
+		self
+			.rule_mode_name
+			.get(rule)
+			.and_then(Option::as_ref)
+			.map(|name| self.mode_index[name])
 	}
 
 	/// Lower a builder `Pratt` (terminal/rule references) into the runtime
@@ -294,15 +304,15 @@ impl Compiler {
 					right_bp: *right_bp,
 					node_rule,
 					form: LedForm::Infix,
-					restricted: false,
+					guard: None,
 				}),
-				OperatorPosition::Postfix { left_bp, restricted } => led.push(PrattLed {
+				OperatorPosition::Postfix { left_bp, guard } => led.push(PrattLed {
 					terminal,
 					left_bp: *left_bp,
 					right_bp: 0,
 					node_rule,
 					form: LedForm::Postfix,
-					restricted: *restricted,
+					guard: guard.as_ref().map(|g| lower_guard(g, &self.terminal_idx)),
 				}),
 				OperatorPosition::Ternary {
 					left_bp,
@@ -318,7 +328,7 @@ impl Compiler {
 						separator: term(separator),
 						mid: self.rule_idx[&mid.key()],
 					},
-					restricted: false,
+					guard: None,
 				}),
 				OperatorPosition::Index { left_bp, close } => led.push(PrattLed {
 					terminal,
@@ -326,7 +336,7 @@ impl Compiler {
 					right_bp: 0,
 					node_rule,
 					form: LedForm::Index { close: term(close) },
-					restricted: false,
+					guard: None,
 				}),
 				OperatorPosition::Call {
 					left_bp,
@@ -341,7 +351,7 @@ impl Compiler {
 						separator: term(separator),
 						close: term(close),
 					},
-					restricted: false,
+					guard: None,
 				}),
 				OperatorPosition::Member { left_bp, name } => led.push(PrattLed {
 					terminal,
@@ -349,17 +359,17 @@ impl Compiler {
 					right_bp: 0,
 					node_rule,
 					form: LedForm::Member { name: term(name) },
-					restricted: false,
+					guard: None,
 				}),
-				OperatorPosition::Slice { left_bp, close } => led.push(PrattLed {
+				OperatorPosition::OptionalIndex { left_bp, close } => led.push(PrattLed {
 					terminal,
 					left_bp: *left_bp,
 					right_bp: 0,
 					node_rule,
-					form: LedForm::Slice { close: term(close) },
-					restricted: false,
+					form: LedForm::OptionalIndex { close: term(close) },
+					guard: None,
 				}),
-				OperatorPosition::Cast { left_bp, rule } => led.push(PrattLed {
+				OperatorPosition::TailRule { left_bp, rule } => led.push(PrattLed {
 					terminal,
 					left_bp: *left_bp,
 					right_bp: 0,
@@ -367,25 +377,21 @@ impl Compiler {
 					form: LedForm::Tail {
 						rule: self.rule_idx[&rule.key()],
 					},
-					restricted: false,
+					guard: None,
 				}),
-				OperatorPosition::InfixRep {
+				OperatorPosition::InfixSeq {
 					left_bp,
 					right_bp,
-					extra,
-					count,
-					trailing,
+					tail,
 				} => led.push(PrattLed {
 					terminal,
 					left_bp: *left_bp,
 					right_bp: *right_bp,
 					node_rule,
-					form: LedForm::InfixRep {
-						extra: term(extra),
-						count: *count,
-						trailing: trailing.as_ref().map(term),
+					form: LedForm::InfixSeq {
+						tail: tail.iter().map(term).collect(),
 					},
-					restricted: false,
+					guard: None,
 				}),
 			}
 		}
@@ -399,11 +405,14 @@ impl Compiler {
 			Expression::Terminal(t) => {
 				vec![vec![Symbol::Terminal(self.terminal_idx[t.value()])]]
 			}
+			Expression::NameSlot(t) => {
+				vec![vec![Symbol::NameSlot(self.terminal_idx[t.value()])]]
+			}
 			Expression::Rule(r) => {
 				vec![vec![Symbol::NonTerminal(self.rule_idx[&r.key()])]]
 			}
 			Expression::Named(_, _, inner) => self.normalize(inner),
-			Expression::Optional(inner) => {
+			Expression::Optional { inner, greedy } => {
 				// Introduce a synthetic rule:  O = inner | ε.
 				//
 				// Inlining the ε alternative here instead would duplicate it across
@@ -417,6 +426,9 @@ impl Compiler {
 				self.rule_names.push(format!("__opt_{s}"));
 				self.recovery_sets.push(Vec::new());
 				self.rule_transparent.push(true);
+				// A greedy optional carries its declared preference on the synthetic rule; the driver
+				// reads it to drop the ε reading when `inner`'s first token is present.
+				self.rule_greedy.push(*greedy);
 
 				let mut prods = self.normalize(inner);
 				prods.push(Vec::new()); // ε
@@ -458,6 +470,7 @@ impl Compiler {
 				self.rule_names.push(format!("__rep_{s}"));
 				self.recovery_sets.push(Vec::new());
 				self.rule_transparent.push(true);
+				self.rule_greedy.push(false);
 
 				let inner_alts = self.normalize(inner);
 				let mut prods: Vec<Vec<Symbol>> = inner_alts
@@ -487,6 +500,16 @@ impl Compiler {
 		let rule_count = self.rule_prods.len();
 		let total_cols = terminal_count + 1;
 
+		// Reverse of `terminal_member_contextual`: for each identifier, the name-fallback
+		// keywords that re-kind to it. A `NameSlot` for that identifier has all of them in FIRST,
+		// so a keyword lookahead dispatches into the slot's production.
+		let mut name_fallback_of: Vec<Vec<usize>> = vec![Vec::new(); terminal_count];
+		for (keyword, &ident) in self.terminal_member_contextual.iter().enumerate() {
+			if ident != usize::MAX {
+				name_fallback_of[ident].push(keyword);
+			}
+		}
+
 		// ── FIRST sets ─────────────────────────────────────────────────────
 		let mut first_nullable: Vec<bool> = vec![false; rule_count];
 		let mut first_tokens: Vec<HashSet<usize>> = vec![HashSet::new(); rule_count];
@@ -496,8 +519,13 @@ impl Compiler {
 			changed = false;
 			for r in 0..rule_count {
 				for alt in &self.rule_prods[r] {
-					let (null, tokens) =
-						first_of_prod(alt, &first_nullable, &first_tokens, &self.terminal_assertion);
+					let (null, tokens) = first_of_prod(
+						alt,
+						&first_nullable,
+						&first_tokens,
+						&self.terminal_assertion,
+						&name_fallback_of,
+					);
 					if null && !first_nullable[r] {
 						first_nullable[r] = true;
 						changed = true;
@@ -544,6 +572,7 @@ impl Compiler {
 								&first_nullable,
 								&first_tokens,
 								&self.terminal_assertion,
+								&name_fallback_of,
 							);
 
 							for t in &suffix_first {
@@ -598,9 +627,20 @@ impl Compiler {
 					// a cast is a rarer, genuinely mode-crossing case.)
 					for led in &spec.led {
 						if let LedForm::Tail { rule: tail } = led.form {
+							// The tail rule reduces by lexing its lookahead in the mode it runs in, so
+							// only seed tokens that mode can read. That is the tail's own pinned mode if
+							// it has one, else the pratt rule's (the tail is entered from this led), else
+							// mode 0 for a fully-inheriting chain rooted at the default.
+							let tail_mode = self
+								.pinned_mode(tail)
+								.or_else(|| self.pinned_mode(r))
+								.unwrap_or(0);
 							for &t in &seeds {
 								let mode_ok = t >= terminal_count
-									|| self.terminal_modes.get(t).is_some_and(|m| m.contains(&0));
+									|| self
+										.terminal_modes
+										.get(t)
+										.is_some_and(|m| m.contains(&tail_mode));
 								if mode_ok && follow[tail].insert(t) {
 									changed = true;
 								}
@@ -631,8 +671,13 @@ impl Compiler {
 		for r in 0..rule_count {
 			for alt in &self.rule_prods[r] {
 				let prod_idx = productions.len();
-				let (null, first_of_alt) =
-					first_of_prod(alt, &first_nullable, &first_tokens, &self.terminal_assertion);
+				let (null, first_of_alt) = first_of_prod(
+					alt,
+					&first_nullable,
+					&first_tokens,
+					&self.terminal_assertion,
+					&name_fallback_of,
+				);
 
 				// The slots this production claims: FIRST(alt), plus FOLLOW(r) when
 				// the production can derive ε. A set, so a slot in both is claimed once.
@@ -712,7 +757,10 @@ impl Compiler {
 			changed = false;
 			for a in 0..rule_count {
 				let modes = body_mode(&entry, a);
-				for b in rule_refs(&self.rule_prods[a], self.pratt_specs.get(a).and_then(Option::as_ref)) {
+				for b in rule_refs(
+					&self.rule_prods[a],
+					self.pratt_specs.get(a).and_then(Option::as_ref),
+				) {
 					for &m in &modes {
 						if entry[b].insert(m) {
 							changed = true;
@@ -771,17 +819,14 @@ impl Compiler {
 			conflict_cells,
 			follow_sets,
 			self.recovery_sets,
-			self.terminal_trivia,
 			self.rule_transparent,
+			self.rule_greedy,
 			lex_mode,
 			self.mode_count,
 			self.trivia_policy,
 			self.terminal_contextual,
 			self.terminal_member_contextual,
-			self.terminal_assertion,
-			self.terminal_assertion_forbidden,
-			self.terminal_assertion_trigger,
-			self.terminal_assertion_adjacent,
+			self.terminal_predicate,
 		);
 		// Pratt specs are by original rule id; pad to the final rule count (synthetic
 		// `Repeat`/`Optional` rules, appended during normalize, are never Pratt rules).
@@ -809,6 +854,7 @@ fn first_of_prod(
 	first_nullable: &[bool],
 	first_tokens: &[HashSet<usize>],
 	terminal_assertion: &[bool],
+	name_fallback_of: &[Vec<usize>],
 ) -> (bool, HashSet<usize>) {
 	let mut tokens: HashSet<usize> = HashSet::new();
 	for sym in prod {
@@ -821,6 +867,14 @@ fn first_of_prod(
 					continue;
 				}
 				tokens.insert(*t);
+				return (false, tokens);
+			}
+			// A name slot must be consumed like a terminal, and contributes to FIRST both its
+			// identifier and every name-fallback keyword that re-kinds to it — so a keyword
+			// lookahead dispatches into the slot's production, not only an identifier one.
+			Symbol::NameSlot(t) => {
+				tokens.insert(*t);
+				tokens.extend(name_fallback_of.get(*t).into_iter().flatten().copied());
 				return (false, tokens);
 			}
 			Symbol::NonTerminal(r) => {
@@ -842,19 +896,16 @@ fn pratt_operand_followers(spec: &PrattSpec) -> Vec<usize> {
 	let mut out = Vec::new();
 	for led in &spec.led {
 		out.push(led.terminal);
-		match led.form {
+		match &led.form {
 			LedForm::Infix | LedForm::Postfix | LedForm::Tail { .. } => {}
-			LedForm::Ternary { separator, .. } => out.push(separator),
-			LedForm::Index { close } | LedForm::Slice { close } => out.push(close),
+			LedForm::Ternary { separator, .. } => out.push(*separator),
+			LedForm::Index { close } | LedForm::OptionalIndex { close } => out.push(*close),
 			LedForm::Call { separator, close } => {
-				out.push(separator);
-				out.push(close);
+				out.push(*separator);
+				out.push(*close);
 			}
-			LedForm::Member { name } => out.push(name),
-			LedForm::InfixRep { extra, trailing, .. } => {
-				out.push(extra);
-				out.extend(trailing);
-			}
+			LedForm::Member { name } => out.push(*name),
+			LedForm::InfixSeq { tail } => out.extend(tail.iter().copied()),
 		}
 	}
 	out
@@ -899,7 +950,7 @@ fn direct_terminals(prods: &[Vec<Symbol>], pratt: Option<&PrattSpec>) -> Vec<usi
 	let mut terms = Vec::new();
 	for alt in prods {
 		for sym in alt {
-			if let Symbol::Terminal(t) = sym {
+			if let Symbol::Terminal(t) | Symbol::NameSlot(t) = sym {
 				terms.push(*t);
 			}
 		}
@@ -913,18 +964,15 @@ fn direct_terminals(prods: &[Vec<Symbol>], pratt: Option<&PrattSpec>) -> Vec<usi
 		}
 		for led in &spec.led {
 			terms.push(led.terminal);
-			match led.form {
-				LedForm::Ternary { separator, .. } => terms.push(separator),
-				LedForm::Index { close } | LedForm::Slice { close } => terms.push(close),
+			match &led.form {
+				LedForm::Ternary { separator, .. } => terms.push(*separator),
+				LedForm::Index { close } | LedForm::OptionalIndex { close } => terms.push(*close),
 				LedForm::Call { separator, close } => {
-					terms.push(separator);
-					terms.push(close);
+					terms.push(*separator);
+					terms.push(*close);
 				}
-				LedForm::Member { name } => terms.push(name),
-				LedForm::InfixRep { extra, trailing, .. } => {
-					terms.push(extra);
-					terms.extend(trailing);
-				}
+				LedForm::Member { name } => terms.push(*name),
+				LedForm::InfixSeq { tail } => terms.extend(tail.iter().copied()),
 				LedForm::Infix | LedForm::Postfix | LedForm::Tail { .. } => {}
 			}
 		}

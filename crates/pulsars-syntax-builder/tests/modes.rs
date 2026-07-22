@@ -143,7 +143,9 @@ fn a_terminal_missing_from_a_reachable_mode_is_rejected() {
 		rule("atom2", |_| alt((&word(), &stray())))
 	}
 	fn expr2() -> Rule {
-		rule("expr2", |_| pratt(&atom2(), [infix(&plus(), &binary(), 1, 2)]))
+		rule("expr2", |_| {
+			pratt(&atom2(), [infix(&plus(), &binary(), 1, 2)])
+		})
 	}
 	fn group2() -> Rule {
 		rule("group2", |_| seq((&lparen(), &expr2(), &rparen())))
@@ -165,7 +167,9 @@ fn a_terminal_missing_from_a_reachable_mode_is_rejected() {
 	match result {
 		Err(LanguageError::ModeMismatch(errors)) => {
 			assert!(
-				errors.iter().any(|e| e.contains("stray") && e.contains("expr")),
+				errors
+					.iter()
+					.any(|e| e.contains("stray") && e.contains("expr")),
 				"expected a stray/expr mismatch, got {errors:?}"
 			);
 		}

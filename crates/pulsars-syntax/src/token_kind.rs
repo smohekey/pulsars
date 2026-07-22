@@ -58,10 +58,9 @@ pub trait TokenKind: Copy + Debug + PartialEq + Hash {
 	}
 
 	/// Whether a token of this kind may only match at **byte offset 0** of the source — a
-	/// start-of-input anchor. False for almost every kind; the `#!` hashbang comment (§12.5)
-	/// uses it (it is only a hashbang at the very start). The lexer vetoes a match of this kind
-	/// when the token does not begin at offset 0. The builder generates the override for
-	/// languages that need it.
+	/// start-of-input anchor. False for almost every kind; a grammar uses it for a token defined
+	/// only at the very start of input. The lexer vetoes a match of this kind when the token does
+	/// not begin at offset 0. The builder generates the override for languages that need it.
 	fn is_start_anchored(&self) -> bool {
 		false
 	}
@@ -72,6 +71,16 @@ pub trait TokenKind: Copy + Debug + PartialEq + Hash {
 	/// [`strip_trivia`](crate::strip_trivia) needs no parse table. False for almost every kind;
 	/// the builder generates the override for languages that declare trivia terminals.
 	fn is_trivia(&self) -> bool {
+		false
+	}
+
+	/// Whether this trivia kind is **breaking**: it carries a boundary. A node close places
+	/// trailing trivia up to and including a breaking token, and a zero-width break guard
+	/// treats it as a break — the single grammar-declared notion of a break, so placement and
+	/// parsing cannot disagree about one. False for almost every kind; the builder generates
+	/// the override for languages that declare a breaking trivia terminal. Only meaningful
+	/// when [`is_trivia`](Self::is_trivia) is also true.
+	fn is_breaking(&self) -> bool {
 		false
 	}
 

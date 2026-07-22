@@ -119,3 +119,30 @@ fn strings_follow_rfc_8259_rather_than_almost() {
 		assert!(errors > 0, "{source:?} is not valid JSON but was accepted");
 	}
 }
+
+#[test]
+fn synthetic_repeat_rules_are_flattened() {
+	// `object` is `{ member (, member)* }`, and the builder turns that `repeat` into a
+	// synthetic rule. Synthetic rules are transparent — they emit no node — so the
+	// members inline directly into `object` rather than nesting under a wrapper the
+	// grammar never named.
+	let table = table();
+	let (tree, _) = parse(&table, r#"{"a":1,"b":2,"c":3}"#);
+
+	let Node::Syntax(root) = tree.root() else {
+		panic!("root should be a syntax node");
+	};
+	assert_eq!(root.kind(), JsonSyntax::Object);
+
+	// Three members and no nested synthetic node: braces, commas and colons are tokens,
+	// the members are the only syntax children.
+	let members = root
+		.children()
+		.iter()
+		.filter(|child| !matches!(child, Node::Token(_)))
+		.count();
+	assert_eq!(
+		members, 3,
+		"members should inline, not nest under a synthetic"
+	);
+}

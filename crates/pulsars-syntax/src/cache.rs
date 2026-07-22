@@ -93,7 +93,13 @@ where
 				// otherwise re-hash the text, on the hottest path in the lexer.
 				let token = Token::with_hash(kind, value, hash);
 
-				entry.insert_with_hasher(hash, NoHash(token.clone()), (), |_| hash);
+				// The closure rehashes *existing* keys when the table grows, so it must hash the
+				// key it is given — `|_| hash` sends every entry to this one's bucket on the
+				// first resize, and every later lookup misses. Reading the memoized header hash
+				// makes that correct and free.
+				entry.insert_with_hasher(hash, NoHash(token.clone()), (), |token| {
+					token.0.structural_hash()
+				});
 
 				token
 			}
@@ -139,7 +145,9 @@ where
 			RawEntryMut::Vacant(entry) => {
 				let syntax = Syntax::new(kind, children.drain(child_range));
 
-				entry.insert_with_hasher(hash, NoHash(syntax.clone()), (), |_| hash);
+				entry.insert_with_hasher(hash, NoHash(syntax.clone()), (), |syntax| {
+					syntax.0.structural_hash()
+				});
 
 				syntax
 			}

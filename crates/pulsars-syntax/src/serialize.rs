@@ -104,12 +104,11 @@ fn read_node<L: Language>(
 		TAG_TOKEN => {
 			let id = reader.usize()?;
 			let text = reader.str()?;
-			let kind = <L::TokenKind as TokenKind>::from_terminal_id(id).ok_or(
-				DeserializeError::UnknownId {
+			let kind =
+				<L::TokenKind as TokenKind>::from_terminal_id(id).ok_or(DeserializeError::UnknownId {
 					field: "terminal id",
 					value: id,
-				},
-			)?;
+				})?;
 			Ok(Node::Token(cache.token(kind, text)))
 		}
 		TAG_SYNTAX => {
@@ -119,12 +118,11 @@ fn read_node<L: Language>(
 			for _ in 0..count {
 				children.push(read_node(reader, cache)?);
 			}
-			let kind = <L::SyntaxKind as SyntaxKind>::from_rule_id(id).ok_or(
-				DeserializeError::UnknownId {
+			let kind =
+				<L::SyntaxKind as SyntaxKind>::from_rule_id(id).ok_or(DeserializeError::UnknownId {
 					field: "rule id",
 					value: id,
-				},
-			)?;
+				})?;
 			let len = children.len();
 			Ok(Node::Syntax(cache.syntax(kind, &mut children, 0..len)))
 		}

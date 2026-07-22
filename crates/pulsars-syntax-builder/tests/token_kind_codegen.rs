@@ -16,10 +16,15 @@ fn plus() -> Terminal {
 	terminal("Plus", || named_token("Plus", "+"))
 }
 fn whitespace() -> Terminal {
-	terminal("Whitespace", || trivia_regex("Whitespace", r"[ \t\n]+"))
+	terminal("Whitespace", || trivia_regex("Whitespace", r"[ \t]+"))
+}
+fn newline() -> Terminal {
+	terminal("Newline", || trivia_regex("Newline", r"[\n]+").breaking())
 }
 fn sum() -> Rule {
-	rule("sum", |_me| seq((&number(), repeat(seq((&plus(), &number()))))))
+	rule("sum", |_me| {
+		seq((&number(), repeat(seq((&plus(), &number())))))
+	})
 }
 
 /// Generate the language, asserting the output is well-formed Rust before returning it.
@@ -74,6 +79,36 @@ fn error_kinds_get_real_ids_so_a_recovered_parse_still_serializes() {
 
 	// Eof is synthetic and never appears in a tree, so it has nothing to serialize.
 	assert!(source.contains("CalcToken::Eof => return ::core::option::Option::None"));
+}
+
+#[test]
+fn a_breaking_trivia_terminal_generates_an_is_breaking_override() {
+	let source = generated(|| vec![whitespace(), newline()]);
+
+	assert!(
+		source.contains("fn is_breaking"),
+		"expected an is_breaking override, got:\n{source}"
+	);
+	// Exactly Newline — an extra arm (e.g. if whitespace were breaking) would change this string.
+	assert!(
+		source.contains("::core::matches!(self, CalcToken::Newline)"),
+		"expected only Newline to be classified as breaking, got:\n{source}"
+	);
+	// Both kinds are still trivia.
+	assert!(
+		source.contains("fn is_trivia"),
+		"expected an is_trivia override, got:\n{source}"
+	);
+}
+
+#[test]
+fn a_grammar_without_breaking_trivia_falls_through_to_the_trait_default() {
+	let source = generated(|| vec![whitespace()]);
+
+	assert!(
+		!source.contains("fn is_breaking"),
+		"expected no is_breaking override, got:\n{source}"
+	);
 }
 
 #[test]

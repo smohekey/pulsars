@@ -1,4 +1,7 @@
-use crate::{Rule, Terminal};
+use crate::{
+	terminal::{break_before, not},
+	Guard, Rule, Terminal,
+};
 
 #[derive(Clone, Debug)]
 pub enum Expression {
@@ -7,7 +10,16 @@ pub enum Expression {
 	/// A named capture: role name, an optional explicit singular for a `Many` role's
 	/// collection mutators (see [`named_as`]), and the captured sub-expression.
 	Named(String, Option<String>, Box<Expression>),
-	Optional(Box<Expression>),
+	/// An optional sub-expression (`inner | ε`). When `greedy`, the driver commits to `inner`
+	/// wherever its first token is present, dropping the empty reading — a grammar-*declared*
+	/// preference (see [`opt_greedy`]), not an engine heuristic. A plain [`opt`] is non-greedy: it
+	/// forks both readings and lets the priority order decide, which can be super-linear on an
+	/// ambiguous optional. Greediness is the author's call — it applies to any optional so marked,
+	/// and a committed `inner` that then fails to match has no ε fallback.
+	Optional {
+		inner: Box<Expression>,
+		greedy: bool,
+	},
 	Alternate(Vec<Expression>),
 	Sequence(Vec<Expression>),
 	Repeat(Box<Expression>),
@@ -23,6 +35,9 @@ pub enum Expression {
 	/// The typed AST layer turns it into a genuine sum (`enum Statement { … }`), the
 	/// statement analogue of what `pratt` does for expressions.
 	Category(Vec<Expression>),
+	/// A **name slot** for the identifier terminal (see [`name_slot`]): matches it, or a
+	/// name-fallback keyword ([`Terminal::name_fallback`]) re-kinded to it, at this position.
+	NameSlot(Terminal),
 }
 
 /// A Pratt expression: the operand it bottoms out at, plus its operators.
@@ -96,13 +111,14 @@ pub enum OperatorPosition {
 	Prefix { right_bp: u8 },
 	/// `lhs op rhs` — `left_bp` gates continuation, `right_bp` is the recursion floor.
 	Infix { left_bp: u8, right_bp: u8 },
-	/// `lhs op` — no right operand; `left_bp` gates continuation. `restricted` marks a
-	/// `[no LineTerminator here]` postfix (ASI: `a [no LT] ++`).
-	Postfix { left_bp: u8, restricted: bool },
-	/// `lhs ? mid : rhs` — `separator` is the `:`. `mid` is the pratt rule for the middle
-	/// operand (the consequent), which may differ from the enclosing rule: ECMAScript's
-	/// ConditionalExpression makes the consequent `[+In]` regardless of context, so a no-in
-	/// expression (a `for` header) still allows `in` between `?` and `:` (§13.10).
+	/// `lhs op` — no right operand; `left_bp` gates continuation. `guard`, when set, is a
+	/// predicate over the operator token the led must satisfy to apply (e.g. `Not(Break)` for a
+	/// break-restricted postfix, so `a⏎++b` is `a` then `++b`).
+	Postfix { left_bp: u8, guard: Option<Guard> },
+	/// `lhs op mid separator rhs` — `separator` is the second operator (the `:` in `?:`).
+	/// `mid` is the pratt rule for the middle operand, which may be a *different* rule than the
+	/// one this operator lives in, so a grammar can parse the middle operand under different
+	/// rules than the outer operands where that matters.
 	Ternary {
 		left_bp: u8,
 		right_bp: u8,
@@ -111,11 +127,11 @@ pub enum OperatorPosition {
 	},
 	/// `lhs [ inner ]`.
 	Index { left_bp: u8, close: Terminal },
-	/// `lhs [ inner? ]` — optional inner (TS `T[]` array / `T[K]` indexed access).
-	Slice { left_bp: u8, close: Terminal },
+	/// `lhs op [ inner? ]` — like `Index`, but the inner expression is optional.
+	OptionalIndex { left_bp: u8, close: Terminal },
 	/// `lhs op <rule>` — the tail is a whole rule, not a sub-expression (TS `expr as
 	/// Type` / `expr satisfies Type`).
-	Cast { left_bp: u8, rule: Rule },
+	TailRule { left_bp: u8, rule: Rule },
 	/// `lhs ( a , b , … )`.
 	Call {
 		left_bp: u8,
@@ -124,16 +140,14 @@ pub enum OperatorPosition {
 	},
 	/// `lhs . name`.
 	Member { left_bp: u8, name: Terminal },
-	/// `lhs op <extra×count> <trailing?> rhs` — a multi-char operator rebuilt from a
-	/// repeated single-char token (JS `>>` / `>>>` from `>`), with an optional differing
-	/// `trailing` token for the `>`-prefixed compound forms (`>=`, `>>=`, `>>>=`).
-	/// Left-assoc if `left_bp < right_bp`.
-	InfixRep {
+	/// `lhs op <tail…> rhs` — a multi-token operator rebuilt from single tokens: the trigger,
+	/// then the exact `tail` sequence, then the right operand. Keeps each piece its own token
+	/// (a shift `>>` is `>` + `[>]`; `>>=` is `>` + `[>, =]`) so runs like `Foo<Bar<T>>=x` split
+	/// cleanly. Left-assoc if `left_bp < right_bp`.
+	InfixSeq {
 		left_bp: u8,
 		right_bp: u8,
-		extra: Terminal,
-		count: u8,
-		trailing: Option<Terminal>,
+		tail: Vec<Terminal>,
 	},
 }
 
@@ -183,18 +197,8 @@ pub fn infix_rep(
 	left_bp: u8,
 	right_bp: u8,
 ) -> PrattOperator {
-	PrattOperator {
-		terminal: op.clone(),
-		node: node.clone(),
-		operator_position: OperatorPosition::InfixRep {
-			left_bp,
-			right_bp,
-			extra: op.clone(),
-			count,
-			trailing: None,
-		},
-		roles: vec![operand("lhs"), operand("rhs")],
-	}
+	let tail: Vec<&Terminal> = std::iter::repeat_n(op, count as usize).collect();
+	infix_seq(op, &tail, node, left_bp, right_bp)
 }
 
 /// Like [`infix_rep`], but the operator's symbol is `count + 1` copies of `op` followed
@@ -210,15 +214,29 @@ pub fn infix_rep_trailing(
 	left_bp: u8,
 	right_bp: u8,
 ) -> PrattOperator {
+	let mut tail: Vec<&Terminal> = std::iter::repeat_n(op, count as usize).collect();
+	tail.push(trailing);
+	infix_seq(op, &tail, node, left_bp, right_bp)
+}
+
+/// An infix operator whose symbol is the trigger `op` followed by the exact token sequence
+/// `tail` (e.g. `op` `>`, `tail` `[>]` for a shift `>>`; `tail` `[>, =]` for `>>=`). Each piece
+/// stays a single token, so overlapping runs like `Foo<Bar<T>>=x` split and close cleanly. The
+/// general form behind [`infix_rep`] / [`infix_rep_trailing`]. Roles `lhs`, `rhs`.
+pub fn infix_seq(
+	op: &Terminal,
+	tail: &[&Terminal],
+	node: &Rule,
+	left_bp: u8,
+	right_bp: u8,
+) -> PrattOperator {
 	PrattOperator {
 		terminal: op.clone(),
 		node: node.clone(),
-		operator_position: OperatorPosition::InfixRep {
+		operator_position: OperatorPosition::InfixSeq {
 			left_bp,
 			right_bp,
-			extra: op.clone(),
-			count,
-			trailing: Some(trailing.clone()),
+			tail: tail.iter().map(|t| (*t).clone()).collect(),
 		},
 		roles: vec![operand("lhs"), operand("rhs")],
 	}
@@ -230,21 +248,33 @@ pub fn postfix(op: &Terminal, node: &Rule, left_bp: u8) -> PrattOperator {
 	PrattOperator {
 		terminal: op.clone(),
 		node: node.clone(),
-		operator_position: OperatorPosition::Postfix { left_bp, restricted: false },
+		operator_position: OperatorPosition::Postfix {
+			left_bp,
+			guard: None,
+		},
 		roles: vec![operand("operand"), operator_token()],
 	}
 }
 
-/// A `[no LineTerminator here]` postfix operator (ASI rule 3): like [`postfix`], but it
-/// only applies when no line terminator precedes the operator, so `a⏎++b` is `a` then
-/// `++b` rather than `a++` then `b`.
-pub fn postfix_restricted(op: &Terminal, node: &Rule, left_bp: u8) -> PrattOperator {
+/// A **guarded** postfix operator: like [`postfix`], but it applies only when `guard` holds
+/// against the operator token — an adjacency-gated, break-required, or break-restricted led.
+pub fn postfix_guarded(op: &Terminal, node: &Rule, left_bp: u8, guard: Guard) -> PrattOperator {
 	PrattOperator {
 		terminal: op.clone(),
 		node: node.clone(),
-		operator_position: OperatorPosition::Postfix { left_bp, restricted: true },
+		operator_position: OperatorPosition::Postfix {
+			left_bp,
+			guard: Some(guard),
+		},
 		roles: vec![operand("operand"), operator_token()],
 	}
+}
+
+/// A **break-restricted** postfix operator: it only applies when no breaking trivia precedes
+/// the operator, so `a⏎++b` is `a` then `++b` rather than `a++` then `b`. A convenience for
+/// [`postfix_guarded`] with `not(break_before())`.
+pub fn postfix_no_break(op: &Terminal, node: &Rule, left_bp: u8) -> PrattOperator {
+	postfix_guarded(op, node, left_bp, not(break_before()))
 }
 
 /// A ternary operator `lhs op mid sep rhs` (e.g. `?:`) producing a `node` node
@@ -290,14 +320,14 @@ pub fn index(op: &Terminal, close: &Terminal, node: &Rule, left_bp: u8) -> Pratt
 	}
 }
 
-/// A slice operator `lhs op inner? close` (e.g. `[ … ]` with an optional inner)
+/// An optional-index operator `lhs op inner? close` (e.g. `[ … ]` with an optional inner)
 /// producing a `node` node (roles `element`, `index` — the optional inner). Models TS
 /// array (`T[]`) and indexed-access (`T[K]`) types with a single operator.
-pub fn slice(op: &Terminal, close: &Terminal, node: &Rule, left_bp: u8) -> PrattOperator {
+pub fn optional_index(op: &Terminal, close: &Terminal, node: &Rule, left_bp: u8) -> PrattOperator {
 	PrattOperator {
 		terminal: op.clone(),
 		node: node.clone(),
-		operator_position: OperatorPosition::Slice {
+		operator_position: OperatorPosition::OptionalIndex {
 			left_bp,
 			close: close.clone(),
 		},
@@ -334,7 +364,7 @@ pub fn tail_led(
 	PrattOperator {
 		terminal: op.clone(),
 		node: node.clone(),
-		operator_position: OperatorPosition::Cast {
+		operator_position: OperatorPosition::TailRule {
 			left_bp,
 			rule: tail_rule.clone(),
 		},
@@ -446,8 +476,35 @@ pub fn category(values: impl Expressions) -> Expression {
 	Expression::Category(values.to_vec())
 }
 
+/// A **non-greedy** optional: `v` or nothing, forking both readings so the priority order picks the
+/// winner. On an *ambiguous* optional (its token also starts what follows) this leaves a losing fork
+/// alive at every occurrence — correct, but potentially super-linear. Use [`opt_greedy`] there.
 pub fn opt(v: impl Into<Expression>) -> Expression {
-	Expression::Optional(Box::new(v.into()))
+	Expression::Optional {
+		inner: Box::new(v.into()),
+		greedy: false,
+	}
+}
+
+/// A **greedy** optional: `v` or nothing, but wherever `v`'s first token is present the driver
+/// commits to `v` and does *not* also try the empty reading. This is the grammar-declared form of
+/// the fork prune — the engine applies it purely from FIRST, with no language-specific knowledge.
+/// The commitment is the author's: it fires for any `v` (multi-token, contextual keyword, guarded),
+/// and once committed there is no ε fallback if `v` fails partway.
+pub fn opt_greedy(v: impl Into<Expression>) -> Expression {
+	Expression::Optional {
+		inner: Box::new(v.into()),
+		greedy: true,
+	}
+}
+
+/// A **name slot** for identifier terminal `ident`: this position matches `ident`, or any
+/// keyword marked [`name_fallback(ident)`](Terminal::name_fallback) re-kinded to it. Lets a
+/// grammar accept a reserved word as a name at a *declared* position (`obj . name_slot(ident)`,
+/// an object key, an import specifier) without the global acceptance of a contextual keyword —
+/// the generalization of the fallback that used to be fixed to the Pratt member led.
+pub fn name_slot(ident: &Terminal) -> Expression {
+	Expression::NameSlot(ident.clone())
 }
 
 pub fn repeat(v: impl Into<Expression>) -> Expression {
@@ -477,5 +534,9 @@ pub fn named_as(
 	singular: impl Into<String>,
 	expression: impl Into<Expression>,
 ) -> Expression {
-	Expression::Named(name.into(), Some(singular.into()), Box::new(expression.into()))
+	Expression::Named(
+		name.into(),
+		Some(singular.into()),
+		Box::new(expression.into()),
+	)
 }

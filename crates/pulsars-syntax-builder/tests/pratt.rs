@@ -7,18 +7,10 @@
 //! generated language.
 
 use pulsars_syntax_builder::{
-	alt, call, infix, member, named_regex, named_token, node, prefix, pratt, rule, seq, terminal,
-	ternary, trivia_regex, Cardinality, Event, Grammar, Language, ParseTable, RoleSlot, RoleTarget,
-	Rule,
+	alt, call, infix, member, named_regex, named_token, node, pratt, prefix, rule, seq, terminal,
+	ternary, trivia_regex, Cardinality, Grammar, Language, ParseTable, RoleSlot, RoleTarget, Rule,
 	Terminal,
 };
-
-fn id(names: &[String], name: &str) -> usize {
-	names
-		.iter()
-		.position(|n| n == name)
-		.unwrap_or_else(|| panic!("no `{name}` in {names:?}"))
-}
 
 /// `expr = pratt(number, ! prefix, + / * infix)`. `*` binds tighter than `+`; both
 /// left-assoc. Atoms are bare `number` tokens.
@@ -63,72 +55,6 @@ fn arithmetic() -> ParseTable {
 	.expect("valid grammar")
 	.compile_forking()
 	.expect("compiles (the node rules `binary`/`unary` are Pratt-defined)")
-}
-
-#[test]
-fn multiplication_binds_tighter_than_addition_flatly() {
-	let table = arithmetic();
-	let number = id(&table.terminal_names, "number");
-	let plus = id(&table.terminal_names, "plus");
-	let star = id(&table.terminal_names, "star");
-	let binary = id(&table.rule_names, "binary");
-
-	// `number + number * number` ⇒ binary(number, +, binary(number, *, number)).
-	let events = table.parse([number, plus, number, star, number]);
-	assert_eq!(
-		events,
-		vec![
-			Event::Open(binary),
-			Event::Advance { mode: 0, rekind: None }, // number
-			Event::Advance { mode: 0, rekind: None }, // +
-			Event::Open(binary),
-			Event::Advance { mode: 0, rekind: None }, // number
-			Event::Advance { mode: 0, rekind: None }, // *
-			Event::Advance { mode: 0, rekind: None }, // number
-			Event::Close,
-			Event::Close,
-		]
-	);
-}
-
-#[test]
-fn prefix_operator_produces_a_unary_node() {
-	let table = arithmetic();
-	let number = id(&table.terminal_names, "number");
-	let bang = id(&table.terminal_names, "bang");
-	let unary = id(&table.rule_names, "unary");
-
-	// `! number` ⇒ unary(!, number).
-	let events = table.parse([bang, number]);
-	assert_eq!(
-		events,
-		vec![Event::Open(unary), Event::Advance { mode: 0, rekind: None }, Event::Advance { mode: 0, rekind: None }, Event::Close]
-	);
-}
-
-#[test]
-fn left_associativity_falls_out_of_binding_powers() {
-	let table = arithmetic();
-	let number = id(&table.terminal_names, "number");
-	let plus = id(&table.terminal_names, "plus");
-	let binary = id(&table.rule_names, "binary");
-
-	// `number + number + number` ⇒ binary(binary(_, +, _), +, _).
-	let events = table.parse([number, plus, number, plus, number]);
-	assert_eq!(
-		events,
-		vec![
-			Event::Open(binary),
-			Event::Open(binary),
-			Event::Advance { mode: 0, rekind: None },
-			Event::Advance { mode: 0, rekind: None },
-			Event::Advance { mode: 0, rekind: None },
-			Event::Close,
-			Event::Advance { mode: 0, rekind: None },
-			Event::Advance { mode: 0, rekind: None },
-			Event::Close,
-		]
-	);
 }
 
 #[test]
@@ -299,12 +225,21 @@ fn a_pratt_operands_role_singularizes_like_a_named_role() {
 	// The built-in `argument` is already singular — the heuristic must leave it alone
 	// rather than corrupting it (the claim `pratt_role` makes in its comment).
 	let ast = generated_ast_with_operands("argument", None);
-	assert!(ast.contains("fn push_argument("), "expected push_argument:\n{ast}");
+	assert!(
+		ast.contains("fn push_argument("),
+		"expected push_argument:\n{ast}"
+	);
 
 	// A plural role name is singularized, exactly as a `named()` role would be.
 	let ast = generated_ast_with_operands("arguments", None);
-	assert!(ast.contains("fn arguments("), "read accessor keeps the plural");
-	assert!(ast.contains("fn push_argument("), "mutator singularizes:\n{ast}");
+	assert!(
+		ast.contains("fn arguments("),
+		"read accessor keeps the plural"
+	);
+	assert!(
+		ast.contains("fn push_argument("),
+		"mutator singularizes:\n{ast}"
+	);
 }
 
 #[test]
@@ -312,7 +247,13 @@ fn an_explicit_pratt_singular_overrides_the_heuristic() {
 	// `axis` is corrupted to `axi` by heuristic singularization, so the author states
 	// the item name — `PrattRole::singular`, the Pratt analogue of `named_as`.
 	let ast = generated_ast_with_operands("axes", Some("axis"));
-	assert!(ast.contains("fn axes("), "read accessor keeps the role name");
+	assert!(
+		ast.contains("fn axes("),
+		"read accessor keeps the role name"
+	);
 	assert!(ast.contains("fn push_axis("), "expected push_axis:\n{ast}");
-	assert!(!ast.contains("push_axi("), "heuristic singular must not leak through");
+	assert!(
+		!ast.contains("push_axi("),
+		"heuristic singular must not leak through"
+	);
 }

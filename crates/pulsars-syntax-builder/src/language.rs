@@ -9,7 +9,7 @@ pub use language_builder::IsComplete;
 use crate::{
 	compile::{compile, compile_forking},
 	expression::OperatorPosition,
-	Expression, LanguageError, Rule, ParseTable, Terminal, TriviaPolicy,
+	Expression, LanguageError, ParseTable, Rule, Terminal, TriviaPolicy,
 };
 
 /// A validated grammar: a start rule plus every terminal and non-terminal
@@ -175,21 +175,19 @@ fn collect(root: Rule) -> (Vec<Terminal>, Vec<Rule>, Vec<String>) {
 /// name. They must be collected as reachable so they get parse-table columns.
 fn operator_position_terminals(operator_position: &OperatorPosition) -> Vec<&Terminal> {
 	match operator_position {
-		OperatorPosition::Prefix { .. } | OperatorPosition::Infix { .. } | OperatorPosition::Postfix { .. } => Vec::new(),
+		OperatorPosition::Prefix { .. }
+		| OperatorPosition::Infix { .. }
+		| OperatorPosition::Postfix { .. } => Vec::new(),
 		OperatorPosition::Ternary { separator, .. } => vec![separator],
 		OperatorPosition::Index { close, .. } => vec![close],
-		OperatorPosition::Slice { close, .. } => vec![close],
+		OperatorPosition::OptionalIndex { close, .. } => vec![close],
 		OperatorPosition::Call {
 			separator, close, ..
 		} => vec![separator, close],
 		OperatorPosition::Member { name, .. } => vec![name],
-		OperatorPosition::InfixRep { extra, trailing, .. } => {
-			let mut ts = vec![extra];
-			ts.extend(trailing.as_ref());
-			ts
-		}
+		OperatorPosition::InfixSeq { tail, .. } => tail.iter().collect(),
 		// A cast's tail is a rule, not a terminal — collected via `operator_position_rules`.
-		OperatorPosition::Cast { .. } => Vec::new(),
+		OperatorPosition::TailRule { .. } => Vec::new(),
 	}
 }
 
@@ -198,7 +196,7 @@ fn operator_position_terminals(operator_position: &OperatorPosition) -> Vec<&Ter
 /// productions.
 fn operator_position_rules(operator_position: &OperatorPosition) -> Vec<&Rule> {
 	match operator_position {
-		OperatorPosition::Cast { rule, .. } => vec![rule],
+		OperatorPosition::TailRule { rule, .. } => vec![rule],
 		OperatorPosition::Ternary { mid, .. } => vec![mid],
 		_ => Vec::new(),
 	}
@@ -213,7 +211,7 @@ fn collect_expr(
 	pratt_nodes: &mut HashSet<usize>,
 ) {
 	match expr {
-		Expression::Terminal(t) => {
+		Expression::Terminal(t) | Expression::NameSlot(t) => {
 			if terminal_seen.insert(t.value().to_owned()) {
 				terminals.push(t.clone());
 			}
@@ -223,20 +221,49 @@ fn collect_expr(
 				rules.push(r.clone());
 			}
 		}
-		Expression::Named(_, _, inner) | Expression::Optional(inner) | Expression::Repeat(inner) => {
-			collect_expr(inner, terminals, terminal_seen, rules, rule_seen, pratt_nodes)
-		}
+		Expression::Named(_, _, inner) | Expression::Repeat(inner) => collect_expr(
+			inner,
+			terminals,
+			terminal_seen,
+			rules,
+			rule_seen,
+			pratt_nodes,
+		),
+		Expression::Optional { inner, .. } => collect_expr(
+			inner,
+			terminals,
+			terminal_seen,
+			rules,
+			rule_seen,
+			pratt_nodes,
+		),
 		Expression::Alternate(items) | Expression::Sequence(items) | Expression::Category(items) => {
 			for item in items {
-				collect_expr(item, terminals, terminal_seen, rules, rule_seen, pratt_nodes);
+				collect_expr(
+					item,
+					terminals,
+					terminal_seen,
+					rules,
+					rule_seen,
+					pratt_nodes,
+				);
 			}
 		}
 		Expression::Pratt(p) => {
-			collect_expr(&p.atom, terminals, terminal_seen, rules, rule_seen, pratt_nodes);
+			collect_expr(
+				&p.atom,
+				terminals,
+				terminal_seen,
+				rules,
+				rule_seen,
+				pratt_nodes,
+			);
 			for op in &p.operators {
 				// The trigger terminal, plus any tail terminals living in the position
 				// (a ternary's `:`, a call's `,`/`)`, an index's `]`, a member's name).
-				for terminal in std::iter::once(&op.terminal).chain(operator_position_terminals(&op.operator_position)) {
+				for terminal in
+					std::iter::once(&op.terminal).chain(operator_position_terminals(&op.operator_position))
+				{
 					if terminal_seen.insert(terminal.value().to_owned()) {
 						terminals.push(terminal.clone());
 					}

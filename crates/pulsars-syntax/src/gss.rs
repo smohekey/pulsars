@@ -3,7 +3,7 @@
 //! See `docs/hlds/forking-parser-gll-gss.md`. The forking driver today represents each
 //! live reading as a thread owning a full `Vec<ForkFrame>` parse stack, and merges
 //! reconverged threads by hashing that whole stack every round — which profiling showed
-//! is ~85% of wall time on ambiguous TypeScript (we dedup by *path*, not *state*). This
+//! is ~85% of wall time on an ambiguous grammar (we dedup by *path*, not *state*). This
 //! module is the substrate for the fix: a hash-consed stack shared across readings, where
 //! a stack is identified by a single [`NodeId`] (a `u32`) and dedup compares ids, not
 //! contents.

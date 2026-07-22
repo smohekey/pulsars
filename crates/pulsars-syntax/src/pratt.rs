@@ -11,6 +11,8 @@
 //! `left > right` right-associative; the climb recurses with the right bp and stops
 //! when the next operator's left bp is below the caller's minimum.
 
+use crate::Predicate;
+
 /// The operand (atom) an expression bottoms out at.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PrattAtom {
@@ -34,7 +36,7 @@ pub struct PrattPrefix {
 
 /// A **led** operator (one with a left operand already in hand): infix, postfix, or a
 /// mixfix form with its own tail (ternary, index, call, member).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PrattLed {
 	/// The terminal id that triggers this operator.
 	pub terminal: usize,
@@ -47,28 +49,30 @@ pub struct PrattLed {
 	pub node_rule: usize,
 	/// What the operator's tail looks like.
 	pub form: LedForm,
-	/// `[no LineTerminator here]`: when set, this led only applies if no line terminator
-	/// precedes its trigger token. Realizes ASI's restricted postfix `++`/`--` — a newline
-	/// before the operator makes the led not bind, so `a⏎++b` is `a` then `++b`.
-	pub restricted: bool,
+	/// An optional guard: when `Some`, the led applies only if the [`Predicate`] holds against
+	/// the operator token. A break-restricted postfix (`a⏎++` is `a` then `++b`) is
+	/// `Not(Break)`; adjacency-gated or break-*required* leds are other predicates. `None`
+	/// means the led always applies.
+	pub guard: Option<Predicate>,
 }
 
 /// The tail shape of a led operator — what (if anything) follows the trigger token.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LedForm {
 	/// `lhs op rhs` — one right operand at `right_bp`.
 	Infix,
 	/// `lhs op` — no right operand.
 	Postfix,
-	/// `lhs ? mid : rhs` — `mid` (the consequent, parsed with pratt rule `mid`) at bp 0, then
-	/// `separator`, then `rhs` at `right_bp`. `mid` may differ from the enclosing rule so the
-	/// consequent can be `[+In]` even inside a no-in expression (§13.10).
+	/// `lhs op mid separator rhs` — the middle operand `mid` (parsed with pratt rule `mid`) at
+	/// bp 0, then `separator`, then `rhs` at `right_bp`. `mid` may name a *different* pratt rule
+	/// than the one this operator lives in, so the middle operand can be parsed under different
+	/// rules than the outer operands when a grammar needs it.
 	Ternary { separator: usize, mid: usize },
 	/// `lhs [ inner ]` — one inner expression at bp 0, then `close`.
 	Index { close: usize },
 	/// `lhs [ inner? ]` — an *optional* inner expression, then `close`. Covers TS array
 	/// (`T[]`, no inner) and indexed-access (`T[K]`) types with one operator.
-	Slice { close: usize },
+	OptionalIndex { close: usize },
 	/// `lhs op <rule>` — the tail is a whole non-terminal parsed as a bounded subtree,
 	/// *not* a sub-expression of the climb (e.g. TS `expr as Type` / `expr satisfies
 	/// Type`, where the tail is the `type` rule).
@@ -77,19 +81,12 @@ pub enum LedForm {
 	Call { separator: usize, close: usize },
 	/// `lhs . name` — a single `name` token (e.g. an identifier).
 	Member { name: usize },
-	/// `lhs op <extra×count> <trailing?> rhs` — consume `count` more copies of `extra`
-	/// after the trigger, then an optional `trailing` token, then one right operand at
-	/// `right_bp`. Reconstructs a multi-char operator from a repeated single-char token
-	/// (JS `>>` / `>>>` built from `>`, so a `>` is always one token and nested generics
-	/// `Foo<Bar<T>>` need no token-splitting). The `trailing` slot extends this to the
-	/// `>`-prefixed compound operators whose tail is a *different* token — `>=` (count 0,
-	/// trailing `=`), `>>=` (count 1), `>>>=` (count 2) — so `>=` is likewise never lexed
-	/// atomically and `Foo<Bar<T>>=x` closes cleanly.
-	InfixRep {
-		extra: usize,
-		count: u8,
-		trailing: Option<usize>,
-	},
+	/// `lhs op <tail…> rhs` — after the trigger, consume the exact token sequence `tail`, then
+	/// one right operand at `right_bp`. Reconstructs a multi-token operator from single tokens
+	/// so each stays lexed on its own: e.g. a shift `>>` is `>` + tail `[>]`, and `>>=` is `>` +
+	/// tail `[>, =]`, so a `>` is always one token and nested generics `Foo<Bar<T>>=x` split and
+	/// close cleanly. An arbitrary sequence, not a fixed count-of-one-token-plus-trailing shape.
+	InfixSeq { tail: Vec<usize> },
 }
 
 /// The full spec for one Pratt rule: its atom plus the prefix and led operator tables.
