@@ -14,8 +14,10 @@ pub enum Expression {
 	/// wherever its first token is present, dropping the empty reading — a grammar-*declared*
 	/// preference (see [`opt_greedy`]), not an engine heuristic. A plain [`opt`] is non-greedy: it
 	/// forks both readings and lets the priority order decide, which can be super-linear on an
-	/// ambiguous optional. Greediness is the author's call — it applies to any optional so marked,
-	/// and a committed `inner` that then fails to match has no ε fallback.
+	/// ambiguous optional. Greediness is the author's call — it is decided from FIRST(`inner`)
+	/// alone (a zero-width guard *inside* `inner` does not gate it), it applies to any optional so
+	/// marked, and a committed `inner` that then fails to match has no ε fallback. See [`opt_greedy`]
+	/// for the footgun this creates with guarded optionals.
 	Optional {
 		inner: Box<Expression>,
 		greedy: bool,
@@ -489,8 +491,20 @@ pub fn opt(v: impl Into<Expression>) -> Expression {
 /// A **greedy** optional: `v` or nothing, but wherever `v`'s first token is present the driver
 /// commits to `v` and does *not* also try the empty reading. This is the grammar-declared form of
 /// the fork prune — the engine applies it purely from FIRST, with no language-specific knowledge.
-/// The commitment is the author's: it fires for any `v` (multi-token, contextual keyword, guarded),
-/// and once committed there is no ε fallback if `v` fails partway.
+///
+/// The commitment is the author's, and it is unconditional once FIRST matches:
+/// - it fires for any `v` — multi-token, contextual keyword, or guarded;
+/// - the decision uses **FIRST(`v`) alone**. A zero-width guard *inside* `v` — an
+///   [`adjacent`](crate::adjacent), a break guard, a negative lookahead — does **not** gate it,
+///   because FIRST sees straight through the guard to the token beyond it;
+/// - once committed there is **no ε fallback**: if `v` then fails to match — including a guard
+///   inside it failing — the reading dies rather than falling back to nothing.
+///
+/// **Footgun:** do not make an optional greedy when a guard *inside* it is what chooses between
+/// taking `v` and skipping it. For example, `opt_greedy(seq(adjacent, tuple))` used to tell
+/// `Name[T]` (generic application) from `Name [t]` (a word then a separate tuple) is a bug: greedy
+/// commits on the `[` regardless of adjacency, so `Name [t]` dies with no fallback. Keep that a
+/// plain [`opt`] and let the fork plus the guard pick the reading.
 pub fn opt_greedy(v: impl Into<Expression>) -> Expression {
 	Expression::Optional {
 		inner: Box::new(v.into()),
