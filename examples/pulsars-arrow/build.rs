@@ -26,8 +26,9 @@ use std::{env, fs, path::Path};
 use pulsars_syntax_builder::{
 	adjacent, adjacent_gap, alt, any, assert, break_before, cast, infix, infix_seq, member,
 	name_slot, named, named_regex, named_token, no_break_before, node, not, not_followed_by_one_of,
-	not_when_followed_by, opt, opt_greedy, postfix, postfix_guarded, postfix_no_break, pratt, repeat,
-	rule, seq, terminal, token_in, trivia_regex, Grammar, Language, Rule, Terminal, TriviaPolicy,
+	not_when_followed_by, opt, opt_greedy, optional_index, postfix, postfix_guarded,
+	postfix_no_break, pratt, repeat, rule, seq, terminal, token_in, trivia_regex, Grammar, Language,
+	Rule, Terminal, TriviaPolicy,
 };
 
 fn number() -> Terminal {
@@ -384,6 +385,40 @@ fn op_seq() -> Language {
 			.trivia(vec![whitespace()])
 	})
 	.expect("the op-seq grammar is well-formed")
+}
+
+/// A pratt `optional_index` led (`T[]` vs `T[K]`): the atom is a type name, the led is
+/// `[ expr? ]` producing an `index` node. The `OptionalIndexTail` peek — whether an inner
+/// expression follows the `[` or the `]` closes immediately — is the only fully-unexercised
+/// runtime arm without this grammar. See `tests/optional_index.rs`.
+fn optional_index_lang() -> Language {
+	Grammar::build((), |language| {
+		fn name() -> Terminal {
+			terminal("Name", || named_regex("Name", "[A-Za-z_][A-Za-z0-9_]*"))
+		}
+		fn lbracket() -> Terminal {
+			terminal("LBracket", || named_token("LBracket", "["))
+		}
+		fn rbracket() -> Terminal {
+			terminal("RBracket", || named_token("RBracket", "]"))
+		}
+		fn index() -> Rule {
+			node("index")
+		}
+		fn expr() -> Rule {
+			rule("expr", |_me| {
+				pratt(
+					&name(),
+					[optional_index(&lbracket(), &rbracket(), &index(), 13)],
+				)
+			})
+		}
+		language
+			.name("optional_index")
+			.root(expr())
+			.trivia(vec![whitespace()])
+	})
+	.expect("the optional-index grammar is well-formed")
 }
 
 /// A minimal `item*` grammar, generated per direction and per whether line breaks are a
@@ -1050,6 +1085,7 @@ fn main() {
 		(name_slot_pos(true), "name_slot_slot"),
 		(name_slot_pos(false), "name_slot_plain"),
 		(op_seq(), "op_seq"),
+		(optional_index_lang(), "optional_index"),
 		// Slice 1 — the previously untested engine machinery, each as a guarded/plain pair.
 		(break_guard(true), "break_guard_guarded"),
 		(break_guard(false), "break_guard_plain"),

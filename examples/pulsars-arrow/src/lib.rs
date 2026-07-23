@@ -133,6 +133,12 @@ pub mod op_seq {
 	include!(concat!(env!("OUT_DIR"), "/op_seq.rs"));
 }
 
+/// A pratt `optional_index` led (`T[]` vs `T[K]`) — the `OptionalIndexTail` peek. See
+/// `tests/optional_index.rs`.
+pub mod optional_index {
+	include!(concat!(env!("OUT_DIR"), "/optional_index.rs"));
+}
+
 /// A plain zero-width break guard (`no_line_terminator`), with and without it — see
 /// `tests/break_guard.rs`.
 pub mod break_guard {
