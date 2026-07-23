@@ -41,6 +41,14 @@ pub enum LanguageError {
 	/// would emit duplicate methods in the generated AST. Rename one of the roles.
 	#[error("colliding AST method names: {}", format_role_collisions(.0))]
 	RoleNameCollision(Vec<RoleCollision>),
+
+	/// A `pratt(...)` expression was nested inside another expression (e.g.
+	/// `seq(pratt(...))`, `opt(pratt(...))`) rather than standing alone as a rule body.
+	/// A Pratt rule compiles to a precedence-climbing spec at the rule level and has no
+	/// normalized productions, so it cannot be embedded. The inner `String` is the rule
+	/// whose body nests it.
+	#[error("`pratt(...)` must be a rule body, not nested in another expression (rule `{0}`)")]
+	NestedPratt(String),
 }
 
 /// Roles in one rule that generate the same AST method name.

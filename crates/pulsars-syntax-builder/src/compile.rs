@@ -55,10 +55,12 @@ fn compile_inner(
 			// LL(1) dispatch work), but no wrapper node — the chosen member inlines.
 			Some(expr @ Expression::Category(_)) => {
 				c.rule_transparent[i] = true;
-				c.rule_prods[i] = c.normalize(&expr);
+				let name = c.rule_names[i].clone();
+				c.rule_prods[i] = c.normalize_body(&expr, &name)?;
 			}
 			Some(expr) => {
-				c.rule_prods[i] = c.normalize(&expr);
+				let name = c.rule_names[i].clone();
+				c.rule_prods[i] = c.normalize_body(&expr, &name)?;
 			}
 			// A Pratt operator's node rule (validated as defined in `language.rs`):
 			// it produces a node but has no productions of its own.
@@ -399,9 +401,13 @@ impl Compiler {
 		PrattSpec { atom, prefix, led }
 	}
 
-	/// Normalize `expr` into a list of flat alternative productions.
-	fn normalize(&mut self, expr: &Expression) -> Vec<Vec<Symbol>> {
-		match expr {
+	/// Normalize `expr` into a list of flat alternative productions. Errors only if a
+	/// `pratt(...)` appears nested inside another expression (see [`normalize_body`], which
+	/// attaches the offending rule name).
+	///
+	/// [`normalize_body`]: Self::normalize_body
+	fn normalize(&mut self, expr: &Expression) -> Result<Vec<Vec<Symbol>>, LanguageError> {
+		Ok(match expr {
 			Expression::Terminal(t) => {
 				vec![vec![Symbol::Terminal(self.terminal_idx[t.value()])]]
 			}
@@ -411,7 +417,7 @@ impl Compiler {
 			Expression::Rule(r) => {
 				vec![vec![Symbol::NonTerminal(self.rule_idx[&r.key()])]]
 			}
-			Expression::Named(_, _, inner) => self.normalize(inner),
+			Expression::Named(_, _, inner) => self.normalize(inner)?,
 			Expression::Optional { inner, greedy } => {
 				// Introduce a synthetic rule:  O = inner | ε.
 				//
@@ -430,7 +436,7 @@ impl Compiler {
 				// reads it to drop the ε reading when `inner`'s first token is present.
 				self.rule_greedy.push(*greedy);
 
-				let mut prods = self.normalize(inner);
+				let mut prods = self.normalize(inner)?;
 				prods.push(Vec::new()); // ε
 
 				self.rule_prods[s] = prods;
@@ -440,7 +446,7 @@ impl Compiler {
 			Expression::Alternate(arms) | Expression::Category(arms) => {
 				let mut alts = Vec::new();
 				for arm in arms {
-					alts.extend(self.normalize(arm));
+					alts.extend(self.normalize(arm)?);
 				}
 				alts
 			}
@@ -449,7 +455,7 @@ impl Compiler {
 				// set of prefix sequences.
 				let mut result: Vec<Vec<Symbol>> = vec![Vec::new()];
 				for part in parts {
-					let part_alts = self.normalize(part);
+					let part_alts = self.normalize(part)?;
 					let mut next = Vec::with_capacity(result.len() * part_alts.len());
 					for prefix in &result {
 						for alt in &part_alts {
@@ -472,7 +478,7 @@ impl Compiler {
 				self.rule_transparent.push(true);
 				self.rule_greedy.push(false);
 
-				let inner_alts = self.normalize(inner);
+				let inner_alts = self.normalize(inner)?;
 				let mut prods: Vec<Vec<Symbol>> = inner_alts
 					.into_iter()
 					.map(|mut syms| {
@@ -489,10 +495,25 @@ impl Compiler {
 			Expression::Pratt(_) => {
 				// A Pratt rule is compiled to a `PrattSpec` at the rule level (see
 				// `compile_inner`), never normalized into productions. Nesting `pratt(…)`
-				// inside another expression is unsupported — it must be a rule body.
-				unreachable!("`pratt(...)` must be a rule body, not nested in an expression")
+				// inside another expression is unsupported — it must be a rule body. The
+				// rule name is filled in by `normalize_body`.
+				return Err(LanguageError::NestedPratt(String::new()));
 			}
-		}
+		})
+	}
+
+	/// [`normalize`](Self::normalize) a rule's body, tagging a nested-`pratt` error with the
+	/// rule's name (the recursive `normalize` cannot see it). `normalize`'s only error is the
+	/// nested-`pratt` one; the fallthrough arm keeps this robust if that ever changes.
+	fn normalize_body(
+		&mut self,
+		expr: &Expression,
+		rule_name: &str,
+	) -> Result<Vec<Vec<Symbol>>, LanguageError> {
+		self.normalize(expr).map_err(|e| match e {
+			LanguageError::NestedPratt(_) => LanguageError::NestedPratt(rule_name.to_owned()),
+			other => other,
+		})
 	}
 
 	fn build(self, allow_conflicts: bool) -> Result<ParseTable, LanguageError> {

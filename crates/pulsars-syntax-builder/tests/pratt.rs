@@ -8,8 +8,8 @@
 
 use pulsars_syntax_builder::{
 	alt, call, infix, member, named_regex, named_token, node, pratt, prefix, rule, seq, terminal,
-	ternary, trivia_regex, Cardinality, Grammar, Language, ParseTable, RoleSlot, RoleTarget, Rule,
-	Terminal,
+	ternary, trivia_regex, Cardinality, Grammar, Language, LanguageError, ParseTable, RoleSlot,
+	RoleTarget, Rule, Terminal,
 };
 
 /// `expr = pratt(number, ! prefix, + / * infix)`. `*` binds tighter than `+`; both
@@ -62,6 +62,39 @@ fn node_rules_are_not_rejected_as_undefined() {
 	// `binary`/`unary` have no body but compile fine — they're defined by being
 	// Pratt operators' products. (A genuinely undefined rule still errors.)
 	let _ = arithmetic();
+}
+
+#[test]
+fn a_pratt_nested_in_an_expression_is_reported_not_panicked() {
+	// `pratt(...)` may only be a rule *body*. Nesting it inside another expression
+	// (here a `seq`) type-checks but is malformed: the compiler must surface it as a
+	// `LanguageError`, not the `unreachable!` panic it used to hit during normalization.
+	fn number() -> Terminal {
+		terminal("number", || named_regex("number", "[0-9]+"))
+	}
+	fn plus() -> Terminal {
+		terminal("plus", || named_token("plus", "+"))
+	}
+	fn binary() -> Rule {
+		node("binary")
+	}
+	fn expr() -> Rule {
+		rule("expr", |_me| {
+			seq((
+				&number(),
+				pratt(&number(), [infix(&plus(), &binary(), 5, 6)]),
+			))
+		})
+	}
+
+	let language =
+		Grammar::build((), |language| language.name("x").root(expr())).expect("structurally valid");
+
+	match language.compile() {
+		Err(LanguageError::NestedPratt(rule)) => assert_eq!(rule, "expr"),
+		Err(other) => panic!("expected NestedPratt, got {other:?}"),
+		Ok(_) => panic!("expected NestedPratt, got Ok"),
+	}
 }
 
 /// A richer grammar (mixfix operators) for asserting the synthesized roles.
