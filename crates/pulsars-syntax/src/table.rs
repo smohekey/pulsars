@@ -24,25 +24,17 @@ pub const INHERIT_MODE: usize = usize::MAX;
 pub enum Event {
 	/// Begin a syntax node for the rule at the given index.
 	Open(usize),
-	/// Retroactively begin a node for `rule` whose children start at a previously
-	/// recorded checkpoint (an index into the event stream) — the append-only form of
-	/// [`open_at`](crate::ParseDriver::open_at), used by the precedence climb to enclose an
-	/// operand emitted *before* the operator was seen. Replay resolves it to an [`Open`] at
-	/// that index; the deterministic [`EventDriver`] instead inserts an [`Open`] directly, so
-	/// only the forking path (whose event log must stay append-only for structural sharing)
-	/// emits `OpenAt`.
-	OpenAt(usize, usize),
 	/// A zero-width marker recording the start of a precedence-climb level (a `pratt` rule
 	/// activation) at the current output position. Pushed onto a replay-local marker stack;
-	/// [`MarkerEnd`](Self::MarkerEnd) pops it. The *relative* form of the climb checkpoint:
-	/// it records "where this level began" without an absolute event index, so the forking
-	/// driver's per-reading event logs stay mergeable even when the absolute index differs
-	/// (the GLL rewrite shares climb activations across readings). Emits no tree structure.
+	/// [`MarkerEnd`](Self::MarkerEnd) pops it. Records *where this level began* without an
+	/// absolute event index, so the forking driver's per-reading event logs stay mergeable
+	/// even when the absolute output position differs (the GSS shares climb activations
+	/// across readings). Emits no tree structure.
 	Marker,
 	/// Retroactively begin a `rule` node enclosing everything since the most recent open
-	/// [`Marker`](Self::Marker) — the marker-relative form of [`OpenAt`](Self::OpenAt) used by
-	/// the precedence climb's wrap. Does not pop the marker (a level wraps repeatedly as it
-	/// loops left-associatively). Paired with a following [`Close`](Self::Close).
+	/// [`Marker`](Self::Marker) — the precedence climb's left-associative wrap, resolved on
+	/// replay to an [`Open`] at the marked position. Does not pop the marker (a level wraps
+	/// repeatedly as it loops left-associatively). Paired with a following [`Close`](Self::Close).
 	OpenAtMarker(usize),
 	/// End the current precedence-climb level: pop the most recent [`Marker`](Self::Marker).
 	/// Emits no tree structure.
@@ -54,7 +46,6 @@ pub enum Event {
 	/// Consume the current input terminal into the current node. `mode` is the lexer mode
 	/// the token was matched in (so a replay re-lexes it identically); `rekind`, when set,
 	/// re-tags a contextual keyword accepted via its identifier fallback (`const from = 1`).
-	/// The id-stream [`EventDriver`] has no lexer and records `mode: 0`.
 	Advance { mode: usize, rekind: Option<usize> },
 	/// Out-of-band diagnostic message at the current position.
 	Diagnostic(String),
@@ -216,7 +207,7 @@ impl Predicate {
 /// An LL(1) parse table built from a [`Language`](crate::Language).
 ///
 /// Build one with [`Language::compile`](crate::Language::compile), then drive
-/// the resilient push-down automaton with [`ParseTable::parse`].
+/// the resilient push-down automaton with [`parse`](crate::parse).
 pub struct ParseTable {
 	/// Number of concrete terminals (not counting the synthetic EOF).
 	pub terminal_count: usize,
@@ -384,15 +375,6 @@ impl ParseTable {
 	/// The Pratt spec for `rule`, if it is a precedence-climbing expression rule.
 	pub(crate) fn pratt_spec(&self, rule: usize) -> Option<&PrattSpec> {
 		self.pratt_specs.get(rule).and_then(Option::as_ref)
-	}
-
-	/// Whether `terminal` is a zero-width assertion (it carries a [`Predicate`] rather than
-	/// being lexed).
-	pub fn is_assertion(&self, terminal: usize) -> bool {
-		self
-			.terminal_predicate
-			.get(terminal)
-			.is_some_and(Option::is_some)
 	}
 
 	/// The [`Predicate`] a zero-width assertion `terminal` must satisfy for its reading to

@@ -1,12 +1,11 @@
-//! Graph-structured stack (GSS) substrate for the forking driver's GLL rewrite.
+//! Graph-structured stack (GSS): the forking driver's shared parse-stack substrate.
 //!
-//! See `docs/hlds/forking-parser-gll-gss.md`. The forking driver today represents each
-//! live reading as a thread owning a full `Vec<ForkFrame>` parse stack, and merges
-//! reconverged threads by hashing that whole stack every round — which profiling showed
-//! is ~85% of wall time on an ambiguous grammar (we dedup by *path*, not *state*). This
-//! module is the substrate for the fix: a hash-consed stack shared across readings, where
-//! a stack is identified by a single [`NodeId`] (a `u32`) and dedup compares ids, not
-//! contents.
+//! See `docs/hlds/forking-parser-gll-gss.md`. The forking driver (`driver.rs`) is the
+//! live consumer: each reading holds its parse stack as a single [`NodeId`] (a `u32`) into
+//! this hash-consed graph rather than an owned `Vec` of frames, so merging reconverged
+//! readings compares ids, not stack contents. This replaced an earlier design that owned a
+//! full stack per thread and hashed the whole thing every round — which profiling showed was
+//! ~85% of wall time on an ambiguous grammar (it deduped by *path*, not *state*).
 //!
 //! ## What this module decides, and what it doesn't
 //!
@@ -26,11 +25,6 @@
 //! `O(keys)` — a plain cactus stack (hash-cons by `(frame, parent)`) would still mint a
 //! distinct node per distinct stack and stay exponential. On pop, a return fans out over
 //! all parents; each fan-out becomes its own descriptor, deduped like any other.
-
-// Phase-1 substrate: the consumer (the worklist driver) lands in phase 2. Until then the
-// only callers are this module's tests, so the public surface reads as dead in a non-test
-// build. Remove when `driver.rs` is wired onto the GSS.
-#![allow(dead_code)]
 
 use std::hash::Hash;
 

@@ -911,9 +911,6 @@ fn pratt_operand_followers(spec: &PrattSpec) -> Vec<usize> {
 	out
 }
 
-/// The lowest mode index shared by every `expected` terminal, or `None` if they
-/// share no mode (a lexical ambiguity). With no expected terminals the mode is
-/// irrelevant, so the default mode (0) is returned.
 /// The rules a rule's body enters as subtrees: the non-terminals in its productions,
 /// plus a Pratt rule's atom (when a rule), its led *tail* rules, and ternary
 /// middle-operand rules. The bodyless operator-product nodes (`binary`/`unary`) are

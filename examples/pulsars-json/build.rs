@@ -5,7 +5,7 @@
 //!
 //! JSON is deliberately the *small* example: it is LL(1), has no lexer modes and no
 //! contextual keywords, and every construct here is one a reader meets in their first
-//! grammar. See `examples/pulsars-arith` for the harder machinery.
+//! grammar. See `examples/pulsars-arithmetic` for the harder machinery.
 //!
 //! Written in the functional **rule-per-function** style: each terminal and rule is a
 //! function, and `terminal`/`rule` memoize on the name against the ambient `Grammar`,

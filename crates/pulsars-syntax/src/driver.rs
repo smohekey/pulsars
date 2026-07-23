@@ -274,7 +274,7 @@ where
 /// One frame of a fork's parse stack. **Checkpoint-free and `Hash`/`Eq`** so the stack can be
 /// hash-consed into the GSS: two forks with identical stacks land on the same node and merge.
 /// The Pratt climb's retroactive-wrap checkpoint lives in the fork's per-fork `cp_stack` instead
-/// (it differs per fork and so can't go in a shared node) — keeping absolute `OpenAt` correct.
+/// (it differs per fork and so can't go in a shared node) — keeping `OpenAtMarker`'s wrap correct.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Frame {
 	Sym(Symbol),

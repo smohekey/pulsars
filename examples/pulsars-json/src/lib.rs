@@ -1,7 +1,7 @@
 //! JSON, generated in full from the grammar in `build.rs`.
 //!
 //! The smallest end-to-end example: grammar → lexer + parse table + typed AST, with
-//! nothing hand-written. Start here, then read `examples/pulsars-arith` for Pratt
+//! nothing hand-written. Start here, then read `examples/pulsars-arithmetic` for Pratt
 //! expressions and the harder machinery.
 
 include!(concat!(env!("OUT_DIR"), "/json.rs"));

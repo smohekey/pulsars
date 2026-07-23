@@ -2,7 +2,7 @@ use std::{fmt::Debug, hash::Hash};
 
 use regex_automata::dfa::dense;
 
-use crate::{Language, Source, TokenMode, TokenReader};
+use crate::{Language, TokenMode};
 
 pub trait TokenKind: Copy + Debug + PartialEq + Hash {
 	type Language: Language<TokenKind = Self>;
@@ -99,12 +99,5 @@ pub trait TokenKind: Copy + Debug + PartialEq + Hash {
 		Self: Sized,
 	{
 		None
-	}
-
-	fn reader<'source>(source: &'source Source<'source>) -> TokenReader<'source, Self::Language>
-	where
-		Self: Sized,
-	{
-		TokenReader::new(source)
 	}
 }

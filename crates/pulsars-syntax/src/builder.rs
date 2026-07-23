@@ -420,8 +420,8 @@ where
 /// the second half of the forking parser (the first half records the winning thread's
 /// events). There is no table walk here: the events fully determine the structure, an
 /// `Advance { mode, .. }` re-lexes its token in the recorded mode (so a mode-sensitive
-/// token lexes identically), and `OpenAt(at, _)`'s event index is mapped to the children
-/// checkpoint captured just before that event.
+/// token lexes identically), and `OpenAtMarker` wraps a node back to the most recent open
+/// `Marker` on the replay-local marker stack.
 pub(crate) fn replay<L, FromKind, ToKind>(
 	source: &Source,
 	trivia_policy: TriviaPolicy,
@@ -435,13 +435,9 @@ where
 	ToKind: Fn(usize) -> L::SyntaxKind,
 {
 	let mut driver = LexDriver::new(source, trivia_policy, token_id, rule_kind);
-	// `child_cp[i]` is the children checkpoint just before event `i` is played, so an
-	// `OpenAt(at, _)` (whose `at` is an event index) resolves to `child_cp[at]`.
-	let mut child_cp: Vec<usize> = Vec::with_capacity(events.len());
 	// The precedence-climb marker stack: `Marker` pushes the current children checkpoint, an
 	// `OpenAtMarker` wraps from the top one (without popping — a level wraps repeatedly as it
-	// climbs left-associatively), and `MarkerEnd` pops. The marker-relative alternative to
-	// `OpenAt`'s absolute event index (see `Event::Marker`).
+	// climbs left-associatively), and `MarkerEnd` pops.
 	let mut markers: Vec<usize> = Vec::new();
 
 	// The mode of the next `Advance` at or after each event — the mode the trivia run at a
@@ -462,10 +458,8 @@ where
 	};
 
 	for (index, event) in events.iter().enumerate() {
-		child_cp.push(driver.checkpoint());
 		match event {
 			Event::Open(rule) => driver.open(*rule),
-			Event::OpenAt(at, rule) => driver.open_at(child_cp[*at], *rule),
 			Event::Marker => markers.push(driver.checkpoint()),
 			Event::OpenAtMarker(rule) => {
 				let at = *markers.last().expect("OpenAtMarker without an open Marker");
