@@ -67,6 +67,20 @@ fn truncated_data_is_rejected() {
 }
 
 #[test]
+fn a_wrong_version_byte_is_rejected() {
+	// The version byte follows the 4-byte magic. A serialized table from a different
+	// format version must be refused rather than misread as the current layout — the
+	// exact case the `VERSION` guard exists for (bump `VERSION` on any format change).
+	let mut bytes = calc_table().serialize();
+	let bad_version = bytes[4].wrapping_add(1);
+	bytes[4] = bad_version;
+	assert!(matches!(
+		ParseTable::deserialize(&bytes),
+		Err(pulsars_syntax_builder::DeserializeError::UnknownVersion(v)) if v == bad_version
+	));
+}
+
+#[test]
 fn undefined_rule_is_reported() {
 	// `b` is a bodyless node never filled by a Pratt spec — a genuinely undefined rule.
 	fn b() -> Rule {

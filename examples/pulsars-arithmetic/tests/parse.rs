@@ -148,6 +148,35 @@ fn malformed_input_still_round_trips_with_diagnostics() {
 }
 
 #[test]
+fn recovery_names_the_token_it_expected() {
+	// The count-only checks above never look at *what* recovery reported. These pin the
+	// message content: a truncated construct names the specific terminal it was still
+	// waiting for, so a diagnostic surface (an editor's squiggle text) has something real
+	// to show — and a regression that blanks or misattributes the message is caught.
+	let table = table();
+
+	let messages = |source: &str| -> Vec<String> {
+		let (_tree, diagnostics) =
+			pulsars_syntax::parse::<Arithmetic, _, _>(&table, source, token_id, rule_kind);
+		diagnostics.into_iter().map(|d| d.message).collect()
+	};
+
+	// A call with no closing paren: recovery still wants the `RParen`.
+	assert!(
+		messages("f(1").contains(&"expected 'RParen'".to_owned()),
+		"got {:?}",
+		messages("f(1")
+	);
+
+	// A member access with no name: recovery wants the `Ident`.
+	assert!(
+		messages("a.").contains(&"expected 'Ident'".to_owned()),
+		"got {:?}",
+		messages("a.")
+	);
+}
+
+#[test]
 fn complete_expressions_report_no_diagnostics() {
 	// The other half of the recovery contract, and the guard against over-diagnosing:
 	// every construct in the grammar, well-formed, must parse silently.
