@@ -389,10 +389,17 @@ impl Inner {
 	}
 }
 
+/// A terminal matching a **literal string** — the value is regex-escaped, so punctuation
+/// is matched verbatim. The common case for keywords and operators. Use [`named_token`]
+/// to attach a display name for diagnostics.
 pub fn token(value: impl AsRef<str>) -> Terminal {
 	Inner::terminal(regex::escape(value.as_ref()), None, false, true)
 }
 
+/// A terminal matching a **regular-expression pattern** (taken as-is, not escaped) — for
+/// token classes like identifiers or numbers. Use [`named_regex`] to attach a display
+/// name, or [`trivia_regex`] for whitespace and comments (which the tree keeps but the
+/// grammar skips).
 pub fn regex(value: impl AsRef<str>) -> Terminal {
 	Inner::terminal(value.as_ref().to_owned(), None, false, false)
 }

@@ -2,6 +2,11 @@ use std::sync::Arc;
 
 use crate::{Language, Syntax, Token};
 
+/// A node in the green tree: the untyped sum every syntax tree is built from — either a
+/// leaf [`Token`] (carrying its source text) or an interior [`Syntax`] node (carrying
+/// child nodes). The tree is lossless: concatenating every token's text, trivia included,
+/// reproduces the source byte for byte. Nodes are structurally shared (`Arc`), so cloning
+/// is cheap and an edit that rewrites one subtree leaves the others' identities intact.
 #[derive(Debug)]
 pub enum Node<L>
 where

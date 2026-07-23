@@ -1,7 +1,14 @@
 [package]
-edition = "2024"
 name = "pulsars-syntax-builder"
-version = "0.1.0"
+description = "Grammar DSL and code generator for pulsars: describe a language in Rust and compile it to a parse table or a generated parser front-end."
+documentation = "https://docs.rs/pulsars-syntax-builder"
+readme = "README.md"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
 
 [dependencies]
 bon = "3.9.1"

@@ -11,3 +11,6 @@ resolver = "2"
 edition = "2024"
 license = "ISC"
 version = "0.1.0"
+repository = "https://github.com/smohekey/pulsars"
+keywords = ["parser", "parser-generator", "cst", "lossless", "grammar"]
+categories = ["parsing", "development-tools"]

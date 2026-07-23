@@ -461,10 +461,19 @@ impl Expressions for Tuple {
 	}
 }
 
+/// A **sequence**: match each sub-expression in order. The basic way to concatenate
+/// grammar elements — `seq((a, b, c))` matches `a`, then `b`, then `c`. Takes a tuple
+/// (or slice) of anything convertible to an [`Expression`]: terminals, rules, or other
+/// combinators.
 pub fn seq(values: impl Expressions) -> Expression {
 	Expression::Sequence(values.to_vec())
 }
 
+/// A **choice**: match whichever single alternative applies. Under one token of
+/// lookahead the parser picks an arm directly (an LL(1) grammar); where two arms can
+/// begin with the same token, the forking front-end explores both and keeps the reading
+/// that succeeds. Unlike [`category`] it produces no typed sum — the enclosing rule
+/// supplies the node.
 pub fn alt(values: impl Expressions) -> Expression {
 	Expression::Alternate(values.to_vec())
 }
@@ -521,10 +530,15 @@ pub fn name_slot(ident: &Terminal) -> Expression {
 	Expression::NameSlot(ident.clone())
 }
 
+/// **Zero or more** (`inner*`): match `inner` as many times as it applies, then stop.
+/// Compiles to a synthetic right-recursive rule (`S = inner S | ε`), so matching nothing
+/// is valid. Use [`repeat1`] when at least one occurrence is required.
 pub fn repeat(v: impl Into<Expression>) -> Expression {
 	Expression::Repeat(Box::new(v.into()))
 }
 
+/// **One or more** (`inner+`): one mandatory `inner` followed by a [`repeat`] of it.
+/// Fails if `inner` does not match at least once.
 pub fn repeat1(v: impl Into<Expression>) -> Expression {
 	let v = v.into();
 

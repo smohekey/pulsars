@@ -1,8 +1,14 @@
 [package]
 name = "pulsars-syntax"
+description = "Runtime for pulsars parsers: a language-agnostic, lossless, resilient, forking parse engine driven by a serialized parse table."
+documentation = "https://docs.rs/pulsars-syntax"
+readme = "README.md"
 edition.workspace = true
 license.workspace = true
 version.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
 
 [dependencies]
 flate2 = "1.1.9"

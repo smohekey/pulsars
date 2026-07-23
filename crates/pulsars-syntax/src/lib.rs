@@ -1,3 +1,27 @@
+//! The runtime for a **pulsars** parser: a language-agnostic, lossless, resilient parsing
+//! engine driven by a serialized parse table.
+//!
+//! A grammar is written and compiled with the companion `pulsars-syntax-builder` crate,
+//! which emits a [`ParseTable`] plus the small [`Language`] / [`TokenKind`] /
+//! [`SyntaxKind`] glue. This crate turns that table and an input string into a green tree
+//! with [`parse`]:
+//!
+//! - **Lossless** — every byte of the source, whitespace and comments included, is kept in
+//!   the tree as trivia, so [`SyntaxTree::text`] reproduces the input exactly.
+//! - **Resilient** — [`parse`] always returns a tree, never a hard failure: malformed input
+//!   recovers into error nodes (with [`Diagnostic`]s) so tooling keeps working on a broken
+//!   document.
+//! - **Forking** — the byte-level driver runs straight-line on an LL(1) grammar and forks
+//!   only at genuine conflicts, so one engine serves LL(1) and ambiguous grammars alike.
+//!
+//! Read the tree with a [`Cursor`], edit it by stable [`Handle`] through a [`SyntaxEditor`],
+//! or drop trivia with [`strip_trivia`]. A table (de)serializes via
+//! [`ParseTable::serialize`] / [`ParseTable::deserialize`], so a compiled language can ship
+//! as bytes.
+//!
+//! See the `examples/` in the repository — `pulsars-json` (a tutorial) and
+//! `pulsars-arithmetic` (Pratt expressions) — for complete grammars end to end.
+
 mod builder;
 mod cache;
 mod cursor;
