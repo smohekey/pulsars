@@ -3,7 +3,7 @@
 //! singular of the role name by default, or an explicit item name via `named_as`.
 
 use pulsars_syntax_builder::{
-	named, named_as, named_regex, repeat, rule, terminal, Grammar, Rule, Terminal,
+	named, named_as, named_regex, repeat, rule, seq, terminal, Grammar, Rule, Terminal,
 };
 
 fn word() -> Terminal {
@@ -139,4 +139,49 @@ fn a_role_colliding_with_its_own_mutator_is_rejected() {
 		message.contains("push_item"),
 		"the message should name the colliding method: {message}"
 	);
+}
+
+#[test]
+fn role_ids_are_canonical_and_codegen_records_exact_rust_names() {
+	fn document() -> Rule {
+		rule("document", |_me| {
+			seq((named("zeta", &word()), named("alpha", &word())))
+		})
+	}
+
+	let ast = generated_ast(document);
+	let alpha = ast
+		.find("DocumentAlpha = 0")
+		.expect("alpha receives the first canonical id");
+	let zeta = ast
+		.find("DocumentZeta = 1")
+		.expect("zeta receives the second canonical id");
+	assert!(alpha < zeta, "role enum is emitted in canonical order");
+	assert!(ast.contains("const RUST_NAME: &'static str = \"Document\""));
+	assert!(ast.contains("const RUST_NAME: &'static str = \"DocumentAlpha\""));
+	assert!(ast.contains("pub fn source_locations<SourceId>"));
+}
+
+#[test]
+fn unreachable_helpers_do_not_change_the_syntax_schema() {
+	fn unused() -> Rule {
+		rule("unused", |_me| (&word()).into())
+	}
+	fn document() -> Rule {
+		rule("document", |_me| named("value", &word()))
+	}
+
+	let direct =
+		Grammar::build((), |language| language.name("d").root(document())).expect("valid grammar");
+	let prewarmed = Grammar::build((), |language| {
+		let _ = unused();
+		language.name("d").root(document())
+	})
+	.expect("valid grammar");
+
+	assert_eq!(
+		direct.syntax_schema_fingerprint(),
+		prewarmed.syntax_schema_fingerprint()
+	);
+	assert_eq!(direct.generate_ast(), prewarmed.generate_ast());
 }

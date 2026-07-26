@@ -1,0 +1,5 @@
+error[E0599]: no method named `text` found for struct `Nodes<T, C>` in the current scope
+ --> tests/ui/lowering_roles/fail/node_role_as_text.rs:6:20
+  |
+6 |         object.members().text()
+  |                          ^^^^ method not found in `Nodes<pulsars_json::ast::Member, pulsars_hir_builder::Many>`

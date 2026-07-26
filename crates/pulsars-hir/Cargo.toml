@@ -1,0 +1,13 @@
+[package]
+name = "pulsars-hir"
+description = "Minimal runtime support for generated Pulsars HIR values."
+documentation = "https://docs.rs/pulsars-hir"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+sha2 = "0.10.9"

@@ -9,6 +9,7 @@ use regex_automata::{
 	util::syntax,
 	MatchKind,
 };
+use sha2::{Digest, Sha256};
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -16,6 +17,8 @@ use std::fmt::Write as _;
 use crate::{
 	compile::mode_layout, Cardinality, Language, LanguageError, ParseTable, Role, RoleTarget,
 };
+
+const SYNTAX_SCHEMA_DOMAIN: &[u8] = b"pulsars-syntax/schema/v1";
 
 impl Language {
 	/// Generate Rust source for this language: the `TokenKind` / `SyntaxKind`
@@ -53,8 +56,21 @@ impl Language {
 		self.generate_with(self.compile()?)
 	}
 
+	/// Returns the canonical fingerprint embedded in generated syntax source.
+	///
+	/// The fingerprint describes the generated typed syntax surface: node,
+	/// category, token, and role identities plus the exact Rust identifiers used
+	/// to expose them. It is independent of grammar discovery order where order
+	/// is not semantically observable.
+	#[must_use]
+	pub fn syntax_schema_fingerprint(&self) -> [u8; 32] {
+		syntax_schema_fingerprint(self)
+	}
+
 	fn generate_with(&self, table: ParseTable) -> Result<String, LanguageError> {
 		let table_bytes = table.serialize();
+		let schema_fingerprint = syntax_schema_fingerprint(self);
+		let schema_bytes = schema_fingerprint.iter();
 
 		let prefix = pascal_case(self.name());
 		let lang = format_ident!("{prefix}");
@@ -144,6 +160,81 @@ impl Language {
 			syntax_name_arms.push(quote! { #syntax::#variant => #name });
 		}
 
+		// Public grammar metadata for declarative consumers (lowering, IDE indexing,
+		// schema validation). It deliberately contains names and cardinalities, not
+		// generated enum discriminants, so it remains portable source data.
+		let categories = self.categories();
+		let category_names: std::collections::HashSet<&str> =
+			categories.iter().map(|(name, _)| name.as_str()).collect();
+		let role_map: HashMap<&str, &Vec<crate::Role>> = self
+			.roles
+			.iter()
+			.map(|(name, roles)| (name.as_str(), roles))
+			.collect();
+		let node_metadata = self.rules().iter().map(|rule| {
+			let name = rule.name();
+			let roles = role_map
+				.get(name)
+				.into_iter()
+				.flat_map(|roles| roles.iter())
+				.map(|role| {
+					let role_name = role.name.as_str();
+					let cardinality = match role.cardinality {
+						Cardinality::One => quote! { ::pulsars_syntax::SyntaxCardinality::One },
+						Cardinality::Optional => {
+							quote! { ::pulsars_syntax::SyntaxCardinality::Optional }
+						}
+						Cardinality::Many => quote! { ::pulsars_syntax::SyntaxCardinality::Many },
+					};
+					let target = match &role.target {
+						RoleTarget::Rule(target) if category_names.contains(target.as_str()) => {
+							quote! { ::pulsars_syntax::SyntaxRoleTarget::Category(#target) }
+						}
+						RoleTarget::Rule(target) => {
+							quote! { ::pulsars_syntax::SyntaxRoleTarget::Node(#target) }
+						}
+						RoleTarget::Terminal(target) => {
+							quote! { ::pulsars_syntax::SyntaxRoleTarget::Token(#target) }
+						}
+						RoleTarget::AnyToken => {
+							quote! { ::pulsars_syntax::SyntaxRoleTarget::AnyToken }
+						}
+					};
+					quote! {
+						::pulsars_syntax::SyntaxRoleSchema {
+							name: #role_name,
+							target: #target,
+							cardinality: #cardinality,
+						}
+					}
+				});
+			quote! {
+				::pulsars_syntax::SyntaxNodeSchema {
+					name: #name,
+					roles: &[#(#roles,)*],
+				}
+			}
+		});
+		let token_metadata = terminals.iter().map(|terminal| {
+			let name = terminal.name();
+			let trivia = terminal.is_trivia();
+			quote! {
+				::pulsars_syntax::SyntaxTokenSchema {
+					name: #name,
+					trivia: #trivia,
+				}
+			}
+		});
+		let category_metadata = categories.iter().map(|(name, members)| {
+			quote! {
+				::pulsars_syntax::SyntaxCategorySchema {
+					name: #name,
+					members: &[#(#members,)*],
+				}
+			}
+		});
+		let language_name = self.name();
+
 		// Override `forbidden_following` only when some terminal declares a negative
 		// lookahead (`not_followed_by`); otherwise the trait default (empty) stands.
 		let forbidden_following_fn = if forbidden_following_arms.is_empty() {
@@ -212,6 +303,19 @@ impl Language {
 
 			#[derive(Debug)]
 			pub struct #lang;
+
+			/// Static grammar metadata used by schema-checked declarative lowering.
+			pub static SYNTAX_SCHEMA: ::pulsars_syntax::SyntaxSchema =
+				::pulsars_syntax::SyntaxSchema {
+					language: #language_name,
+					nodes: &[#(#node_metadata,)*],
+					tokens: &[#(#token_metadata,)*],
+					categories: &[#(#category_metadata,)*],
+				};
+
+			/// Canonical fingerprint of the generated syntax and role schema.
+			pub const SYNTAX_SCHEMA_FINGERPRINT: ::pulsars_syntax::SyntaxSchemaFingerprint =
+				::pulsars_syntax::SyntaxSchemaFingerprint::new([#(#schema_bytes),*]);
 
 			impl ::pulsars_syntax::Language for #lang {
 				type TokenKind = #token;
@@ -342,6 +446,135 @@ impl Language {
 	}
 }
 
+fn syntax_schema_fingerprint(language: &Language) -> [u8; 32] {
+	struct Encoder(Sha256);
+
+	impl Encoder {
+		fn bytes(&mut self, value: &[u8]) {
+			self.0.update((value.len() as u64).to_le_bytes());
+			self.0.update(value);
+		}
+
+		fn text(&mut self, value: &str) {
+			self.bytes(value.as_bytes());
+		}
+
+		fn optional_text(&mut self, value: Option<&str>) {
+			match value {
+				Some(value) => {
+					self.u8(1);
+					self.text(value);
+				}
+				None => self.u8(0),
+			}
+		}
+
+		fn u8(&mut self, value: u8) {
+			self.0.update([value]);
+		}
+
+		fn u64(&mut self, value: u64) {
+			self.0.update(value.to_le_bytes());
+		}
+	}
+
+	let mut encoder = Encoder(Sha256::new());
+	encoder.bytes(SYNTAX_SCHEMA_DOMAIN);
+	encoder.text(language.name());
+
+	let root = language.rules().first().map_or("", |rule| rule.name());
+	encoder.text(root);
+	encoder.text(&pascal_case(root));
+
+	let mut terminals = language.terminals().iter().collect::<Vec<_>>();
+	terminals.sort_by(|left, right| (left.name(), left.value()).cmp(&(right.name(), right.value())));
+	encoder.u64(terminals.len() as u64);
+	for terminal in terminals {
+		encoder.text(terminal.name());
+		encoder.text(&pascal_case(terminal.name()));
+		encoder.text(terminal.value());
+		encoder.u8(u8::from(terminal.is_trivia()));
+		encoder.u8(u8::from(terminal.is_exact()));
+		encoder.u8(u8::from(terminal.is_start_anchored()));
+		encoder.u8(u8::from(terminal.is_breaking()));
+		encoder.optional_text(terminal.contextual_fallback());
+		encoder.optional_text(terminal.member_fallback());
+
+		let mut modes = terminal
+			.modes()
+			.iter()
+			.map(String::as_str)
+			.collect::<Vec<_>>();
+		modes.sort_unstable();
+		encoder.u64(modes.len() as u64);
+		for mode in modes {
+			encoder.text(mode);
+		}
+
+		encoder.u64(terminal.forbidden_following().len() as u64);
+		for &(low, high) in terminal.forbidden_following() {
+			encoder.u8(low);
+			encoder.u8(high);
+		}
+	}
+
+	let role_map = language
+		.roles()
+		.into_iter()
+		.collect::<HashMap<String, Vec<Role>>>();
+	let mut rules = language.rules().iter().collect::<Vec<_>>();
+	rules.sort_by(|left, right| left.name().cmp(right.name()));
+	encoder.u64(rules.len() as u64);
+	for rule in rules {
+		encoder.text(rule.name());
+		encoder.text(&pascal_case(rule.name()));
+		let roles = role_map.get(rule.name()).map_or(&[][..], Vec::as_slice);
+		encoder.u64(roles.len() as u64);
+		// Role order is observable when two roles select the same target: it
+		// determines each singular role's ordinal and a following Many offset.
+		for role in roles {
+			encoder.text(&role.name);
+			encoder.text(&format!(
+				"{}{}",
+				pascal_case(rule.name()),
+				pascal_case(&role.name)
+			));
+			encoder.u8(match role.cardinality {
+				Cardinality::One => 1,
+				Cardinality::Optional => 2,
+				Cardinality::Many => 3,
+			});
+			match &role.target {
+				RoleTarget::Rule(target) => {
+					encoder.u8(1);
+					encoder.text(target);
+					encoder.text(&pascal_case(target));
+				}
+				RoleTarget::Terminal(target) => {
+					encoder.u8(2);
+					encoder.text(target);
+				}
+				RoleTarget::AnyToken => encoder.u8(3),
+			}
+		}
+	}
+
+	let mut categories = language.categories();
+	categories.sort_by(|left, right| left.0.cmp(&right.0));
+	encoder.u64(categories.len() as u64);
+	for (name, members) in categories {
+		encoder.text(&name);
+		encoder.text(&pascal_case(&name));
+		encoder.u64(members.len() as u64);
+		for member in members {
+			encoder.text(&member);
+			encoder.text(&pascal_case(&member));
+		}
+	}
+
+	encoder.0.finalize().into()
+}
+
 /// A compiled, gzip-compressed lexer DFA plus its decompressed length.
 struct Dfa {
 	compressed: Vec<u8>,
@@ -466,7 +699,7 @@ fn format_source(tokens: TokenStream) -> String {
 
 impl Language {
 	/// Generate the **typed Rust `ast` layer**: a newtype per syntax kind
-	/// backed by a shared [`SyntaxEditor`] handle (stable across edits), plus role
+	/// backed by a shared [`SyntaxEditor`](pulsars_syntax::SyntaxEditor) handle (stable across edits), plus role
 	/// accessors and *mutators* (from `named()` captures).
 	///
 	/// Reads resolve children by kind: `Option<T>` for a single/optional role, an
@@ -482,6 +715,7 @@ impl Language {
 	/// `table`/`token_id`/`rule_kind` fns) as `super::{Prefix}`.
 	pub fn generate_ast(&self) -> String {
 		let prefix = pascal_case(self.name());
+		let language = self.name();
 		// Trivia kind names — so the operator-token accessor skips whitespace/comments
 		// interleaved as token children and lands on the real operator.
 		let trivia_match = {
@@ -500,6 +734,72 @@ impl Language {
 		let roles = self.roles();
 		let role_map: HashMap<&str, &Vec<crate::Role>> =
 			roles.iter().map(|(n, r)| (n.as_str(), r)).collect();
+		let mut canonical_roles = roles
+			.iter()
+			.flat_map(|(owner, roles)| roles.iter().map(move |role| (owner, role)))
+			.collect::<Vec<_>>();
+		canonical_roles.sort_by(|(left_owner, left_role), (right_owner, right_role)| {
+			(left_owner.as_str(), left_role.name.as_str())
+				.cmp(&(right_owner.as_str(), right_role.name.as_str()))
+		});
+		let syntax_role_enum = if canonical_roles.is_empty() {
+			"/// This grammar defines no named syntax roles.\n\
+			 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]\n\
+			 pub enum SyntaxRole {}\n\
+			 impl SyntaxRole {\n\
+			 \t#[must_use]\n\
+			 \tpub const fn id(self) -> ::pulsars_syntax::SyntaxRoleId { match self {} }\n\
+			 }\n\n"
+				.to_owned()
+		} else {
+			let variants = canonical_roles
+				.iter()
+				.enumerate()
+				.map(|(index, (owner, role))| {
+					format!(
+						"\t{}{} = {index},",
+						pascal_case(owner),
+						pascal_case(&role.name)
+					)
+				})
+				.collect::<Vec<_>>()
+				.join("\n");
+			let names = canonical_roles
+				.iter()
+				.map(|(owner, role)| {
+					let marker = format!("{}{}", pascal_case(owner), pascal_case(&role.name));
+					format!("Self::{marker} => {:?}", role.name)
+				})
+				.collect::<Vec<_>>()
+				.join(", ");
+			let owners = canonical_roles
+				.iter()
+				.map(|(owner, role)| {
+					let marker = format!("{}{}", pascal_case(owner), pascal_case(&role.name));
+					format!("Self::{marker} => {owner:?}")
+				})
+				.collect::<Vec<_>>()
+				.join(", ");
+			format!(
+				"/// Canonical schema-scoped identity of a generated syntax role.\n\
+				 #[repr(u32)]\n\
+				 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]\n\
+				 pub enum SyntaxRole {{\n{variants}\n}}\n\
+				 impl SyntaxRole {{\n\
+				 \t/// Returns this role's erased runtime identity.\n\
+				 \t#[must_use]\n\
+				 \tpub const fn id(self) -> ::pulsars_syntax::SyntaxRoleId {{\n\
+				 \t\t::pulsars_syntax::SyntaxRoleId::new(self as u32)\n\
+				 \t}}\n\
+				 \t/// Returns the grammar-defined role name.\n\
+				 \t#[must_use]\n\
+				 \tpub const fn name(self) -> &'static str {{ match self {{ {names} }} }}\n\
+				 \t/// Returns the grammar-defined owner name.\n\
+				 \t#[must_use]\n\
+				 \tpub const fn owner(self) -> &'static str {{ match self {{ {owners} }} }}\n\
+				 }}\n\n"
+			)
+		};
 		// The root rule (first declared) is the entry point of `parse`.
 		let root_ty = self
 			.rules()
@@ -515,6 +815,7 @@ impl Language {
 			categories.iter().map(|(n, _)| n.as_str()).collect();
 
 		let mut body = String::new();
+		let mut role_markers = String::new();
 		for rule in self.rules() {
 			let name = rule.name();
 			// A category is generated as an enum below, not a newtype here.
@@ -525,7 +826,11 @@ impl Language {
 			let _ = write!(
 				body,
 				"\n#[derive(Clone)]\npub struct {ty} {{ editor: Editor, handle: Handle }}\n\
-				 impl AstNode for {ty} {{\n\
+				 impl ::pulsars_syntax::AstNode for {ty} {{\n\
+				 \ttype Kind = Kind;\n\
+				 \ttype Editor = Editor;\n\
+				 \tconst AST_TYPE: ::pulsars_syntax::AstTypeId = ::pulsars_syntax::AstTypeId::new({language:?}, {name:?});\n\
+				 \tconst RUST_NAME: &'static str = {ty:?};\n\
 				 \tfn matches_kind(kind: Kind) -> bool {{ kind == super::{prefix}Syntax::{ty} }}\n\
 				 \tfn cast(editor: &Editor, handle: Handle) -> Option<Self> {{\n\
 				 \t\tlet matches = editor.borrow().syntax_kind(handle) == Some(super::{prefix}Syntax::{ty});\n\
@@ -541,6 +846,13 @@ impl Language {
 			let Some(rule_roles) = role_map.get(name) else {
 				continue;
 			};
+			if rule_roles.is_empty() {
+				continue;
+			}
+			let role_trait = format!("{ty}Roles");
+			let mut role_bounds = Vec::new();
+			let mut role_methods = String::new();
+			let mut role_impls = String::new();
 			let _ = writeln!(body, "impl {ty} {{");
 			// Ordinal per (target) for single-cardinality roles, so two roles with the
 			// same target (`consequent`/`alternate`) read the 0th and 1st such child.
@@ -553,6 +865,42 @@ impl Language {
 				// all, so such role names are avoided in the grammar.)
 				let raw = role.name.replace('-', "_");
 				let accessor = escape_ident(&raw);
+				let marker = format!("{ty}{}", pascal_case(&role.name));
+				let cardinality = match role.cardinality {
+					Cardinality::One => "::pulsars_syntax::One",
+					Cardinality::Optional => "::pulsars_syntax::Optional",
+					Cardinality::Many => "::pulsars_syntax::Many",
+				};
+				let target = match &role.target {
+					RoleTarget::Rule(target) => format!(
+						"::pulsars_syntax::NodeRoleTarget<super::{}>",
+						pascal_case(target)
+					),
+					RoleTarget::Terminal(_) | RoleTarget::AnyToken => {
+						"::pulsars_syntax::TokenRoleTarget".to_owned()
+					}
+				};
+				let _ = write!(
+					role_markers,
+					"\tpub enum {marker} {{}}\n\
+					 \timpl ::pulsars_syntax::AstRole for {marker} {{\n\
+					 \t\ttype Owner = super::{ty};\n\
+					 \t\ttype Target = {target};\n\
+					 \t\ttype Cardinality = {cardinality};\n\
+					 \t\tconst NAME: &'static str = {role_name:?};\n\
+					 \t\tconst RUST_NAME: &'static str = {marker:?};\n\
+					 \t\tconst ID: ::pulsars_syntax::SyntaxRoleId = super::SyntaxRole::{marker}.id();\n\
+					 \t}}\n",
+					role_name = role.name
+				);
+				let bound = format!("::pulsars_syntax::RoleSource<roles::{marker}>");
+				role_bounds.push(bound.clone());
+				let _ = write!(
+					role_methods,
+					"\tfn {accessor}(&self) -> <Self as {bound}>::Output {{\n\
+					 \t\t<Self as {bound}>::role(self)\n\
+					 \t}}\n"
+				);
 				match &role.target {
 					RoleTarget::Rule(target) => {
 						let tty = pascal_case(target);
@@ -561,14 +909,6 @@ impl Language {
 							// `call`'s `callee` then `argument`, both `Expr`) must skip the
 							// children those single roles already claim.
 							let offset = *ordinal.get(&format!("rule:{tty}")).unwrap_or(&0);
-							// Emit the `.skip` only when it does something: `.skip(0)` is a
-							// deny-level clippy lint, and generated code has to lint clean in
-							// its consumer's build.
-							let skip = if offset == 0 {
-								String::new()
-							} else {
-								format!(".skip({offset})")
-							};
 							// Likewise `at + 0` trips `clippy::identity_op`.
 							let shift = if offset == 0 {
 								String::new()
@@ -581,7 +921,7 @@ impl Language {
 							let one = mutator_base(role);
 							let _ = write!(
 								body,
-								"\tpub fn {accessor}(&self) -> impl Iterator<Item = {tty}> {{ children(&self.editor, self.handle){skip} }}\n\
+								"\tpub fn {accessor}(&self) -> impl Iterator<Item = {tty}> {{ {role_trait}::{accessor}(self) }}\n\
 								 \tpub fn push_{one}(&self, value: &{tty}) -> bool {{\n\
 								 \t\tlet Some(green) = green_of(value) else {{ return false; }};\n\
 								 \t\tlet count = self.editor.borrow().child_count(self.handle).unwrap_or(0);\n\
@@ -596,13 +936,20 @@ impl Language {
 								 \t\t\tSome(index) => self.editor.borrow_mut().remove_child(self.handle, index),\n\
 								 \t\t\tNone => false,\n\t\t}}\n\t}}\n"
 							);
+							let _ = write!(
+								role_impls,
+								"\nimpl ::pulsars_syntax::RoleSource<roles::{marker}> for {ty} {{\n\
+								 \ttype Output = AstChildren<{tty}>;\n\
+								 \tfn role(&self) -> Self::Output {{ children(&self.editor, self.handle, {offset}) }}\n\
+								 }}\n"
+							);
 						} else {
 							let n = ordinal.entry(format!("rule:{tty}")).or_insert(0);
 							let idx = *n;
 							*n += 1;
 							let _ = write!(
 								body,
-								"\tpub fn {accessor}(&self) -> Option<{tty}> {{ nth_child(&self.editor, self.handle, {idx}) }}\n\
+								"\tpub fn {accessor}(&self) -> Option<{tty}> {{ {role_trait}::{accessor}(self) }}\n\
 								 \tpub fn set_{raw}(&self, value: &{tty}) -> bool {{\n\
 								 \t\tlet Some(green) = green_of(value) else {{ return false; }};\n\
 								 \t\tmatch self.{accessor}() {{\n\
@@ -615,13 +962,27 @@ impl Language {
 									"\tpub fn clear_{raw}(&self) -> bool {{ clear_optional::<{tty}>(&self.editor, self.handle, {idx}) }}"
 								);
 							}
+							let _ = write!(
+								role_impls,
+								"\nimpl ::pulsars_syntax::RoleSource<roles::{marker}> for {ty} {{\n\
+								 \ttype Output = Option<{tty}>;\n\
+								 \tfn role(&self) -> Self::Output {{ nth_child(&self.editor, self.handle, {idx}) }}\n\
+								 }}\n"
+							);
 						}
 					}
 					RoleTarget::Terminal(kind) => {
 						if role.cardinality == Cardinality::Many {
 							let _ = writeln!(
 								body,
-								"\tpub fn {accessor}(&self) -> impl Iterator<Item = String> {{ all_tokens(&self.editor, self.handle, {kind:?}).into_iter() }}"
+								"\tpub fn {accessor}(&self) -> impl Iterator<Item = String> {{ {role_trait}::{accessor}(self) }}"
+							);
+							let _ = write!(
+								role_impls,
+								"\nimpl ::pulsars_syntax::RoleSource<roles::{marker}> for {ty} {{\n\
+								 \ttype Output = std::vec::IntoIter<String>;\n\
+								 \tfn role(&self) -> Self::Output {{ all_tokens(&self.editor, self.handle, {kind:?}).into_iter() }}\n\
+								 }}\n"
 							);
 						} else {
 							let n = ordinal.entry(format!("tok:{kind}")).or_insert(0);
@@ -629,11 +990,18 @@ impl Language {
 							*n += 1;
 							let _ = write!(
 								body,
-								"\tpub fn {accessor}(&self) -> Option<String> {{ nth_token(&self.editor, self.handle, {kind:?}, {idx}) }}\n\
+								"\tpub fn {accessor}(&self) -> Option<String> {{ {role_trait}::{accessor}(self) }}\n\
 								 \tpub fn set_{raw}(&self, text: &str) -> bool {{\n\
 								 \t\tmatch nth_token_handle(&self.editor, self.handle, {kind:?}, {idx}) {{\n\
 								 \t\t\tSome(h) => self.editor.borrow_mut().set_token_text(h, text),\n\
 								 \t\t\tNone => false,\n\t\t}}\n\t}}\n"
+							);
+							let _ = write!(
+								role_impls,
+								"\nimpl ::pulsars_syntax::RoleSource<roles::{marker}> for {ty} {{\n\
+								 \ttype Output = Option<String>;\n\
+								 \tfn role(&self) -> Self::Output {{ nth_token(&self.editor, self.handle, {kind:?}, {idx}) }}\n\
+								 }}\n"
 							);
 						}
 					}
@@ -645,16 +1013,36 @@ impl Language {
 						*n += 1;
 						let _ = write!(
 							body,
-							"\tpub fn {accessor}(&self) -> Option<String> {{ nth_any_token(&self.editor, self.handle, {idx}) }}\n\
+							"\tpub fn {accessor}(&self) -> Option<String> {{ {role_trait}::{accessor}(self) }}\n\
 							 \tpub fn set_{raw}(&self, text: &str) -> bool {{\n\
 							 \t\tmatch nth_any_token_handle(&self.editor, self.handle, {idx}) {{\n\
 							 \t\t\tSome(h) => self.editor.borrow_mut().set_token_text(h, text),\n\
 							 \t\t\tNone => false,\n\t\t}}\n\t}}\n"
 						);
+						let _ = write!(
+							role_impls,
+							"\nimpl ::pulsars_syntax::RoleSource<roles::{marker}> for {ty} {{\n\
+							 \ttype Output = Option<String>;\n\
+							 \tfn role(&self) -> Self::Output {{ nth_any_token(&self.editor, self.handle, {idx}) }}\n\
+							 }}\n"
+						);
 					}
 				}
 			}
 			let _ = writeln!(body, "}}");
+			body.push_str(&role_impls);
+			let bounds = role_bounds.join(" + ");
+			let _ = write!(
+				body,
+				"\npub trait {role_trait}: {bounds} {{\n{role_methods}}}\n\
+				 impl<Source> {role_trait} for Source where Source: {bounds} {{}}\n"
+			);
+		}
+		if !role_markers.is_empty() {
+			let _ = write!(
+				body,
+				"\n#[doc(hidden)]\npub mod roles {{\n{role_markers}}}\n"
+			);
 		}
 
 		// Category enums: one variant per member newtype. `cast` tries each member;
@@ -698,7 +1086,11 @@ impl Language {
 			let _ = write!(
 				body,
 				"\n#[derive(Clone)]\npub enum {ty} {{\n{variants}\n}}\n\
-				 impl AstNode for {ty} {{\n\
+				 impl ::pulsars_syntax::AstNode for {ty} {{\n\
+				 \ttype Kind = Kind;\n\
+				 \ttype Editor = Editor;\n\
+				 \tconst AST_TYPE: ::pulsars_syntax::AstTypeId = ::pulsars_syntax::AstTypeId::new({language:?}, {category:?});\n\
+				 \tconst RUST_NAME: &'static str = {ty:?};\n\
 				 \tfn matches_kind(kind: Kind) -> bool {{ {matches} }}\n\
 				 \tfn cast(editor: &Editor, handle: Handle) -> Option<Self> {{\n{casts}\n\t\tNone\n\t}}\n\
 				 \tfn handle(&self) -> Handle {{ match self {{ {handle_arms} }} }}\n\
@@ -706,17 +1098,138 @@ impl Language {
 				 impl {ty} {{\n\
 				 \t/// Parse `source` as this category's (Pratt) rule into a fresh node.\n\
 				 \tpub fn parse(source: &str) -> Option<Self> {{ parse_as(rule_of_kind_any({category:?})?, source) }}\n}}\n"
-			);
+				);
 		}
+
+		let mut location_collectors = String::new();
+		for rule in self.rules() {
+			let name = rule.name();
+			if category_set.contains(name) {
+				continue;
+			}
+			let ty = pascal_case(name);
+			let collector = location_collector(name);
+			let mut statements = String::new();
+			let mut ordinal = HashMap::<String, usize>::new();
+			if let Some(rule_roles) = role_map.get(name) {
+				for role in rule_roles.iter() {
+					let marker = format!("{ty}{}", pascal_case(&role.name));
+					let id = format!("<roles::{marker} as ::pulsars_syntax::AstRole>::ID");
+					match &role.target {
+						RoleTarget::Rule(target) => {
+							let target_ty = pascal_case(target);
+							let target_collector = location_collector(target);
+							if role.cardinality == Cardinality::Many {
+								let offset = *ordinal.get(&format!("rule:{target_ty}")).unwrap_or(&0);
+								let _ = write!(
+										statements,
+										"\tfor (index, child) in children::<{target_ty}>(&node.editor, node.handle, {offset}).enumerate() {{\n\
+										 \t\tlet index = u32::try_from(index).expect(\"syntax role index exceeds u32\");\n\
+										 \t\tlet child_anchor = anchor.child({id}, index);\n\
+										 \t\t{target_collector}(&child, &child_anchor, entries);\n\
+										 \t}}\n"
+									);
+							} else {
+								let count = ordinal.entry(format!("rule:{target_ty}")).or_insert(0);
+								let index = *count;
+								*count += 1;
+								let _ = write!(
+										statements,
+										"\tif let Some(child) = nth_child::<{target_ty}>(&node.editor, node.handle, {index}) {{\n\
+										 \t\tlet child_anchor = anchor.child({id}, 0);\n\
+										 \t\t{target_collector}(&child, &child_anchor, entries);\n\
+										 \t}}\n"
+									);
+							}
+						}
+						RoleTarget::Terminal(kind) => {
+							if role.cardinality == Cardinality::Many {
+								let _ = write!(
+										statements,
+										"\tfor (index, range) in token_spans(&node.editor, node.handle, {kind:?}).into_iter().enumerate() {{\n\
+										 \t\tlet index = u32::try_from(index).expect(\"syntax role index exceeds u32\");\n\
+										 \t\tentries.push((anchor.child({id}, index), range));\n\
+										 \t}}\n"
+									);
+							} else {
+								let count = ordinal.entry(format!("tok:{kind}")).or_insert(0);
+								let index = *count;
+								*count += 1;
+								let _ = write!(
+										statements,
+										"\tif let Some(range) = nth_token_span(&node.editor, node.handle, {kind:?}, {index}) {{\n\
+										 \t\tentries.push((anchor.child({id}, 0), range));\n\
+										 \t}}\n"
+									);
+							}
+						}
+						RoleTarget::AnyToken => {
+							let count = ordinal.entry("anytoken".to_owned()).or_insert(0);
+							let index = *count;
+							*count += 1;
+							let _ = write!(
+									statements,
+									"\tif let Some(range) = nth_any_token_span(&node.editor, node.handle, {index}) {{\n\
+									 \t\tentries.push((anchor.child({id}, 0), range));\n\
+									 \t}}\n"
+								);
+						}
+					}
+				}
+			}
+			let _ = write!(
+					location_collectors,
+					"\n#[allow(dead_code, non_snake_case)]\n\
+					 fn {collector}(node: &{ty}, anchor: &::pulsars_syntax::SyntaxAnchor, entries: &mut Vec<(::pulsars_syntax::SyntaxAnchor, std::ops::Range<usize>)>) {{\n\
+					 \tlet Some((start, end)) = node.editor.borrow().span(node.handle) else {{ return; }};\n\
+					 \tentries.push((anchor.clone(), start..end));\n\
+					 {statements}}}\n"
+				);
+		}
+
+		for (category, members) in &categories {
+			let ty = pascal_case(category);
+			let collector = location_collector(category);
+			let arms = members
+				.iter()
+				.map(|member| {
+					let variant = pascal_case(member);
+					let member_collector = location_collector(member);
+					format!(" {ty}::{variant}(node) => {member_collector}(node, anchor, entries),")
+				})
+				.collect::<String>();
+			let _ = write!(
+					location_collectors,
+					"\n#[allow(dead_code, non_snake_case)]\n\
+					 fn {collector}(node: &{ty}, anchor: &::pulsars_syntax::SyntaxAnchor, entries: &mut Vec<(::pulsars_syntax::SyntaxAnchor, std::ops::Range<usize>)>) {{\n\
+					 \tmatch node {{{arms} }}\n\
+					 }}\n"
+				);
+		}
+
+		let root_collector =
+			location_collector(self.rules().first().map_or("module", |rule| rule.name()));
+		let _ = write!(
+				location_collectors,
+				"\n/// Builds an immutable current mapping from logical role anchors to source ranges.\n\
+				 pub fn source_locations<SourceId>(root: &{root_ty}, source: SourceId) -> ::pulsars_syntax::SourceLocations<SourceId> {{\n\
+				 \tlet anchor = ::pulsars_syntax::SyntaxAnchor::root();\n\
+				 \tlet mut entries = Vec::new();\n\
+				 \t{root_collector}(root, &anchor, &mut entries);\n\
+				 \t::pulsars_syntax::SourceLocations::from_entries(super::SYNTAX_SCHEMA_FINGERPRINT, source, entries)\n\
+				 }}\n"
+			);
 
 		let header = format!(
 			"// Generated typed AST for `{name}` — editor-backed newtypes with role\n\
 			 // accessors and mutators over the type-erased tree. Stable handles survive edits.\n\
 			 // Do not edit.\n\
 			 use std::cell::RefCell;\n\
+			 use std::marker::PhantomData;\n\
 			 use std::rc::Rc;\n\
 			 use std::sync::LazyLock;\n\n\
 			 use pulsars_syntax::{{parse_fragment, Handle, Node, ParseTable, SyntaxEditor, SyntaxKind}};\n\n\
+			 {syntax_role_enum}\
 			 /// A shared, mutable editor over one parsed tree. Every typed node holds a\n\
 			 /// clone of this `Rc` plus a stable `Handle`, so edits through one node are\n\
 			 /// visible through the others.\n\
@@ -725,18 +1238,29 @@ impl Language {
 			 pub type Kind = super::{prefix}Syntax;\n\n\
 			 /// The compiled parse table, built once.\n\
 			 static TABLE: LazyLock<ParseTable> = LazyLock::new(super::table);\n\n\
-			 /// A typed AST node: a stable handle into a shared [`Editor`], of a known kind.\n\
-			 /// Mutators take *typed* values (built with [`AstNode::parse`] or read from a\n\
-			 /// tree), never raw source — the role's grammar type is enforced at the call.\n\
-			 pub trait AstNode: Sized {{\n\
-			 \tfn matches_kind(kind: Kind) -> bool;\n\
-			 \tfn cast(editor: &Editor, handle: Handle) -> Option<Self>;\n\
-			 \tfn handle(&self) -> Handle;\n\
-			 \tfn editor(&self) -> &Editor;\n\
+			 pub use pulsars_syntax::AstNode;\n\n\
+			 /// Lazy typed children selected from one generated `Many` role.\n\
+			 pub struct AstChildren<T> {{\n\
+			 \teditor: Editor,\n\
+			 \tparent: Handle,\n\
+			 \tindices: std::iter::Skip<std::vec::IntoIter<usize>>,\n\
+			 \tmarker: PhantomData<fn() -> T>,\n\
+			 }}\n\n\
+			 impl<T> Iterator for AstChildren<T>\n\
+			 where T: AstNode<Kind = Kind, Editor = Editor>\n\
+			 {{\n\
+			 \ttype Item = T;\n\
+			 \tfn next(&mut self) -> Option<Self::Item> {{\n\
+			 \t\tloop {{\n\
+			 \t\t\tlet index = self.indices.next()?;\n\
+			 \t\t\tlet Some(handle) = self.editor.borrow_mut().child(self.parent, index) else {{ continue; }};\n\
+			 \t\t\tif let Some(node) = T::cast(&self.editor, handle) {{ return Some(node); }}\n\
+			 \t\t}}\n\
+			 \t}}\n\
 			 }}\n\n\
 			 /// Parse `source` as `rule` into a fresh standalone node, cast to `T`.\n\
 			 #[allow(dead_code)]\n\
-			 fn parse_as<T: AstNode>(rule: usize, source: &str) -> Option<T> {{\n\
+			 fn parse_as<T: AstNode<Kind = Kind, Editor = Editor>>(rule: usize, source: &str) -> Option<T> {{\n\
 			 \tlet (fragment, _diagnostics) = parse_fragment::<super::{prefix}, _, _>(&TABLE, source, rule, super::token_id, super::rule_kind);\n\
 			 \tlet mut editor = SyntaxEditor::new(fragment, &TABLE, super::token_id, super::rule_kind);\n\
 			 \tlet handle = editor.root_handle();\n\
@@ -761,11 +1285,11 @@ impl Language {
 			 /// The green node backing a typed value, cloned out for splicing into another\n\
 			 /// tree (green nodes are position-independent, so this moves a subtree freely).\n\
 			 #[allow(dead_code)]\n\
-			 fn green_of<T: AstNode>(value: &T) -> Option<Node<super::{prefix}>> {{\n\
+			 fn green_of<T: AstNode<Kind = Kind, Editor = Editor>>(value: &T) -> Option<Node<super::{prefix}>> {{\n\
 			 \tSome(value.editor().borrow().resolve(value.handle())?.green().clone())\n}}\n\n\
 			 /// Green-child indices of `parent`'s syntax children of kind `kind`, in order.\n\
 			 #[allow(dead_code)]\n\
-			 fn matching_indices<T: AstNode>(editor: &Editor, parent: Handle) -> Vec<usize> {{\n\
+			 fn matching_indices<T: AstNode<Kind = Kind, Editor = Editor>>(editor: &Editor, parent: Handle) -> Vec<usize> {{\n\
 			 \tlet ed = editor.borrow();\n\
 			 \tmatch ed.resolve(parent) {{\n\
 			 \t\tSome(cursor) => cursor.children().iter().enumerate()\n\
@@ -773,21 +1297,23 @@ impl Language {
 			 \t\tNone => Vec::new(),\n\t}}\n}}\n\n\
 			 /// The green-child index of the `n`-th syntax child of kind `kind`.\n\
 			 #[allow(dead_code)]\n\
-			 fn nth_child_index<T: AstNode>(editor: &Editor, parent: Handle, n: usize) -> Option<usize> {{\n\
+			 fn nth_child_index<T: AstNode<Kind = Kind, Editor = Editor>>(editor: &Editor, parent: Handle, n: usize) -> Option<usize> {{\n\
 			 \tmatching_indices::<T>(editor, parent).into_iter().nth(n)\n}}\n\n\
 			 /// The `n`-th child castable to `T` (by `T::KIND`), as a typed node.\n\
 			 #[allow(dead_code)]\n\
-			 fn nth_child<T: AstNode>(editor: &Editor, parent: Handle, n: usize) -> Option<T> {{\n\
+			 fn nth_child<T: AstNode<Kind = Kind, Editor = Editor>>(editor: &Editor, parent: Handle, n: usize) -> Option<T> {{\n\
 			 \tlet index = matching_indices::<T>(editor, parent).into_iter().nth(n)?;\n\
 			 \tlet handle = editor.borrow_mut().child(parent, index)?;\n\
 			 \tT::cast(editor, handle)\n}}\n\n\
 			 /// All children castable to `T`, lazily minting handles from a cloned editor.\n\
 			 #[allow(dead_code)]\n\
-			 fn children<T: AstNode>(editor: &Editor, parent: Handle) -> impl Iterator<Item = T> {{\n\
-			 \tlet editor = editor.clone();\n\
-			 \tmatching_indices::<T>(&editor, parent).into_iter().filter_map(move |i| {{\n\
-			 \t\tlet handle = editor.borrow_mut().child(parent, i)?;\n\
-			 \t\tT::cast(&editor, handle)\n\t}})\n}}\n\n\
+			 fn children<T: AstNode<Kind = Kind, Editor = Editor>>(editor: &Editor, parent: Handle, offset: usize) -> AstChildren<T> {{\n\
+			 \tAstChildren {{\n\
+			 \t\teditor: editor.clone(),\n\
+			 \t\tparent,\n\
+			 \t\tindices: matching_indices::<T>(editor, parent).into_iter().skip(offset),\n\
+			 \t\tmarker: PhantomData,\n\
+			 \t}}\n}}\n\n\
 			 /// The text of the `n`-th token child of kind `kind`.\n\
 			 #[allow(dead_code)]\n\
 			 fn nth_token(editor: &Editor, parent: Handle, kind: &str, n: usize) -> Option<String> {{\n\
@@ -800,6 +1326,21 @@ impl Language {
 			 \tlet ed = editor.borrow();\n\
 			 \tmatch ed.resolve(parent) {{\n\
 			 \t\tSome(cursor) => cursor.children().iter().filter(|c| c.is_token() && c.kind() == kind).map(|c| c.text()).collect(),\n\
+			 \t\tNone => Vec::new(),\n\t}}\n}}\n\n\
+			 /// The current range of the `n`-th token child of kind `kind`.\n\
+			 #[allow(dead_code)]\n\
+			 fn nth_token_span(editor: &Editor, parent: Handle, kind: &str, n: usize) -> Option<std::ops::Range<usize>> {{\n\
+			 \tlet ed = editor.borrow();\n\
+			 \tlet cursor = ed.resolve(parent)?;\n\
+			 \tlet child = cursor.children().into_iter().filter(|c| c.is_token() && c.kind() == kind).nth(n)?;\n\
+			 \tlet (start, end) = child.span();\n\
+			 \tSome(start..end)\n}}\n\n\
+			 /// Current ranges of every token child of kind `kind`.\n\
+			 #[allow(dead_code)]\n\
+			 fn token_spans(editor: &Editor, parent: Handle, kind: &str) -> Vec<std::ops::Range<usize>> {{\n\
+			 \tlet ed = editor.borrow();\n\
+			 \tmatch ed.resolve(parent) {{\n\
+			 \t\tSome(cursor) => cursor.children().into_iter().filter(|c| c.is_token() && c.kind() == kind).map(|child| {{ let (start, end) = child.span(); start..end }}).collect(),\n\
 			 \t\tNone => Vec::new(),\n\t}}\n}}\n\n\
 			 /// A handle to the `n`-th token child of kind `kind` (for in-place text edits).\n\
 			 #[allow(dead_code)]\n\
@@ -820,6 +1361,14 @@ impl Language {
 			 \tlet ed = editor.borrow();\n\
 			 \tlet cursor = ed.resolve(parent)?;\n\
 			 \tcursor.children().iter().filter(|c| c.is_token() && !is_trivia_kind(c.kind())).nth(n).map(|c| c.text())\n}}\n\n\
+			 /// Current range of the `n`-th significant token child of any kind.\n\
+			 #[allow(dead_code)]\n\
+			 fn nth_any_token_span(editor: &Editor, parent: Handle, n: usize) -> Option<std::ops::Range<usize>> {{\n\
+			 \tlet ed = editor.borrow();\n\
+			 \tlet cursor = ed.resolve(parent)?;\n\
+			 \tlet child = cursor.children().into_iter().filter(|c| c.is_token() && !is_trivia_kind(c.kind())).nth(n)?;\n\
+			 \tlet (start, end) = child.span();\n\
+			 \tSome(start..end)\n}}\n\n\
 			 /// A handle to the `n`-th token child of any kind (for in-place operator edits).\n\
 			 #[allow(dead_code)]\n\
 			 fn nth_any_token_handle(editor: &Editor, parent: Handle, n: usize) -> Option<Handle> {{\n\
@@ -831,7 +1380,7 @@ impl Language {
 			 /// Remove the `n`-th syntax child of kind `kind`, plus an immediately\n\
 			 /// preceding delimiter token (e.g. the `else` keyword before an alternate).\n\
 			 #[allow(dead_code)]\n\
-			 fn clear_optional<T: AstNode>(editor: &Editor, parent: Handle, n: usize) -> bool {{\n\
+			 fn clear_optional<T: AstNode<Kind = Kind, Editor = Editor>>(editor: &Editor, parent: Handle, n: usize) -> bool {{\n\
 			 \tlet Some(index) = nth_child_index::<T>(editor, parent, n) else {{ return false; }};\n\
 			 \tif !editor.borrow_mut().remove_child(parent, index) {{ return false; }}\n\
 			 \tif index > 0 {{\n\
@@ -842,7 +1391,7 @@ impl Language {
 			name = self.name()
 		);
 
-		format!("{header}{body}")
+		format!("{header}{body}{location_collectors}")
 	}
 }
 
@@ -859,6 +1408,10 @@ fn escape_ident(name: &str) -> String {
 	} else {
 		name.to_owned()
 	}
+}
+
+fn location_collector(name: &str) -> String {
+	format!("collect_{}_locations", pascal_case(name))
 }
 
 /// Singularize the final word of a snake_cased role name, for the collection

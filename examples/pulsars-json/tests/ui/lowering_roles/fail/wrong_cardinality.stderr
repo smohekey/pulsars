@@ -1,0 +1,15 @@
+error[E0308]: mismatched types
+  --> tests/ui/lowering_roles/fail/wrong_cardinality.rs:12:15
+   |
+12 |         expect_many(member.value());
+   |         ----------- ^^^^^^^^^^^^^^ expected `Nodes<Value, Many>`, found `Nodes<Value, One>`
+   |         |
+   |         arguments to this function are incorrect
+   |
+   = note: expected struct `Nodes<pulsars_json::ast::Value, pulsars_hir_builder::Many>`
+              found struct `Nodes<pulsars_json::ast::Value, pulsars_hir_builder::One>`
+note: function defined here
+  --> tests/ui/lowering_roles/fail/wrong_cardinality.rs:4:4
+   |
+ 4 | fn expect_many(_: Nodes<ast::Value, Many>) {}
+   |    ^^^^^^^^^^^ --------------------------

@@ -32,10 +32,10 @@ fn check(name: &str, source: &str, expected: &str) {
 
 #[test]
 fn the_generated_language_is_unchanged() {
-	check("json.rs", LANGUAGE, "da5949c0a754a969");
+	check("json.rs", LANGUAGE, "ae92b701f7fa5c23");
 }
 
 #[test]
 fn the_generated_ast_is_unchanged() {
-	check("json_ast.rs", AST, "fb95caa2d13ed442");
+	check("json_ast.rs", AST, "d89b757527218cef");
 }

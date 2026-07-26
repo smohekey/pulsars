@@ -1,0 +1,1197 @@
+# Language-agnostic compiler framework
+
+## Design and implementation plan
+
+**Status:** accepted design through Stage 4b. The conventional HIR data-generation slice and
+Stage 4b.1 syntax-provenance foundation are implemented in the current working tree; the
+remaining direct-lowering work is split into the reviewable implementation slices below.
+
+**Scope:** reusable lowering, generated HIR, and incremental compiler infrastructure for
+Pulsars-generated languages.
+
+**Not a contract:** exact API spellings, crate names, and the HIR storage representation remain
+subject to the decision gates below.
+
+This document is the normative planning artifact for the compiler-framework work. The existing
+`docs/compiler-framework.md` and the uncommitted compiler crates describe an earlier research
+prototype. They are evidence and possible implementation material, not accepted architecture.
+Passing prototype tests does not imply that its APIs, generic IR, lowering interpreter, action
+registry, persistence model, or crate boundaries should be retained.
+
+## Intended outcome
+
+Pulsars should grow from a parser generator into a language-agnostic compiler framework without
+absorbing the semantics of any particular language.
+
+A language author should be able to:
+
+1. describe a grammar with the existing grammar builder;
+2. describe generated HIR targets and their lowering from the generated syntax API with a
+   similarly shaped builder;
+3. inspect and validate the resulting lowering plan at build time;
+4. generate typed HIR types and specialized Rust lowering functions;
+5. run those functions over parsed syntax to obtain a recovered HIR root, provenance, and
+   diagnostics; and
+6. optionally evaluate later compiler work through an incremental query engine with pluggable
+   persistence.
+
+Excess is a future consumer and integration test. It is not the source of the framework's type
+model, naming, recovery policy, or semantic concepts.
+
+The intended flow is:
+
+```text
+grammar builder
+      |
+      v
+generated syntax types and typed role API
+      |
+      | used by
+      v
+LoweringPlan::build -----> first-class Hir
+                                 |
+                                 +---- resolved lowering plan:
+                                 |     validation and inspection
+                                 |
+                                 v
+                    generated HIR types and lowerers
+                                 |
+source -> parser -> CST --------+----> recovered HIR value + origins + diagnostics
+                                              |
+                                              v
+                                   optional incremental queries
+```
+
+`Hir` is a build-time model containing the resolved lowering plan. It generates the HIR types and
+runtime lowering functions; it is not one runtime HIR tree. Runtime lowering executes generated
+Rust directly and does not interpret the plan.
+
+## Agreed design
+
+### Language independence
+
+The reusable crates must contain no Excess-specific concepts. Core tests should use at least two
+small generated languages with materially different grammar shapes. An Excess integration comes
+only after the generic contracts work independently.
+
+Language-owned concerns include:
+
+- the meanings of HIR targets and fields;
+- name resolution, typing, visibility, and nominal identity;
+- language-specific diagnostics and recovery targets;
+- normalization and later IR choices;
+- module systems, WIT, and runtime mounting; and
+- any language-specific cycle policy.
+
+The framework owns construction mechanics, generated types, dependency recording, validation,
+recovery plumbing, and incremental execution.
+
+### Symmetry with the grammar builder
+
+The lowering API should follow the grammar builder's functional, one-definition-per-name style.
+A Rust function returns a non-generic `Lowering` handle, and a string passed to `lowering` is the
+stable target identity:
+
+```rust
+fn program() -> Lowering {
+    lowering("program", |program: Input<ast::Program>| {
+        named("commands", program.commands().lower_with(command()))
+    })
+}
+```
+
+The example shows the intended shape, not final method signatures.
+
+The top-level build follows the grammar builder directly:
+
+```rust
+fn hir() -> Result<Hir, HirError> {
+    LoweringPlan::build((), |hir| {
+        hir.name("example").root(program())
+    })
+}
+```
+
+The correspondence is:
+
+```text
+Grammar::build      -> Language
+LoweringPlan::build -> Hir
+
+rule(...)           -> Rule
+lowering(...)       -> Lowering
+
+Language::generate  -> parser and AST source
+Hir::generate       -> HIR types and specialized lowering source
+```
+
+`LoweringPlan` owns the ambient, memoizing build context, corresponding to `Grammar`. The returned
+`Hir` owns and exposes the resolved lowering graph, corresponding to `Language`.
+
+As with grammar rules:
+
+- the helper function is organization, not target identity;
+- the target is named by a string;
+- calling a helper repeatedly returns the same memoized target handle;
+- the handle is installed before its body is built, allowing direct and mutual recursion;
+- each target has one body;
+- references are collected transitively from a chosen root; and
+- registration order is not semantically significant.
+
+A second attempt to bind a body for the same target is an error. Repeated references to the
+already-bound target are not.
+
+### Combined HIR schema and lowering
+
+There is no separately authored HIR schema and no requirement that target Rust types exist before
+the builder runs. Each lowering definition simultaneously declares:
+
+- a named HIR target;
+- its product fields or category members; and
+- how generated syntax constructs it.
+
+`lowering(name, ...)` and `named(name, ...)` are contextual constructors. The outer
+`lowering("program", ...)` establishes that enclosed construction belongs to the generated
+`program` target. An inner `named("commands", ...)` establishes that its enclosed construction
+belongs to the `program.commands` field. The names determine the construction context rather than
+being labels attached after construction.
+
+Consequently, a concrete lowering body containing `named(...)` fields is already a product
+construction. It does not require a separate `construct(...)` wrapper.
+
+The free `named(...)` constructor starts the product's field list. Its `.named(...)` method
+appends another sibling field within the same target context:
+
+```rust
+named("name", command.name().lower_with(name()))
+    .named("values", command.values().lower_with(expression()))
+```
+
+The chain does not nest `values` inside `name`. Each call establishes an adjacent field context;
+the returned value is the accumulated product construction. Call order defines generated field
+order, and duplicate field names are a plan-build error.
+
+For a product target, `named(...)` construction expressions define the generated fields. The
+builder infers each field's cardinality and target from its expression:
+
+```rust
+named("commands", program.commands().lower_with(command()))
+```
+
+Conceptually declares a `commands` field containing many `command` targets. The generated Rust
+type, enum variants, field identifiers, accessors, and lowering code all derive from that same
+plan entry.
+
+This avoids two declarations drifting apart while keeping the output vocabulary language-defined
+through string names.
+
+Text extraction is the first built-in scalar construction:
+
+```rust
+fn name() -> Lowering {
+    lowering("name", |name: Input<ast::WordMember>| {
+        named("text", name.value().text())
+    })
+}
+```
+
+The explicit `.text()` distinguishes source spelling from other possible token-derived
+constructions. It produces the common immutable owned scalar:
+
+```rust
+pub struct Text(Arc<str>);
+```
+
+Generated products store `Text`, while public scalar accessors return `&str`. Public construction
+accepts `Into<Text>` from `&str`, `String`, or `Arc<str>`. `Text` is cheaply cloneable but is not
+interned; its canonical semantic encoding is length-delimited UTF-8 bytes.
+
+The remaining scalar vocabulary is still open and must use concrete Rust types or dedicated
+newtypes rather than turning the framework into an untyped universal value arena.
+
+### Pull-oriented construction
+
+Lowering is target-centric. Requesting a target pulls the source roles and dependent target
+lowerings required to construct it:
+
+```text
+program
+  pulls program.commands
+    lowers each with command
+      selects a concrete command target
+        pulls that target's required members
+```
+
+This applies both while building the plan and in generated execution:
+
+- plan construction starts at a root and discovers referenced definitions;
+- generated lowering starts with the requested target and recursively constructs its
+  dependencies.
+
+There is no global push pass that visits syntax nodes and asks what outputs they might emit.
+
+### Categories
+
+Sum types use the same category model as generated grammar categories:
+
+```rust
+fn command() -> Lowering {
+    lowering("command", |_command: Input<ast::Command>| {
+        category((let_command(), application()))
+    })
+}
+```
+
+Each concrete target remains independently defined and named. The category definition owns an
+ordered list of member targets, and code generation emits a typed sum over their generated types.
+
+Member order is significant for matching. A category can try a member and receive one of three
+conceptual results:
+
+- `NoMatch`: this member did not recognize the source, so try the next member;
+- `Matched`: construction succeeded; or
+- `Failed`: the member committed to the source but construction failed, so diagnose and recover
+  rather than reinterpret the input as another member.
+
+This distinction is necessary for reserved forms. Once a source is recognized as a `let` form,
+malformed operands must not cause it to fall through and become a general application.
+
+### Typed syntax-side authoring
+
+The source side of the builder is type-driven by the generated grammar/AST API. The output side
+continues to use language-defined string names.
+
+The closure passed to `lowering` receives a symbolic `Input<ast::Program>`, not a runtime
+`ast::Program`. Generated extension traits expose the same fluent role names as the runtime AST:
+
+```rust
+use language_syntax::ast::{CommandRoles, MemberRoles, ProgramRoles};
+
+program.commands()
+command.members()
+member.value()
+```
+
+Role traits are ordinary exports of the generated `ast` module and are imported explicitly.
+Generation does not add an `ast::prelude` module.
+
+`Input<T>` is deliberately distinct from `pulsars_syntax::Source<'_>`, which is the parser's
+borrowed source-text wrapper.
+
+Those calls record typed source selections into the plan. Their Rust types preserve:
+
+- the source AST node or category type;
+- whether the role contains syntax, a token, or a category;
+- cardinality (`One`, `Optional`, or `Many`); and
+- the operations permitted on that selection.
+
+Using a role that does not exist on the source type should fail to compile. Applying a collection
+operation to a singular role should also fail to compile.
+
+To avoid coupling generated syntax to a lowering crate, `pulsars-syntax` should own a small,
+neutral symbolic-role protocol. Syntax generation can then emit blanket extension traits over
+that protocol. Runtime AST accessors and symbolic builder accessors share names because their
+receiver types are different.
+
+Generated AST node and category types implement the existing `AstNode` concept. That concept
+should be shared through `pulsars-syntax`, rather than introducing a parallel marker solely for
+lowering. The shared trait also supplies a stable generated language-and-node identity; lowering
+plans persist that identity rather than a host-build `TypeId`.
+
+`RoleSource<Role>` is the companion projection protocol, not another kind of node. Syntax
+generation emits one role identity type per grammar role; that type records its `Owner: AstNode`,
+node-or-token target, declared cardinality, and stable role name. The runtime owner and
+`Input<Owner>` both implement projection for that role: the runtime implementation resolves it
+through the node's editor and handle, while the symbolic implementation records the same typed
+selection in the lowering plan. Distinct roles remain distinct types even when they share a target
+and cardinality.
+
+Generated per-node role extension traits are the canonical read-side declaration. Existing
+inherent runtime accessors remain thin forwarding conveniences, while runtime-only mutators remain
+inherent. A `Many` node projection uses a generated lazy `AstChildren<T>` iterator so the role
+trait has a named associated output without changing the existing public iterator accessor.
+
+Static trait methods directly on the AST type are not the chosen design: existing inherent
+instance accessors win ordinary method resolution and make the static form require awkward UFCS.
+
+### Compilation boundary
+
+Typed lowering generation uses two language crates:
+
+```text
+language-syntax
+  build.rs -> generated parser, AST types, and symbolic role traits
+  lib.rs   -> exports those generated types
+
+language-hir
+  build.rs -> depends on language-syntax and uses its AST types in the lowering builder
+  lib.rs   -> includes generated HIR types and specialized lowerers
+```
+
+The syntax crate is both:
+
+- a build dependency of the HIR crate, so the HIR build script can type-check
+  `Input<syntax::ast::Program>` and its generated role methods; and
+- a normal dependency of the HIR crate, so the generated runtime lowerers can consume the target
+  build's syntax values.
+
+This boundary is required by Rust's build ordering. In the current Pulsars flow, AST types are
+written to `OUT_DIR` by a build script and compiled only after that script completes. The same
+build script therefore cannot use those generated types to build a typed lowering plan.
+
+The builder uses the compiled syntax types for Rust type checking, but records stable generated
+syntax kind and role identities in the plan. It must not persist host-build `TypeId` values or
+otherwise assume that the build-dependency and target-dependency instances share runtime type
+identity.
+
+Keeping syntax and HIR generation in separate crates also preserves the intended ownership
+boundary: syntax generation does not depend on a particular HIR, while a language may define more
+than one downstream lowering over the same generated syntax API.
+
+### Structural source matching
+
+Common source recognition should use grammar-style structural combinators rather than raw child
+indices:
+
+```rust
+fn let_command() -> Lowering {
+    lowering("let-command", |command: Input<ast::NonEmptyCommand>| {
+        command.members().match_sequence(
+            (
+                exact("let"),
+                capture::<ast::WordMember>(),
+                capture_many::<ast::Member>(),
+            ),
+            |(_, name, values)| {
+                named("name", name.lower_with(name_value()))
+                    .named("values", values.lower_with(expression()))
+            },
+        )
+    })
+}
+```
+
+This is illustrative API. The important semantics are:
+
+- patterns operate over typed symbolic roles;
+- captures have typed cardinalities;
+- the callback runs while constructing the plan over symbolic captures;
+- no opaque runtime closure is stored;
+- discriminating patterns can commit a category member;
+- a final total fallback can be required where a category is intended to be total; and
+- positional navigation, if provided, is an exceptional escape hatch rather than the primary
+  model.
+
+### Named actions
+
+Most lowering consists of selection, matching, collection mapping, target construction, and
+recovery. Rare language-specific computations, such as parsing a numeric literal, use named,
+typed actions.
+
+An action reference in the builder contributes a typed action signature to the plan. Code
+generation emits a language-specific action trait, and generated lowerers call that trait
+directly. The language implements the trait in ordinary Rust.
+
+There is no runtime action registry, string lookup, or interpreter dispatch. The action's stable
+name is plan metadata and a code-generation input; a missing implementation is an ordinary Rust
+compile error.
+
+If the same action name is referenced with incompatible signatures, plan validation fails.
+
+### Diagnostics and recovery
+
+Potentially failing construction must declare its behavior:
+
+- recover with an ordinary named target; or
+- deliberately propagate failure to an enclosing recovery point.
+
+Recovery targets are part of the same target graph and generated HIR. They are not side-channel
+placeholder values hidden from the language.
+
+Products declare propagation once at the target level rather than on every field:
+
+```rust
+named("key", member.key().text())
+    .named("value", member.value().lower_with(value()))
+    .propagate_failure()
+```
+
+Categories own recovery because a product cannot return an unrelated generated type:
+
+```rust
+category((call(), reference()))
+    .otherwise(unknown_expression())
+    .recover_with(error_expression())
+```
+
+`otherwise` runs only when every ordinary member returns `NoMatch`. `recover_with` runs only after
+a member commits and returns `Failed`; a committed failure never falls through to `otherwise`.
+Either outcome can instead be explicitly propagated with `propagate_no_match()` or
+`propagate_failure()`. Policy targets accept the category's original syntax input, are explicit
+generated HIR variants, and are not inserted into normal matching order. The same named target may
+serve both policies.
+
+After a category member commits:
+
+- a missing required role, failed action, or failed dependent lowering emits a diagnostic;
+- the declared recovery path constructs a value; and
+- later category members are not tried.
+
+Generated functions use a private control-flow result:
+
+```rust
+enum LoweringAttempt<T> {
+    NoMatch,
+    Matched(Lowered<T>),
+    Failed(LoweringFailure),
+}
+```
+
+Once a product has committed, a dependent `NoMatch` is promoted to `Failed`; it cannot make the
+product eligible for reinterpretation by a later category member. An absent required role fails,
+an absent optional role becomes `None`, and an empty repeated role succeeds. Repeated lowering
+stops at the first failure that escapes the element target.
+
+`LoweringFailure` is structural data containing the target, prospective root-relative HIR path,
+source anchor, and a kind such as missing required role or dependent no-match. Parents prefix the
+HIR field and collection index while propagating it. Failures use an ordinary vector because they
+are exceptional; successful provenance uses the shared representation below.
+
+Recovery moves the structural failure into an immutable diagnostics artifact before constructing
+the recovery target. `otherwise` does not diagnose automatically. Initial diagnostics carry
+schema identities, target, HIR path, syntax anchor, and structured kind, but no rendered message,
+language-specific wording, or eagerly resolved byte range.
+
+The generator computes `may_no_match` and `may_fail` summaries to a fixed point across the
+recursive target graph. Fallback and recovery remove an escaping outcome only when their own
+target is total. Cyclic recovery that never reaches a constructible value is rejected. The public
+root is generated only when neither outcome can escape; it has no panic or hidden fallback:
+
+```rust
+pub fn lower(source: &syntax::Root) -> (Lowered<HirRoot>, Diagnostics);
+```
+
+Diagnostics remain a distinct artifact from the lowered semantic value and provenance.
+
+### Provenance and span reconstruction
+
+Semantic HIR is position-free. Source provenance is a required parallel occurrence layer and is
+never part of an interned semantic allocation's structural identity.
+
+The reconstruction chain is:
+
+```text
+HIR occurrence
+      |
+      v
+syntax anchor
+      |
+      v
+current source-location map
+      |
+      v
+SourceId + byte range
+```
+
+A syntax anchor identifies an occurrence in the trivia-free syntax structure. It must not be a
+green pointer, a host-build `TypeId`, or a trivia-sensitive raw child index. Parsing separately
+provides the current mapping from those anchors to source locations. The source identifier is
+supplied by the language or workspace; Pulsars must not assume filesystem paths are the only
+source identity.
+
+Anchors are root-relative paths of typed syntax roles:
+
+```rust
+SyntaxStep {
+    role: SyntaxRoleId,
+    index: u32,
+}
+```
+
+The root input has an empty anchor. Singular and present optional roles append index zero;
+repeated roles append their semantic element index; absent optional roles have no occurrence; and
+categories are transparent. Token roles use the same path model. The existing editor `Handle` is
+not an anchor: it is local to an editor's handle table and resolves through green-child paths that
+include trivia.
+
+Syntax generation emits a canonical `#[repr(u32)]` role enum ordered by owning syntax type plus
+role name, a compact common `SyntaxRoleId`, and a whole syntax-schema fingerprint. `AstRole`
+exposes the generated identity. `AstNode` and `AstRole` also expose their exact generated Rust
+identifiers as code-generation metadata, separate from semantic identities and fingerprints, so
+the HIR generator does not duplicate syntax naming rules.
+
+The syntax layer generates an immutable location snapshot on demand:
+
+```rust
+let locations = syntax::source_locations(&root, source_id);
+```
+
+It walks generated roles, records the current range for every logical anchor, and carries the
+syntax-schema fingerprint. Rebuilding this snapshot after an edit updates spans without requiring
+semantic lowering to rerun. It does not retain a live `Rc<RefCell<SyntaxEditor>>`; older maps
+remain honest snapshots. Resolution rejects a mismatched schema.
+
+Contextual construction supplies default origins:
+
+- a target constructed by `lowering(name, |input| ...)` originates from that input occurrence;
+- a field constructed by `named(name, selection)` originates from the selected role, token, or
+  capture;
+- a recursively lowered target inherits the selected child occurrence;
+- a scalar such as `.text()` inherits the selected token occurrence;
+- an action result inherits its arguments unless the lowering explicitly selects another origin;
+  and
+- a recovery value retains the failed input as its anchor and is marked synthetic/recovered.
+
+The provenance model must represent at least:
+
+- `Direct`: one syntax anchor;
+- `Composite`: several contributing anchors; and
+- `Synthetic`: one or more anchors plus whether the value was generated or recovered.
+
+Composite and synthetic anchor collections are immutable, canonicalized, and deduplicated.
+Ordinary named actions inherit their argument origins; they are not automatically synthetic.
+Detailed recovery failure stays in diagnostics rather than being duplicated in
+`SyntheticReason::Recovered`.
+
+Within one HIR artifact, provenance is keyed logically by a root-relative occurrence path:
+
+```rust
+HirStep {
+    field: HirField,
+    index: u32,
+}
+```
+
+Singular and present optional fields use index zero; repeated fields use their element index; an
+absent optional field has no occurrence. Generated field identity includes the owning target, so
+equally named fields on different products remain distinct. Category wrappers are transparent:
+the category and its contained member occupy the same path.
+
+These paths identify occurrences within one artifact, not durable identities across revisions.
+The physical sidecar is an immutable shared prefix tree:
+
+```rust
+pub struct Origins(Arc<OriginNode>);
+
+struct OriginNode {
+    origin: Option<Origin>,
+    children: Arc<[OriginEdge]>,
+}
+
+struct OriginEdge {
+    step: HirStep,
+    child: Origins,
+}
+```
+
+Child edges are sorted by `(field, index)`. Prefixing a dependent result creates one edge pointing
+to its existing `Origins`; descendant paths are not rewritten. Product construction joins
+field-occurrence subtrees under a new root, and an unchanged dependent lowering can reuse its
+entire origin subtree. Moving a repeated element only changes the edge carrying its index.
+
+This is ordinary immutable `Arc` sharing, not structural interning, and the origin tree is not part
+of semantic HIR identity. The public API continues to expose logical path lookup rather than its
+physical nodes.
+
+`Origins::branch` accepts a required root origin and logical `(HirStep, Origins)` children, sorts
+the edges, rejects duplicate steps and schema mismatches, and reuses child roots. `origin(path)`
+performs total sparse nearest-ancestor lookup. The provenance artifact carries the HIR and syntax
+schema fingerprints once rather than repeating them in every anchor.
+
+Origin entries are sparse and inherit by path prefix. Every `Lowered<T>` contains a root origin.
+An exact field occurrence may override it; lookup returns the most specific origin on the path,
+falling back through ancestors to the required root entry. Consequently:
+
+- a bare value returned by an action can use one composite root origin;
+- generated field construction adds precise overrides where source roles are known;
+- a dependent lowering prefixes its existing sidecar with the parent field and index;
+- recovery can use one synthetic root origin unless it has more precise information; and
+- lookup remains total without storing one origin entry per HIR occurrence.
+
+A convenient `.span()` may return the direct range or hull of a composite origin, but the precise
+origin API must preserve the individual contributing locations.
+
+Public product builders and category constructors return bare semantic values. They do not invent
+source provenance. Generated runtime lowering pairs the semantic result with its occurrence
+sidecar:
+
+```rust
+Lowered<T> {
+    value: T,
+    origins: Origins,
+}
+```
+
+`Lowered<T>` has private fields plus `value()`, `origins()`, `into_value()`, and `into_parts()`.
+It deliberately has no `Deref` or generic mapping operation that could preserve invalid HIR paths.
+Public construction requires an `Origins` value with a root origin.
+
+Generated construction assigns default origins from selected roles and dependent lowerings. A
+named action returns a semantic value by default; its calling lowering context assigns inherited
+origins from the action arguments. An explicit provenance-bearing action result may be added where
+an action needs finer control. HIR transformations that preserve provenance operate on
+`Lowered<T>`, while transformations over `T` deliberately discard it.
+
+Diagnostics are a separate output artifact. They refer to an origin or HIR occurrence until
+presentation, then resolve through the latest source-location map. Discarding the provenance
+artifact deliberately discards the ability to reconstruct source spans; semantic HIR alone cannot
+recover them.
+
+### First-class plan, generated execution
+
+`LoweringPlan::build` produces a complete, inspectable `Hir`. Conceptually the resolved lowering
+graph inside it contains:
+
+```text
+root target
+target definitions
+  product fields or category members
+  source type
+  source selections and patterns
+  dependent target references
+  action references
+  diagnostics and recovery edges
+```
+
+The exact Rust data model is internal API to be designed through the builder, not an authoring DSL
+made of public struct literals.
+
+The resolved lowering graph is authoritative for:
+
+- duplicate and missing-definition checks;
+- field and category validation;
+- action-signature consistency;
+- recovery and totality checks;
+- deterministic code generation;
+- inspection, graph rendering, and documentation; and
+- later compatibility/version calculations if needed.
+
+The graph is not a runtime program. `Hir::generate` lowers it into direct, specialized Rust
+functions and generated HIR types. Runtime execution must not require the builder crate.
+
+Generated HIR source expects its `include!` context to supply the generated AST module under the
+explicit local name `syntax`:
+
+```rust
+mod generated {
+    use example_syntax::ast as syntax;
+    include!(concat!(env!("OUT_DIR"), "/hir.rs"));
+}
+```
+
+Name resolution occurs when the target crate compiles the included source, so `Hir::generate()`
+does not accept or infer an external crate path. The emitted code uses recorded generated
+identifiers such as `syntax::Member` and `syntax::roles::MemberValue`.
+
+Generated target and field identities are schema-scoped numeric enums. The resolved plan assigns
+their discriminants canonically: targets are ordered by string name, and product fields by owning
+target plus field name. Category member order remains authored order because matching priority is
+semantic. Builder invocation order therefore does not affect generated identities.
+
+The complete canonical resolved plan produces a schema fingerprint carried by serialized HIR,
+provenance, and query artifacts. Canonical semantic encoding includes that fingerprint. The
+initial compatibility policy is whole-schema invalidation: a fingerprint mismatch is a cache miss
+or schema error, never an attempt to interpret numeric identities under a different plan.
+
+## HIR representation decision
+
+**Resolved:** generated HIR uses conventional immutable Rust structs and enums. Reuse belongs to
+the incremental lowering/query layer, not to a general HIR interner.
+
+The generated representation must have these properties:
+
+- every product is a language-specific typed struct;
+- every non-recursive category is a language-specific typed enum;
+- every recursive category root is a typed handle over its language-specific variant enum;
+- fields use their generated Rust types and declared cardinalities directly;
+- fixed products and category members remain inline;
+- repeated fields use `Arc<[T]>`;
+- each recursive type family has one `Arc`-backed root handle;
+- recursive fields use that root handle without adding per-edge indirection;
+- incremental cache ownership such as `Arc<Lowered<T>>` remains outside the generated value type;
+- there is no universal node sum, field-labelled edge array, value arena, runtime cast, or field
+  lookup;
+- constructing an equal value does not search a global structural cache; and
+- distinct lowering queries may own equal values without being forced to share an allocation.
+
+The incremental query layer preserves unchanged results and their unchanged dependent values
+across revisions. When a query reruns, allocation-independent content identity can provide
+semantic output cutoff: an equal result can retain the previous value and avoid invalidating
+downstream queries. Pointer identity is neither semantic identity nor a durable cache key.
+
+Content addressing remains required and allocation-independent. Occurrence provenance remains a
+parallel artifact, so reusing a semantic result does not fold distinct source occurrences
+together.
+
+Generated HIR values do not store content IDs in their product fields or recursive root handles.
+Instead, generated types implement deterministic canonical semantic encoding derived from target,
+variant, and field identities. Provenance and diagnostics are excluded from that encoding. A
+content ID can be computed from any publicly constructed value when required.
+
+The incremental query or artifact entry caches the computed content ID alongside its result.
+Semantic output cutoff compares these cached IDs. This keeps hashing caches at the artifact
+boundary rather than adding a digest or lazy-cache field to every HIR value.
+
+This keeps storage indirection type-driven rather than universal. A recursive category such as
+`Expression` is represented conceptually as:
+
+```rust
+pub struct Expression(Arc<ExpressionVariant>);
+
+pub enum ExpressionVariant {
+    Call(Call),
+    Reference(Reference),
+    Integer(Integer),
+}
+
+pub struct Call {
+    callee: Expression,
+    arguments: Arc<[Expression]>,
+}
+```
+
+`Expression` is the only recursive indirection. Its variants and product fields do not introduce
+additional `Arc` layers. Non-recursive singular and optional fields remain `T` and `Option<T>`;
+repeated fields remain `Arc<[T]>`.
+
+Generated storage fields are private. Products expose borrowed, cardinality-shaped accessors:
+
+```text
+One<T>      -> &T
+Optional<T> -> Option<&T>
+Many<T>     -> &[T]
+```
+
+Scalar accessors may project a more convenient borrowed or copied public form, such as `&str` or
+`bool`. A recursive root exposes an explicit borrowed projection of its backing variant enum,
+conceptually `expression.variant() -> &ExpressionVariant`, so ordinary exhaustive pattern
+matching remains available without exposing the root's `Arc` representation.
+
+Generated HIR values are publicly constructible despite having private storage fields. This is
+required for language-specific named actions, explicit recovery, tests, and later HIR-to-HIR
+transformations. Public construction must preserve field types, cardinalities, immutability, and
+any content-identity invariants; it must not require access to generated lowering internals.
+
+Products use the same contextual construction shape as the grammar builder:
+
+```rust
+let call = Call::build(|call| {
+    call
+        .callee(callee)
+        .arguments(arguments)
+});
+```
+
+The generated builder is type-state checked. Required singular fields must be supplied; optional
+fields default to `None`; repeated fields default to empty; fields may be supplied in any order;
+and duplicate assignment is rejected at compile time. `build` is infallible because only a
+complete builder satisfies its return bound. Concrete builder-state types remain inferred.
+
+A zero-field product uses the contextual `unit()` body and generates a public unit struct with a
+`new()` constructor rather than a vacuous type-state builder. `unit()` describes storage shape;
+the language-defined target name and its category recovery policy supply meanings such as
+`ErrorExpression`, `Null`, or `Continue`.
+
+Categories expose contextual member constructors derived from their string-named targets:
+
+```rust
+let expression = Expression::call(call);
+let item = Item::binding(binding);
+```
+
+For a recursive category, the constructor places the generated variant in the category root's
+`Arc`; for a non-recursive category, it directly constructs the enum variant. A recursive
+category named `Expression` exposes its backing `ExpressionVariant` through `variant()`.
+Generation does not add implicit `From<Member>` conversions: explicitly naming the receiving
+category keeps transitions visible and remains unambiguous when one target belongs to several
+categories.
+
+The first generated lowering functions are direct and query-neutral. Each target becomes one
+concrete Rust function, dependent targets are ordinary direct function calls, and only the typed
+root entry point is public. A small `LoweringContext` carries provenance construction and later
+action and diagnostic state; it contains no plan interpreter, dynamic target lookup, action
+registry, or generic semantic value representation.
+
+Stage 4 does not claim incremental subtree reuse. Generated query wrappers are added in Stage 6
+after the independent query contract is approved, rather than baking a provisional cache API into
+the lowering runtime.
+
+The current CST red/green representation remains specialized to syntax. Its header-plus-tail
+allocation pattern was successfully reproduced for HIR in the spike, but it is not generalized
+into a shared HIR runtime. Targeted interning of a measured scalar or collection may be introduced
+later as an optimization; it is not part of the generated HIR contract.
+
+The isolated evidence is recorded in `spikes/hir-storage/README.md`. The conventional candidate
+used smaller handles, was faster for cold construction and direct access, and made incremental
+ownership explicit. The hybrid saved memory for repeated variable values, but that additional
+canonicalization was not judged sufficient to justify storage-owned interning.
+
+## Incremental compiler layer
+
+Incrementality is a separate reusable layer from HIR lowering. Neither should require the other:
+
+- a language may use generated lowering without an incremental query engine;
+- a query may produce artifacts unrelated to HIR; and
+- persistence adapters must not leak into lowering or syntax crates.
+
+The core query contract should support:
+
+- typed query keys and results;
+- explicit external inputs;
+- automatic recording of query-to-query dependencies;
+- recursive validation of prior dependencies;
+- semantic output cutoff, so an unchanged result prevents dependent recomputation;
+- diagnostics stored separately from semantic values;
+- implementation-version invalidation;
+- structured cycle reporting;
+- deterministic artifact codecs supplied by the artifact type; and
+- a storage trait supporting in-memory and persistent implementations.
+
+These are required behaviors, not an endorsement of the current prototype API.
+
+Semantic artifacts, provenance, source locations, and rendered diagnostics must be independently
+addressable. In particular, a trivia-only edit may leave canonical syntax and semantic HIR
+unchanged while updating the source-location map. Semantic dependents can then remain cached, and
+diagnostic presentation can resolve existing origin references against current spans. A cache
+entry that stores only semantic HIR must not claim to preserve source locations.
+
+Concurrency, scheduling, SCC evaluation, remote execution, and distributed cache publication are
+later design problems. The first core should have deterministic single-process semantics and an
+API that does not preclude concurrency.
+
+Gitana is a possible persistence adapter, not a core dependency or the definition of cache
+semantics. A Gitana adapter should be retained only after the storage contract is independently
+accepted and tested with an in-memory implementation.
+
+## Provisional ownership boundaries
+
+Crate names are intentionally provisional; ownership matters more than the names at this stage.
+
+| Owner | Responsibility |
+|---|---|
+| `pulsars-syntax` | CST runtime, neutral symbolic-role protocol, syntax role/anchor identities, and immutable source-location snapshots |
+| `pulsars-syntax-builder` | grammar compilation plus generation of runtime AST, symbolic role traits, canonical syntax-role identities, schema fingerprint, and location traversal |
+| lowering builder crate | `LoweringPlan`, `Hir`, `Lowering`, combinators, validation, inspection, and code generation |
+| HIR runtime crate | conventional generated HIR support, content identity, HIR paths, origins, lowered values, and structured lowering diagnostics; depends on the syntax runtime but contains no tree or interner |
+| compiler/query crate | incremental query execution and storage abstraction, independent of HIR |
+| optional persistence crates | Gitana or other durable implementations of the accepted storage abstraction |
+| generated syntax crate | parser, AST types, and symbolic role traits generated from the grammar |
+| generated HIR crate | HIR kinds/types, lowering functions, action trait, and language-specific action implementation |
+
+The lowering builder is expected to be a build dependency. Generated runtime code should depend
+only on small runtime crates, never on the builder.
+
+## Implementation sequence and review gates
+
+Each gate is a discussion point. Completing one stage does not authorize silently choosing the
+open design of the next.
+
+### Stage 0: establish the baseline
+
+Tasks:
+
+- freeze this document as the current proposal;
+- inventory every uncommitted prototype component against it;
+- classify each component as reusable mechanism, rewrite, independent follow-up, or discard;
+- identify prototype-generated documentation and README claims that are not accepted contracts;
+  and
+- preserve focused tests whose behavior remains required, while rewriting tests coupled to the
+  rejected runtime plan interpreter or generic IR model.
+
+Exit criteria:
+
+- a component-by-component disposition is reviewed;
+- no prototype API is treated as accepted merely because consumers compile; and
+- the working tree has a clear boundary between baseline work and the new implementation.
+
+### Stage 1: lowering handles, context, and plan
+
+Implement only the build-time foundation:
+
+- `LoweringPlan::build` and the returned first-class `Hir`;
+- a non-generic `Lowering` handle;
+- a grammar-style ambient build context;
+- memoization by target name with tie-the-knot recursion;
+- product and category definitions;
+- `named` target fields and cardinality inference;
+- root-driven graph collection;
+- deterministic plan ordering;
+- duplicate, unbound, and incompatible-definition diagnostics; and
+- an inspectable debug/graph representation.
+
+Use a private test fixture implementing the same typed symbolic-source protocol that generated
+syntax will use in Stage 2. Do not expose a temporary stringly source API, public plan struct
+literals, or a runtime evaluator merely to make this stage independently testable.
+
+Review gate:
+
+- approve the exact authoring shape using one recursive product and one category example;
+- confirm that the plan is understandable without reading generated code; and
+- confirm that one target has exactly one definition.
+
+### Stage 2: generated typed source roles
+
+Generate stable role identity types and extension traits over the neutral `RoleSource<Role>`
+protocol. Implement runtime projections with the existing resilient result shapes, and use the
+symbolic implementation supplied by the lowering builder.
+
+Test:
+
+- `One`, `Optional`, and `Many` node roles;
+- token roles and grammar categories;
+- use of the same fluent names on runtime AST values and symbolic sources;
+- compile failures for nonexistent roles and invalid cardinality operations; and
+- no dependency from generated syntax on the lowering builder crate.
+
+Review gate:
+
+- write representative lowering definitions for two tiny grammars;
+- inspect the compiler errors from incorrect definitions; and
+- approve the boundary between `pulsars-syntax` and the lowering builder.
+
+### Stage 3: decide HIR storage
+
+**Complete.** The comparison in `spikes/hir-storage/README.md` selected conventional generated
+immutable structs and enums. Incremental queries own reuse; HIR construction performs no general
+structural interning. Content identity remains allocation-independent and provenance remains an
+occurrence sidecar.
+
+### Stage 4a: generate semantic HIR data types
+
+**Complete.** Generate:
+
+- canonical schema-scoped target and field enums;
+- a whole-plan schema fingerprint;
+- typed product structs and category enums;
+- one `Arc`-backed root for each supported recursive family;
+- private singular, optional, and repeated fields with borrowed accessors;
+- contextual type-state product builders;
+- explicit category member constructors;
+- the common `Text` scalar; and
+- canonical semantic encoding and allocation-independent content IDs.
+
+This slice deliberately generates values only. It contains no runtime lowering functions,
+provenance construction, diagnostics, actions, query wrappers, plan interpreter, or dynamic
+target lookup.
+
+Evidence:
+
+- the checked-in JSON fixture compiles the generated source as ordinary Rust;
+- runtime tests cover construction, borrowed access, recursive projection, collection defaults,
+  and content identity;
+- compile tests reject missing required fields and duplicate field assignment;
+- generator tests cover recursive-root selection and unsupported recursive families; and
+- generation and the schema fingerprint are stable when reachable helpers are called before the
+  root.
+
+### Stage 4b: generate direct recursive lowerers
+
+Implement this stage in four independently reviewed slices.
+
+#### Stage 4b.1: syntax anchors and current locations
+
+**Implemented in the current working tree.**
+
+- add syntax-schema fingerprints, canonical role IDs, role-relative anchors, and immutable
+  `SourceLocations<SourceId>` to the syntax runtime;
+- generate canonical syntax-role enums and exact Rust identifier metadata;
+- generate role-aware location traversal beside each AST; and
+- prove that trivia changes preserve anchors while a rebuilt location snapshot reports current
+  ranges.
+
+Evidence:
+
+- runtime tests cover immutable shared anchor paths, sorted location lookup, and schema mismatch;
+- generator tests cover canonical owner-plus-role numbering, exact Rust metadata, and schema
+  stability when unreachable helpers are constructed first;
+- JSON tests cover singular, repeated, token, category-transparent, absent, trivia-shifted, and
+  post-edit locations while proving old snapshots remain unchanged; and
+- arithmetic tests cover recursive category paths and kind-agnostic operator-token roles.
+
+#### Stage 4b.2: HIR provenance runtime
+
+- add erased HIR target and field IDs plus `HirStep`;
+- add direct, composite, and synthetic `Origin`;
+- implement immutable `Origins` branch construction, schema validation, sharing, and sparse
+  lookup;
+- add the deliberately small `Lowered<T>` API; and
+- add immutable structured diagnostics sufficient to retain recovered failures.
+
+#### Stage 4b.3: outcome policies and totality
+
+- add the `unit()` target body;
+- add target-level `propagate_failure()`;
+- add category `otherwise`, `recover_with`, `propagate_no_match`, and
+  `propagate_failure`;
+- represent normal members separately from fallback and recovery targets in the resolved plan;
+- validate policy-target input compatibility and generated category membership; and
+- compute recursive `NoMatch`/`Failed` escape summaries to prove or reject root totality.
+
+#### Stage 4b.4: direct generated execution
+
+- generate one private, query-neutral Rust function per target;
+- emit direct role projection, cardinality handling, product construction, and provenance joins;
+- dispatch initial category members by generated AST type/cast, with explicit commitment;
+- emit private `LoweringAttempt<T>` and structural failure propagation;
+- record recovered failures as diagnostics and invoke explicit policy targets directly; and
+- emit the public total root returning `(Lowered<HirRoot>, Diagnostics)`.
+
+Generated code resolves AST names through the `syntax` alias supplied by its `include!` context.
+Incremental wrappers belong to Stage 6.
+
+Review gate:
+
+- review and test each slice before beginning the next;
+- inspect generated Rust rather than only snapshots;
+- verify that runtime code contains no plan interpreter or dynamic target lookup; and
+- verify clean and malformed recursive fixtures, direct/composite/synthetic origin resolution,
+  trivia-only location changes, committed failure, fallback, recovery, and totality rejection.
+
+### Stage 5: structural matching, actions, and rich diagnostics
+
+Add, in that order:
+
+1. structural role-sequence patterns and typed captures;
+2. ordered category matching with `NoMatch`, `Matched`, and committed `Failed`;
+3. generated named-action traits;
+4. named language diagnostics, labels, and presentation metadata;
+5. explicit provenance overrides for actions and HIR transformations; and
+6. any recovery combinators motivated by real structural-matching cases beyond the Stage 4b
+   category policies.
+
+Test malformed reserved forms specifically: once recognized, they must recover as that form and
+must not fall through to a broader category member.
+
+Review gate:
+
+- approve the final public lowering vocabulary;
+- verify that common rules need no custom Rust action;
+- verify that action dispatch is a direct trait call; and
+- verify total lowering of malformed test inputs.
+
+### Stage 6: incremental query core
+
+Review the current query prototype against the required contract, then implement or retain the
+smallest language-independent core.
+
+Test:
+
+- dependency discovery and recursive validation;
+- input changes;
+- semantic output cutoff;
+- diagnostics-only changes;
+- implementation-version changes;
+- missing and corrupt cached artifacts;
+- query cycles; and
+- deterministic behavior across fresh engine instances.
+
+Review gate:
+
+- approve query identity, artifact encoding, and storage ownership;
+- verify that the query crate has no HIR or Excess dependency; and
+- defer concurrency until single-process semantics are stable.
+
+### Stage 7: persistence adapters
+
+First prove the storage trait with an in-memory implementation. Then evaluate the Gitana
+prototype as an optional adapter.
+
+Review gate:
+
+- accept its reachability, publication, corruption, and concurrent-update semantics independently
+  of the query engine;
+- confirm that no Gitana version requirement reaches the core workspace unnecessarily; and
+- decide whether durable cache compaction belongs in the first release.
+
+### Stage 8: integration and Excess adoption
+
+Create an end-to-end generic example:
+
+```text
+grammar -> generated syntax -> parse -> generated lowering -> generated HIR
+        -> incremental query -> edit -> measured reuse
+```
+
+Only after that passes should Excess replace its language-specific framework pieces with the
+common layer.
+
+The Excess migration should be incremental:
+
+- map existing syntax and HIR concepts onto the generic authoring API;
+- implement generated action traits for genuinely language-specific computations;
+- retain semantic passes that do not belong in Pulsars;
+- compare diagnostics and HIR output with the existing compiler; and
+- measure invalidation and memory retention across representative edits.
+
+## Validation strategy
+
+The framework should fail at the earliest appropriate layer:
+
+| Mistake or failure | Expected detection |
+|---|---|
+| role does not exist on a generated source type | Rust compile time |
+| collection operation used on a singular role | Rust compile time |
+| generated action trait is not implemented | Rust compile time |
+| target is unbound or defined incompatibly | plan build |
+| product fields conflict or category members are invalid | plan build |
+| one action name has inconsistent signatures | plan build |
+| fallible construction has no recovery or propagation | plan build |
+| category intended as total has no fallback | plan build |
+| source is malformed after a committed match | generated runtime diagnostic and recovery |
+| incremental query forms a cycle | structured runtime error or declared recovery |
+| cached artifact is missing or corrupt | cache miss or structured storage error, as specified |
+
+Required test layers:
+
+- unit tests for plan construction and validation;
+- compile-pass and compile-fail tests for generated source typing;
+- generated-source snapshots plus compilation of the generated code;
+- runtime lowering tests over valid and malformed CSTs;
+- representation reuse and cache-retention tests across edits;
+- provenance tests showing that a trivia-only edit preserves semantic HIR while updating resolved
+  spans;
+- incremental query behavior tests;
+- persistent-backend conformance tests; and
+- end-to-end tests in two generic language fixtures before Excess integration.
+
+`cargo test --workspace` passing is necessary but not sufficient. Generated APIs must also be
+inspected for ergonomics, and long-lived cache behavior must be measured.
+
+## Framework acceptance criteria
+
+The first reusable framework slice is complete when:
+
+- two non-Excess generated languages use the same lowering builder;
+- output target types are generated from string-named definitions;
+- the source side is statically constrained by generated AST types and cardinalities;
+- one definition exists per target and recursive references work;
+- products, categories, structural matching, named actions, diagnostics, and recovery are
+  represented in an inspectable plan;
+- generated runtime lowering contains no plan interpreter, dynamic action registry, or generic
+  bag-of-values IR;
+- incremental lowering demonstrates HIR reuse after a small edit without unbounded cache
+  retention;
+- every generated target and scalar occurrence can resolve direct, composite, or synthetic
+  provenance when that artifact is retained;
+- the query engine is independently usable for non-HIR artifacts;
+- persistence is optional; and
+- no reusable crate contains Excess-specific concepts.
+
+## Explicitly open decisions
+
+The following should not be inferred from the prototype or silently settled during implementation:
+
+- exact builder and crate names;
+- exact spellings of structural-pattern, named-action, rich-diagnostic, and provenance-override
+  combinators not already fixed above;
+- additional built-in scalar types and encodings beyond `Text`;
+- explicit provenance override API for named actions and HIR transformations;
+- incremental query-cache ownership and eviction policy;
+- whether the plan needs a stable serialized format or only deterministic inspection/codegen;
+- the initial query API's sync/async boundary;
+- concurrency and SCC scheduling;
+- durable cache format and compaction; and
+- whether the Gitana adapter is retained.
+
+The next concrete implementation step is Stage 4b.2. Completing Stage 4b.1 does not authorize
+that provenance-runtime slice or the direct-lowering slices that follow.

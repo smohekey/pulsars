@@ -1,0 +1,16 @@
+error[E0599]: the method `key` exists for struct `Input<pulsars_json::ast::Object>`, but its trait bounds were not satisfied
+ --> tests/ui/lowering_roles/fail/role_on_wrong_input.rs:5:65
+  |
+5 |     let _ = lowering("object", |object: Input<ast::Object>| object.key().text());
+  |                                                                    ^^^ method cannot be called on `Input<pulsars_json::ast::Object>` due to unsatisfied trait bounds
+  |
+ ::: $WORKSPACE/crates/pulsars-hir-builder/src/lib.rs
+  |
+  | pub struct Input<T: AstNode> {
+  | ---------------------------- doesn't satisfy `Input<pulsars_json::ast::Object>: MemberRoles`, `_: RoleSource<MemberKey>` or `_: RoleSource<MemberValue>`
+  |
+  = note: the following trait bounds were not satisfied:
+          `Input<pulsars_json::ast::Object>: RoleSource<pulsars_json::ast::roles::MemberKey>`
+          which is required by `Input<pulsars_json::ast::Object>: MemberRoles`
+          `Input<pulsars_json::ast::Object>: RoleSource<pulsars_json::ast::roles::MemberValue>`
+          which is required by `Input<pulsars_json::ast::Object>: MemberRoles`

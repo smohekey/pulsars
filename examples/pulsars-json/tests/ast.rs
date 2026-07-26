@@ -5,12 +5,12 @@
 //! derived from the grammar. Nothing in `build.rs` names them; they follow from the
 //! rule names and the `named()` captures.
 
-use pulsars_json::ast::{self, AstNode, Value};
+use pulsars_json::ast::{self, AstNode, Editor, Value};
 
 /// The whole document's current source, read back through the shared editor. Every
 /// typed node holds a clone of the same editor, so this reflects any edit made
 /// through any node.
-fn document(node: &impl AstNode) -> String {
+fn document(node: &impl AstNode<Editor = Editor>) -> String {
 	node.editor().borrow().text()
 }
 

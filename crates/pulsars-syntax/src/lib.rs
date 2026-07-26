@@ -22,6 +22,7 @@
 //! See the `examples/` in the repository — `pulsars-json` (a tutorial) and
 //! `pulsars-arithmetic` (Pratt expressions) — for complete grammars end to end.
 
+mod ast_node;
 mod builder;
 mod cache;
 mod cursor;
@@ -30,10 +31,13 @@ mod editor;
 mod erased;
 mod gss;
 mod language;
+mod metadata;
 mod node;
 mod pratt;
+mod role_source;
 mod serialize;
 mod source;
+mod source_locations;
 mod strip;
 mod symbol;
 mod syntax;
@@ -46,6 +50,7 @@ mod token_mode;
 mod token_reader;
 
 pub use self::{
+	ast_node::{AstNode, AstTypeId},
 	builder::Diagnostic,
 	cache::Cache,
 	cursor::Cursor,
@@ -53,10 +58,22 @@ pub use self::{
 	editor::{Handle, SyntaxEditor},
 	erased::ErasedNode,
 	language::Language,
+	metadata::{
+		SyntaxCardinality, SyntaxCategorySchema, SyntaxNodeSchema, SyntaxRoleSchema, SyntaxRoleTarget,
+		SyntaxSchema, SyntaxTokenSchema,
+	},
 	node::Node,
 	pratt::{LedForm, PrattAtom, PrattLed, PrattPrefix, PrattSpec},
+	role_source::{
+		AstRole, Cardinality, CardinalityMarker, Many, NodeRoleTarget, One, Optional, RoleSource,
+		RoleTarget, TokenRoleTarget,
+	},
 	serialize::{deserialize_tree, serialize_tree, SerializeError},
 	source::Source,
+	source_locations::{
+		SourceLocation, SourceLocations, SyntaxAnchor, SyntaxRoleId, SyntaxSchemaFingerprint,
+		SyntaxSchemaMismatch, SyntaxStep,
+	},
 	strip::{strip_trivia, strip_trivia_in},
 	symbol::Symbol,
 	syntax::Syntax,

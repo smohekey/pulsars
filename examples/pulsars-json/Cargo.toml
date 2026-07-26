@@ -10,3 +10,8 @@ pulsars-syntax = { version = "0.1.0", path = "../../crates/pulsars-syntax" }
 
 [build-dependencies]
 pulsars-syntax-builder = { version = "0.1.0", path = "../../crates/pulsars-syntax-builder" }
+
+[dev-dependencies]
+pulsars-hir = { version = "0.1.0", path = "../../crates/pulsars-hir" }
+pulsars-hir-builder = { version = "0.1.0", path = "../../crates/pulsars-hir-builder" }
+trybuild = "1.0.118"
