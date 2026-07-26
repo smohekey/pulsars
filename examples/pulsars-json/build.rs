@@ -88,6 +88,14 @@ fn literal() -> Rule {
 	})
 }
 
+/// A member key is a syntax node rather than an interpreted string value.
+///
+/// This lets later language layers retain the complete typed source subtree
+/// without assigning JSON string semantics in the generic HIR framework.
+fn key() -> Rule {
+	rule("key", |_me| seq((named("value", &string()),)))
+}
+
 /// `{ }` or `{ member (, member)* }`. The `members` role is `Many`, so the generated
 /// AST gets `members()` to read and `push_member`/`insert_member`/`remove_member` to
 /// edit — the mutators named from the role's *singular*.
@@ -104,11 +112,10 @@ fn object() -> Rule {
 	})
 }
 
-/// `"key": value` — one role per side, so the AST reads `member.key()` (the token's
-/// text) and `member.value()` (a typed `Value`).
+/// `"key": value` — one typed syntax role per side.
 fn member() -> Rule {
 	rule("member", |_me| {
-		seq((named("key", &string()), &colon(), named("value", &value())))
+		seq((named("key", &key()), &colon(), named("value", &value())))
 	})
 }
 

@@ -1,5 +1,0 @@
-error[E0599]: no method named `lower_with` found for struct `Tokens<C>` in the current scope
-  --> tests/ui/lowering_roles/fail/token_role_as_nodes.rs:10:16
-   |
-10 |         member.key().lower_with(value())
-   |                      ^^^^^^^^^^ method not found in `Tokens<pulsars_hir_builder::One>`

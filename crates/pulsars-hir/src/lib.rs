@@ -3,8 +3,9 @@
 //! This crate deliberately contains no HIR arena, tree, interner, lowering
 //! interpreter, or query engine. Generated languages own their concrete types.
 
-use std::{fmt, sync::Arc};
+use std::fmt;
 
+use pulsars_syntax::{Language, Node, Syntax, SyntaxKind, TokenKind};
 use sha2::{Digest, Sha256};
 
 mod diagnostics;
@@ -19,54 +20,6 @@ pub use self::{
 };
 
 const CONTENT_DOMAIN: &[u8] = b"pulsars-hir/semantic-content/v1";
-
-/// Immutable owned UTF-8 text used by generated HIR fields.
-#[derive(Clone, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub struct Text(Arc<str>);
-
-impl Text {
-	/// Borrows the owned text.
-	#[must_use]
-	pub fn as_str(&self) -> &str {
-		&self.0
-	}
-}
-
-impl fmt::Debug for Text {
-	fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-		fmt::Debug::fmt(self.as_str(), formatter)
-	}
-}
-
-impl fmt::Display for Text {
-	fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-		formatter.write_str(self.as_str())
-	}
-}
-
-impl From<&str> for Text {
-	fn from(value: &str) -> Self {
-		Self(Arc::from(value))
-	}
-}
-
-impl From<String> for Text {
-	fn from(value: String) -> Self {
-		Self(Arc::from(value))
-	}
-}
-
-impl From<Arc<str>> for Text {
-	fn from(value: Arc<str>) -> Self {
-		Self(value)
-	}
-}
-
-impl AsRef<str> for Text {
-	fn as_ref(&self) -> &str {
-		self.as_str()
-	}
-}
 
 /// Fingerprint of one canonical resolved HIR schema.
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]
@@ -178,11 +131,84 @@ pub trait SemanticValue {
 	}
 }
 
-impl SemanticValue for Text {
-	fn encode_semantic(&self, encoder: &mut SemanticEncoder) {
-		encoder.u8(0);
-		encoder.bytes(self.as_str().as_bytes());
+/// Compares two green syntax subtrees by significant structure.
+///
+/// Trivia remains present in both immutable trees but does not participate in
+/// HIR semantic equality.
+#[doc(hidden)]
+#[must_use]
+pub fn syntax_semantic_eq<L>(left: &Syntax<L>, right: &Syntax<L>) -> bool
+where
+	L: Language,
+{
+	if left.kind() != right.kind() {
+		return false;
 	}
+
+	let mut left = left.children().iter().filter(|node| !is_trivia(node));
+	let mut right = right.children().iter().filter(|node| !is_trivia(node));
+
+	loop {
+		match (left.next(), right.next()) {
+			(None, None) => return true,
+			(Some(left), Some(right)) if node_semantic_eq(left, right) => {}
+			_ => return false,
+		}
+	}
+}
+
+fn node_semantic_eq<L>(left: &Node<L>, right: &Node<L>) -> bool
+where
+	L: Language,
+{
+	match (left, right) {
+		(Node::Token(left), Node::Token(right)) => {
+			left.kind() == right.kind() && left.value() == right.value()
+		}
+		(Node::Syntax(left), Node::Syntax(right)) => syntax_semantic_eq(left, right),
+		(Node::Token(_), Node::Syntax(_)) | (Node::Syntax(_), Node::Token(_)) => false,
+	}
+}
+
+/// Appends a trivia-insensitive green subtree to a HIR semantic encoding.
+#[doc(hidden)]
+pub fn encode_syntax_semantic<L>(syntax: &Syntax<L>, encoder: &mut SemanticEncoder)
+where
+	L: Language,
+{
+	encoder.u8(1);
+	encoder.bytes(syntax.kind().name().as_bytes());
+	encoder.u64(
+		syntax
+			.children()
+			.iter()
+			.filter(|node| !is_trivia(node))
+			.count() as u64,
+	);
+	for child in syntax.children().iter().filter(|node| !is_trivia(node)) {
+		encode_syntax_node(child, encoder);
+	}
+}
+
+fn encode_syntax_node<L>(node: &Node<L>, encoder: &mut SemanticEncoder)
+where
+	L: Language,
+{
+	match node {
+		Node::Token(token) => {
+			encoder.u8(0);
+			encoder.bytes(token.kind().name().as_bytes());
+			encoder.bytes(token.value().as_bytes());
+		}
+		Node::Syntax(syntax) => encode_syntax_semantic(syntax, encoder),
+	}
+}
+
+fn is_trivia<L>(node: &Node<L>) -> bool
+where
+	L: Language,
+{
+	matches!(node, Node::Token(token) if token.kind().is_trivia())
 }
 
 /// Missing required-field state used by generated contextual builders.
@@ -232,16 +258,16 @@ mod tests {
 	use super::*;
 
 	#[test]
-	fn text_is_owned_and_cheaply_cloneable() {
-		let text = Text::from(String::from("hello"));
-		let cloned = text.clone();
-		assert_eq!(text.as_str(), "hello");
-		assert_eq!(cloned, text);
-	}
-
-	#[test]
 	fn semantic_content_is_schema_scoped() {
-		let value = Text::from("hello");
+		struct Value;
+
+		impl SemanticValue for Value {
+			fn encode_semantic(&self, encoder: &mut SemanticEncoder) {
+				encoder.bytes(b"hello");
+			}
+		}
+
+		let value = Value;
 		let first = value.content_id(SchemaFingerprint::new([1; 32]));
 		let same = value.content_id(SchemaFingerprint::new([1; 32]));
 		let other_schema = value.content_id(SchemaFingerprint::new([2; 32]));

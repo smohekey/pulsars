@@ -9,7 +9,7 @@ use crate::{
 	NoMatchPolicy, PatternElement, Recognition, SequenceItem, Target, TargetDefinition, TargetId,
 };
 
-const SCHEMA_DOMAIN: &[u8] = b"pulsars-hir/schema/v2";
+const SCHEMA_DOMAIN: &[u8] = b"pulsars-hir/schema/v3";
 
 impl Hir {
 	/// Generates conventional immutable Rust HIR values and direct lowerers.
@@ -53,17 +53,22 @@ impl Hir {
 			quote! { Self::#variant => HirTarget::#owner }
 		});
 
-		let generated_types = names.target_order.iter().map(|id| {
-			let target = &self.targets()[id.0];
-			match &target.definition {
-				TargetDefinition::Unit => generate_unit(&names, *id),
-				TargetDefinition::Product(product) => generate_product(&names, *id, &product.fields),
-				TargetDefinition::Category(category) => {
-					let variants = category.variant_targets();
-					generate_category(&names, *id, &variants, recursive_roots.contains(id))
-				}
-			}
-		});
+		let generated_types = names
+			.target_order
+			.iter()
+			.map(|id| {
+				let target = &self.targets()[id.0];
+				Ok(match &target.definition {
+					TargetDefinition::Syntax => generate_syntax(&names, *id, target)?,
+					TargetDefinition::Unit => generate_unit(&names, *id),
+					TargetDefinition::Product(product) => generate_product(&names, *id, &product.fields),
+					TargetDefinition::Category(category) => {
+						let variants = category.variant_targets();
+						generate_category(&names, *id, &variants, recursive_roots.contains(id))
+					}
+				})
+			})
+			.collect::<Result<Vec<_>, HirGenerateError>>()?;
 
 		let root = &names.targets[&self.root()].type_ident;
 		let hir_name = self.name();
@@ -298,6 +303,61 @@ impl GeneratedNames {
 	}
 }
 
+fn generate_syntax(
+	names: &GeneratedNames,
+	id: TargetId,
+	target: &Target,
+) -> Result<TokenStream, HirGenerateError> {
+	let type_ident = &names.targets[&id].type_ident;
+	let target_variant = type_ident;
+	let input = generated_syntax_ident(
+		&target.input_rust_name,
+		format!("syntax input for `{}`", target.name),
+	)?;
+
+	Ok(quote! {
+		#[derive(Clone, Debug)]
+		pub struct #type_ident {
+			syntax: ::pulsars_syntax::Syntax<
+				<syntax::#input as ::pulsars_syntax::AstNode>::Language
+			>,
+		}
+
+		impl #type_ident {
+			/// Returns the complete immutable source subtree retained by this leaf.
+			#[must_use]
+			pub const fn syntax(
+				&self,
+			) -> &::pulsars_syntax::Syntax<
+				<syntax::#input as ::pulsars_syntax::AstNode>::Language
+			> {
+				&self.syntax
+			}
+
+			#[must_use]
+			pub fn content_id(&self) -> ::pulsars_hir::ContentId {
+				<Self as ::pulsars_hir::SemanticValue>::content_id(self, HIR_SCHEMA)
+			}
+		}
+
+		impl ::std::cmp::PartialEq for #type_ident {
+			fn eq(&self, other: &Self) -> bool {
+				::pulsars_hir::syntax_semantic_eq(&self.syntax, &other.syntax)
+			}
+		}
+
+		impl ::std::cmp::Eq for #type_ident {}
+
+		impl ::pulsars_hir::SemanticValue for #type_ident {
+			fn encode_semantic(&self, encoder: &mut ::pulsars_hir::SemanticEncoder) {
+				encoder.u8(3);
+				encoder.u32(HirTarget::#target_variant as u32);
+				::pulsars_hir::encode_syntax_semantic(&self.syntax, encoder);
+			}
+		}
+	})
+}
+
 fn generate_unit(names: &GeneratedNames, id: TargetId) -> TokenStream {
 	let type_ident = &names.targets[&id].type_ident;
 	let target_variant = type_ident;
@@ -380,29 +440,17 @@ fn generate_product(names: &GeneratedNames, id: TargetId, fields: &[Field]) -> T
 			.zip(&field_idents)
 			.zip(&base_types)
 			.map(|((field, field_ident), base)| {
-				let return_type = match (&field.value, field.cardinality) {
-					(FieldValue::Text { .. } | FieldValue::CapturedText { .. }, Cardinality::One) => {
-						quote! { &str }
-					}
-					(FieldValue::Text { .. } | FieldValue::CapturedText { .. }, Cardinality::Optional) => {
-						quote! { ::std::option::Option<&str> }
-					}
-					(_, Cardinality::One) => quote! { &#base },
-					(_, Cardinality::Optional) => {
+				let return_type = match field.cardinality {
+					Cardinality::One => quote! { &#base },
+					Cardinality::Optional => {
 						quote! { ::std::option::Option<&#base> }
 					}
-					(_, Cardinality::Many) => quote! { &[#base] },
+					Cardinality::Many => quote! { &[#base] },
 				};
-				let body = match (&field.value, field.cardinality) {
-					(FieldValue::Text { .. } | FieldValue::CapturedText { .. }, Cardinality::One) => {
-						quote! { self.#field_ident.as_str() }
-					}
-					(FieldValue::Text { .. } | FieldValue::CapturedText { .. }, Cardinality::Optional) => {
-						quote! { self.#field_ident.as_ref().map(::pulsars_hir::Text::as_str) }
-					}
-					(_, Cardinality::One) => quote! { &self.#field_ident },
-					(_, Cardinality::Optional) => quote! { self.#field_ident.as_ref() },
-					(_, Cardinality::Many) => quote! { &self.#field_ident },
+				let body = match field.cardinality {
+					Cardinality::One => quote! { &self.#field_ident },
+					Cardinality::Optional => quote! { self.#field_ident.as_ref() },
+					Cardinality::Many => quote! { &self.#field_ident },
 				};
 				quote! {
 					#[must_use]
@@ -598,49 +646,20 @@ fn generate_setter(
 		}
 	});
 
-	let (method_generics, argument, where_clause, value) = match (&field.value, field.cardinality) {
-		(FieldValue::Text { .. } | FieldValue::CapturedText { .. }, Cardinality::One) => (
-			quote! { <Value> },
-			quote! { value: Value },
-			quote! { where Value: ::std::convert::Into<::pulsars_hir::Text> },
-			quote! { value.into() },
-		),
-		(FieldValue::Text { .. } | FieldValue::CapturedText { .. }, Cardinality::Optional) => (
-			quote! { <Value> },
-			quote! { value: Value },
-			quote! { where Value: ::std::convert::Into<::pulsars_hir::Text> },
-			quote! { ::std::option::Option::Some(value.into()) },
-		),
-		(FieldValue::Text { .. } | FieldValue::CapturedText { .. }, Cardinality::Many) => (
-			quote! { <Values, Value> },
-			quote! { values: Values },
-			quote! {
-				where
-					Values: ::std::iter::IntoIterator<Item = Value>,
-					Value: ::std::convert::Into<::pulsars_hir::Text>
-			},
-			quote! {
-				::std::sync::Arc::from(
-					values
-						.into_iter()
-						.map(::std::convert::Into::into)
-						.collect::<::std::vec::Vec<::pulsars_hir::Text>>()
-				)
-			},
-		),
-		(_, Cardinality::One) => (
+	let (method_generics, argument, where_clause, value) = match field.cardinality {
+		Cardinality::One => (
 			TokenStream::new(),
 			quote! { value: #base },
 			TokenStream::new(),
 			quote! { value },
 		),
-		(_, Cardinality::Optional) => (
+		Cardinality::Optional => (
 			TokenStream::new(),
 			quote! { value: #base },
 			TokenStream::new(),
 			quote! { ::std::option::Option::Some(value) },
 		),
-		(_, Cardinality::Many) => (
+		Cardinality::Many => (
 			quote! { <Values> },
 			quote! { values: Values },
 			quote! { where Values: ::std::iter::IntoIterator<Item = #base> },
@@ -656,13 +675,7 @@ fn generate_setter(
 	} else {
 		quote! { impl<#(#impl_generics),*> }
 	};
-	let prepare_value = if matches!(
-		(&field.value, field.cardinality),
-		(
-			FieldValue::Target { .. } | FieldValue::CapturedTarget { .. },
-			Cardinality::One
-		)
-	) {
+	let prepare_value = if field.cardinality == Cardinality::One {
 		TokenStream::new()
 	} else {
 		quote! { let value = #value; }
@@ -1018,40 +1031,6 @@ fn generate_recognition(
 					}
 				}
 			}
-			PatternElement::TokenCapture {
-				capture,
-				cardinality,
-				..
-			} => {
-				let local = format_ident!("__pulsars_capture_{capture}");
-				match cardinality {
-					Cardinality::One => quote! {
-						if __pulsars_source_index >= __pulsars_sequence.len() {
-							return #missing;
-						}
-						let #local = (
-							u32::try_from(__pulsars_source_index)
-								.expect("syntax role index exceeds u32"),
-							__pulsars_sequence[__pulsars_source_index].clone(),
-						);
-						__pulsars_source_index += 1;
-					},
-					Cardinality::Many => quote! {
-						let mut #local = ::std::vec::Vec::new();
-						while __pulsars_source_index < __pulsars_sequence.len() {
-							#local.push((
-								u32::try_from(__pulsars_source_index)
-									.expect("syntax role index exceeds u32"),
-								__pulsars_sequence[__pulsars_source_index].clone(),
-							));
-							__pulsars_source_index += 1;
-						}
-					},
-					Cardinality::Optional => {
-						unreachable!("recognition captures are never optional")
-					}
-				}
-			}
 		};
 		statements.push(statement);
 		committed |= element_commit(element);
@@ -1111,24 +1090,17 @@ fn recognition_mismatch(
 
 fn element_commit(element: &PatternElement) -> bool {
 	match element {
-		PatternElement::Exact { commit, .. }
-		| PatternElement::NodeCapture { commit, .. }
-		| PatternElement::TokenCapture { commit, .. } => *commit,
+		PatternElement::Exact { commit, .. } | PatternElement::NodeCapture { commit, .. } => *commit,
 	}
 }
 
 fn recognition_consumes_suffix(recognition: &Recognition) -> bool {
 	matches!(
 		recognition.elements.last(),
-		Some(
-			PatternElement::NodeCapture {
-				cardinality: Cardinality::Many,
-				..
-			} | PatternElement::TokenCapture {
-				cardinality: Cardinality::Many,
-				..
-			}
-		)
+		Some(PatternElement::NodeCapture {
+			cardinality: Cardinality::Many,
+			..
+		})
 	)
 }
 
@@ -1213,6 +1185,18 @@ fn generate_lowering(hir: &Hir, names: &GeneratedNames) -> Result<TokenStream, H
 					}
 				}
 
+				fn stale_syntax(
+					target: ::pulsars_hir::HirTargetId,
+					anchor: ::pulsars_syntax::SyntaxAnchor,
+				) -> Self {
+					Self {
+						target,
+						path: ::std::vec::Vec::new(),
+						anchor,
+						kind: ::pulsars_hir::DiagnosticKind::StaleSyntax,
+					}
+				}
+
 				fn prefix(mut self, step: ::pulsars_hir::HirStep) -> Self {
 				self.path.insert(0, step);
 				self
@@ -1264,10 +1248,62 @@ fn generate_target_lowerer(
 	id: TargetId,
 ) -> Result<TokenStream, HirGenerateError> {
 	match &hir.targets()[id.0].definition {
+		TargetDefinition::Syntax => generate_syntax_lowerer(hir, names, id),
 		TargetDefinition::Unit => generate_unit_lowerer(hir, names, id),
 		TargetDefinition::Product(product) => generate_product_lowerer(hir, names, id, &product.fields),
 		TargetDefinition::Category(category) => generate_category_lowerer(hir, names, id, category),
 	}
+}
+
+fn generate_syntax_lowerer(
+	hir: &Hir,
+	names: &GeneratedNames,
+	id: TargetId,
+) -> Result<TokenStream, HirGenerateError> {
+	let target = &hir.targets()[id.0];
+	let input = generated_syntax_ident(
+		&target.input_rust_name,
+		format!("syntax input for `{}`", target.name),
+	)?;
+	let output = &names.targets[&id].type_ident;
+	let target_variant = output;
+	let function = lowering_function_ident(target);
+	let shape = LoweringShape::of(hir, id);
+	let return_type = shape.return_type(output);
+	let stale = shape.failed(quote! {
+		LoweringFailure::stale_syntax(
+			HirTarget::#target_variant.id(),
+			anchor.clone(),
+		)
+	});
+	let recognition = generate_recognition(hir, names, id)?;
+	let matched = shape.matched(quote! {
+		::pulsars_hir::Lowered::new(#output { syntax }, origins)
+	});
+
+	Ok(quote! {
+		fn #function(
+			source: &syntax::#input,
+			anchor: ::pulsars_syntax::SyntaxAnchor,
+			origin: ::pulsars_hir::Origin,
+			diagnostics: &mut ::std::vec::Vec<::pulsars_hir::Diagnostic>,
+		) -> #return_type {
+			let ::std::option::Option::Some(syntax) =
+				<syntax::#input as ::pulsars_syntax::AstNode>::syntax(source)
+			else {
+				return #stale;
+			};
+			#recognition
+			let origins = ::pulsars_hir::Origins::new(
+				HIR_SCHEMA,
+				syntax::SYNTAX_SCHEMA_FINGERPRINT,
+				origin,
+			)
+			.expect("generated lowering root origin is schema compatible");
+			let _ = diagnostics;
+			#matched
+		}
+	})
 }
 
 fn generate_unit_lowerer(
@@ -1371,10 +1407,7 @@ fn generate_product_field(
 	field: &Field,
 	owner_shape: LoweringShape,
 ) -> Result<TokenStream, HirGenerateError> {
-	if matches!(
-		field.value,
-		FieldValue::CapturedTarget { .. } | FieldValue::CapturedText { .. }
-	) {
+	if matches!(field.value, FieldValue::CapturedTarget { .. }) {
 		return generate_captured_product_field(hir, names, owner, index, field, owner_shape);
 	}
 
@@ -1384,10 +1417,8 @@ fn generate_product_field(
 		format!("syntax input for `{}`", owner_target.name),
 	)?;
 	let role_rust_name = match &field.value {
-		FieldValue::Target { role_rust_name, .. } | FieldValue::Text { role_rust_name, .. } => {
-			role_rust_name
-		}
-		FieldValue::CapturedTarget { .. } | FieldValue::CapturedText { .. } => {
+		FieldValue::Target { role_rust_name, .. } => role_rust_name,
+		FieldValue::CapturedTarget { .. } => {
 			unreachable!("captured fields were handled before role projection")
 		}
 	};
@@ -1430,49 +1461,6 @@ fn generate_product_field(
 	};
 
 	match &field.value {
-		FieldValue::Text { .. } => {
-			let selected_body = quote! {
-				let #child_anchor = anchor.child(#role_id, __pulsars_index);
-				let __pulsars_origins = ::pulsars_hir::Origins::new(
-					HIR_SCHEMA,
-					syntax::SYNTAX_SCHEMA_FINGERPRINT,
-					::pulsars_hir::Origin::direct(#child_anchor),
-				)
-				.expect("generated text origin is schema compatible");
-				children.push((#step, __pulsars_origins));
-				::pulsars_hir::Text::from(#selected)
-			};
-			Ok(match field.cardinality {
-				Cardinality::One => quote! {
-					let #selection = #projection;
-					let ::std::option::Option::Some(#selected) = #selection else {
-						return #missing;
-					};
-					let __pulsars_index = 0;
-					let #local = { #selected_body };
-				},
-				Cardinality::Optional => quote! {
-					let #selection = #projection;
-					let #local = match #selection {
-						::std::option::Option::Some(#selected) => {
-							let __pulsars_index = 0;
-							::std::option::Option::Some({ #selected_body })
-						}
-						::std::option::Option::None => ::std::option::Option::None,
-					};
-				},
-				Cardinality::Many => quote! {
-					let #selection = #projection;
-					let mut __pulsars_values = ::std::vec::Vec::new();
-					for (__pulsars_index, #selected) in
-						(0_u32..).zip(#selection.into_iter())
-					{
-						__pulsars_values.push({ #selected_body });
-					}
-					let #local = ::std::sync::Arc::from(__pulsars_values);
-				},
-			})
-		}
 		FieldValue::Target {
 			target: dependency, ..
 		} => {
@@ -1553,7 +1541,7 @@ fn generate_product_field(
 				},
 			})
 		}
-		FieldValue::CapturedTarget { .. } | FieldValue::CapturedText { .. } => {
+		FieldValue::CapturedTarget { .. } => {
 			unreachable!("captured fields are generated before role projection")
 		}
 	}
@@ -1592,39 +1580,6 @@ fn generate_captured_product_field(
 	};
 
 	match &field.value {
-		FieldValue::CapturedText { capture } => {
-			let capture = format_ident!("__pulsars_capture_{capture}");
-			let selected_body = quote! {
-				let #child_anchor = anchor.child(#role_id, __pulsars_syntax_index);
-				let __pulsars_origins = ::pulsars_hir::Origins::new(
-					HIR_SCHEMA,
-					syntax::SYNTAX_SCHEMA_FINGERPRINT,
-					::pulsars_hir::Origin::direct(#child_anchor),
-				)
-				.expect("generated captured text origin is schema compatible");
-				children.push((#step, __pulsars_origins));
-				::pulsars_hir::Text::from(__pulsars_selected)
-			};
-			Ok(match field.cardinality {
-				Cardinality::One => quote! {
-					let (__pulsars_syntax_index, __pulsars_selected) = #capture;
-					let __pulsars_index = 0;
-					let #local = { #selected_body };
-				},
-				Cardinality::Many => quote! {
-					let mut __pulsars_values = ::std::vec::Vec::new();
-					for (__pulsars_index, (__pulsars_syntax_index, __pulsars_selected)) in
-						(0_u32..).zip(#capture)
-					{
-						__pulsars_values.push({ #selected_body });
-					}
-					let #local = ::std::sync::Arc::from(__pulsars_values);
-				},
-				Cardinality::Optional => {
-					unreachable!("recognition captures are never optional")
-				}
-			})
-		}
 		FieldValue::CapturedTarget {
 			capture,
 			target: dependency,
@@ -1696,7 +1651,7 @@ fn generate_captured_product_field(
 				}
 			})
 		}
-		FieldValue::Target { .. } | FieldValue::Text { .. } => {
+		FieldValue::Target { .. } => {
 			unreachable!("role fields are generated by the role projection path")
 		}
 	}
@@ -2098,9 +2053,6 @@ fn field_base_type(names: &GeneratedNames, field: &Field) -> TokenStream {
 			let target = &names.targets[target].type_ident;
 			quote! { #target }
 		}
-		FieldValue::Text { .. } | FieldValue::CapturedText { .. } => {
-			quote! { ::pulsars_hir::Text }
-		}
 	}
 }
 
@@ -2148,15 +2100,12 @@ fn recursive_category_roots(hir: &Hir) -> Result<HashSet<TargetId>, HirGenerateE
 		.targets()
 		.iter()
 		.map(|target| match &target.definition {
-			TargetDefinition::Unit => Vec::new(),
+			TargetDefinition::Syntax | TargetDefinition::Unit => Vec::new(),
 			TargetDefinition::Product(product) => product
 				.fields
 				.iter()
-				.filter_map(|field| match field.value {
-					FieldValue::Target { target, .. } | FieldValue::CapturedTarget { target, .. } => {
-						Some(target)
-					}
-					FieldValue::Text { .. } | FieldValue::CapturedText { .. } => None,
+				.map(|field| match field.value {
+					FieldValue::Target { target, .. } | FieldValue::CapturedTarget { target, .. } => target,
 				})
 				.collect::<Vec<_>>(),
 			TargetDefinition::Category(category) => category.variant_targets(),
@@ -2336,25 +2285,14 @@ fn schema_fingerprint(hir: &Hir) -> [u8; 32] {
 							});
 							encoder.u8(u8::from(*commit));
 						}
-						PatternElement::TokenCapture {
-							capture,
-							cardinality,
-							commit,
-						} => {
-							encoder.u8(3);
-							encoder.u64(u64::from(*capture));
-							encoder.u8(match cardinality {
-								Cardinality::One => 1,
-								Cardinality::Optional => 2,
-								Cardinality::Many => 3,
-							});
-							encoder.u8(u8::from(*commit));
-						}
 					}
 				}
 			}
 		}
 		match &target.definition {
+			TargetDefinition::Syntax => {
+				encoder.u8(4);
+			}
 			TargetDefinition::Unit => {
 				encoder.u8(3);
 			}
@@ -2375,18 +2313,10 @@ fn schema_fingerprint(hir: &Hir) -> [u8; 32] {
 							encoder.text(role);
 							encoder.text(&hir.targets()[target.0].name);
 						}
-						FieldValue::Text { role, .. } => {
-							encoder.u8(2);
-							encoder.text(role);
-						}
 						FieldValue::CapturedTarget { capture, target } => {
 							encoder.u8(3);
 							encoder.u64(u64::from(*capture));
 							encoder.text(&hir.targets()[target.0].name);
-						}
-						FieldValue::CapturedText { capture } => {
-							encoder.u8(4);
-							encoder.u64(u64::from(*capture));
 						}
 					}
 				}

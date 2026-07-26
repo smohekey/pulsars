@@ -7,6 +7,8 @@ use crate::{HirStep, HirTargetId, SchemaFingerprint};
 /// Structured reason that a committed lowering failed before recovery.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum DiagnosticKind {
+	/// A typed AST handle no longer resolved in its editor.
+	StaleSyntax,
 	/// A required generated syntax role was absent.
 	MissingRole {
 		/// Generated identity of the missing role.

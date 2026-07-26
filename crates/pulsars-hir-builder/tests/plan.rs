@@ -1,10 +1,75 @@
 use pulsars_hir_builder::{
-	capture_many, capture_token, category, exact, lowering, named, unit, with_config, AstNode,
-	AstRole, AstTypeId, Cardinality, FailurePolicy, FieldValue, HirError, HirGenerateError, Input,
-	Lowering, LoweringPlan, Many, NoMatchPolicy, NodeRoleTarget, One, Optional, Outcome,
-	PatternElement, RoleSource, SequenceItem, TargetDefinition, TokenRoleTarget, Tokens,
+	capture_many, category, exact, lowering, named, syntax, unit, with_config, AstNode, AstRole,
+	AstTypeId, Cardinality, FailurePolicy, FieldValue, HirError, HirGenerateError, Input, Lowering,
+	LoweringPlan, Many, NoMatchPolicy, NodeRoleTarget, One, Optional, Outcome, PatternElement,
+	RoleSource, SequenceItem, TargetDefinition, TokenRoleTarget, Tokens,
 };
-use pulsars_syntax::Handle;
+use pulsars_syntax::{Handle, Language, Syntax, SyntaxKind, TokenKind, TokenMode};
+
+#[derive(Debug)]
+pub struct FixtureLanguage;
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum FixtureSyntax {
+	Error,
+}
+
+impl SyntaxKind for FixtureSyntax {
+	type Language = FixtureLanguage;
+
+	fn error() -> Self {
+		Self::Error
+	}
+
+	fn name(&self) -> &'static str {
+		"Error"
+	}
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum FixtureToken {
+	Eof,
+	Error,
+}
+
+impl TokenKind for FixtureToken {
+	type Language = FixtureLanguage;
+	type DefaultMode = FixtureMode;
+
+	fn eof() -> Self {
+		Self::Eof
+	}
+
+	fn error() -> Self {
+		Self::Error
+	}
+
+	fn name(&self) -> &'static str {
+		match self {
+			Self::Eof => "Eof",
+			Self::Error => "Error",
+		}
+	}
+}
+
+pub struct FixtureMode;
+
+impl TokenMode for FixtureMode {
+	type Language = FixtureLanguage;
+
+	fn dfa() -> &'static regex_automata::dfa::dense::DFA<&'static [u32]> {
+		unreachable!("the symbolic fixture never lexes")
+	}
+
+	fn to_kind(_value: u32) -> FixtureToken {
+		unreachable!("the symbolic fixture never lexes")
+	}
+}
+
+impl Language for FixtureLanguage {
+	type TokenKind = FixtureToken;
+	type SyntaxKind = FixtureSyntax;
+}
 
 mod ast {
 	pub struct Program;
@@ -19,7 +84,8 @@ mod ast {
 macro_rules! ast_type {
 	($type:ty, $name:literal, $rust_name:literal) => {
 		impl AstNode for $type {
-			type Kind = ();
+			type Language = FixtureLanguage;
+			type Kind = FixtureSyntax;
 			type Editor = ();
 
 			const AST_TYPE: AstTypeId = AstTypeId::new("fixture", $name);
@@ -39,6 +105,10 @@ macro_rules! ast_type {
 
 			fn editor(&self) -> &Self::Editor {
 				&()
+			}
+
+			fn syntax(&self) -> Option<Syntax<Self::Language>> {
+				None
 			}
 		}
 	};
@@ -132,11 +202,7 @@ mod roles {
 		"arguments",
 		0
 	);
-	token_role!(WordValue, ast::Word, One, "value", 11);
-	token_role!(UnusedValue, ast::Unused, One, "value", 10);
-	token_role!(ProgramValue, ast::Program, One, "value", 8);
 	token_role!(ProgramWords, ast::Program, Many, "words", 9);
-	token_role!(CommandValue, ast::Command, One, "value", 2);
 }
 
 // These traits have the shape emitted by syntax generation. Their generated
@@ -206,38 +272,6 @@ impl<Source> ApplicationRoles for Source where
 {
 }
 
-trait WordRoles: RoleSource<roles::WordValue> {
-	fn value(&self) -> <Self as RoleSource<roles::WordValue>>::Output {
-		<Self as RoleSource<roles::WordValue>>::role(self)
-	}
-}
-
-impl<Source> WordRoles for Source where Source: RoleSource<roles::WordValue> {}
-
-trait UnusedRoles: RoleSource<roles::UnusedValue> {
-	fn value(&self) -> <Self as RoleSource<roles::UnusedValue>>::Output {
-		<Self as RoleSource<roles::UnusedValue>>::role(self)
-	}
-}
-
-impl<Source> UnusedRoles for Source where Source: RoleSource<roles::UnusedValue> {}
-
-trait ProgramValue: RoleSource<roles::ProgramValue> {
-	fn value(&self) -> <Self as RoleSource<roles::ProgramValue>>::Output {
-		<Self as RoleSource<roles::ProgramValue>>::role(self)
-	}
-}
-
-impl<Source> ProgramValue for Source where Source: RoleSource<roles::ProgramValue> {}
-
-trait CommandValue: RoleSource<roles::CommandValue> {
-	fn value(&self) -> <Self as RoleSource<roles::CommandValue>>::Output {
-		<Self as RoleSource<roles::CommandValue>>::role(self)
-	}
-}
-
-impl<Source> CommandValue for Source where Source: RoleSource<roles::CommandValue> {}
-
 fn program() -> Lowering {
 	lowering("program", |program: Input<ast::Program>| {
 		named("commands", program.commands().lower_with(command()))
@@ -291,15 +325,11 @@ fn unknown_expression() -> Lowering {
 }
 
 fn name() -> Lowering {
-	lowering("name", |name: Input<ast::Word>| {
-		named("text", name.value().text()).propagate_failure()
-	})
+	lowering("name", |name: Input<ast::Word>| syntax(name))
 }
 
 fn unused() -> Lowering {
-	lowering("unused", |unused: Input<ast::Unused>| {
-		named("text", unused.value().text())
-	})
+	lowering("unused", |unused: Input<ast::Unused>| syntax(unused))
 }
 
 #[test]
@@ -416,8 +446,7 @@ fn renders_an_inspectable_deterministic_graph() {
 			"target unknown-command <- fixture::command\n",
 			"  unit\n",
 			"target name <- fixture::word\n",
-			"  text: one text <- value\n",
-			"  on Failed: propagate\n",
+			"  syntax\n",
 			"target expression <- fixture::expression\n",
 			"  category: name application\n",
 			"  on NoMatch: otherwise unknown-expression\n",
@@ -446,14 +475,14 @@ fn reads_plan_configuration_without_putting_it_in_the_authoring_api() {
 }
 
 #[test]
-fn preserves_optional_node_and_many_token_cardinality() {
+fn preserves_optional_node_cardinality() {
 	fn cardinalities() -> Lowering {
 		lowering("cardinalities", |program: Input<ast::Program>| {
 			named(
 				"optional-command",
 				program.optional_command().lower_with(command()),
 			)
-			.named("words", program.words().text())
+			.propagate_failure()
 		})
 	}
 
@@ -464,20 +493,9 @@ fn preserves_optional_node_and_many_token_cardinality() {
 	};
 	let fields = &product.fields;
 
-	assert_eq!(
-		fields
-			.iter()
-			.map(|field| (field.name.as_str(), field.cardinality))
-			.collect::<Vec<_>>(),
-		[
-			("optional-command", Cardinality::Optional),
-			("words", Cardinality::Many),
-		]
-	);
-	assert!(matches!(
-		&fields[1].value,
-		FieldValue::Text { role, .. } if role == "words"
-	));
+	assert_eq!(fields.len(), 1);
+	assert_eq!(fields[0].name, "optional-command");
+	assert_eq!(fields[0].cardinality, Cardinality::Optional);
 
 	let source = hir.generate().unwrap();
 	syn::parse_file(&source).expect("cardinality fixture should generate valid Rust syntax");
@@ -486,19 +504,15 @@ fn preserves_optional_node_and_many_token_cardinality() {
 		"{source}"
 	);
 	assert!(source.contains("pub fn optional_command(&self) -> ::std::option::Option<&Command>"));
-	assert!(source.contains("words: ::std::sync::Arc<[::pulsars_hir::Text]>"));
-	assert!(source.contains("pub fn words(&self) -> &[::pulsars_hir::Text]"));
 }
 
 #[test]
-fn resolves_token_recognition_and_only_exposes_explicit_captures() {
+fn resolves_token_recognition_without_construction_captures() {
 	fn recognized_words() -> Lowering {
 		lowering("recognized-words", |program: Input<ast::Program>| {
 			program
 				.words()
-				.match_sequence((exact("let").commit(), capture_token()), |(word,)| {
-					named("word", word.text())
-				})
+				.match_sequence((exact("let").commit(), exact("name")), |()| unit())
 		})
 	}
 
@@ -526,20 +540,13 @@ fn resolves_token_recognition_and_only_exposes_explicit_captures() {
 				spelling,
 				commit: true,
 			},
-			PatternElement::TokenCapture {
-				capture: 0,
-				cardinality: Cardinality::One,
+			PatternElement::Exact {
+				spelling: second,
 				commit: false,
 			}
-		] if spelling == "let"
+		] if spelling == "let" && second == "name"
 	));
-	let TargetDefinition::Product(product) = &recognized.definition else {
-		panic!("recognized words should build a product");
-	};
-	assert!(matches!(
-		product.fields[0].value,
-		FieldValue::CapturedText { capture: 0 }
-	));
+	assert!(matches!(recognized.definition, TargetDefinition::Unit));
 	assert_eq!(
 		hir.outcomes(hir.target("recognized-words").unwrap().0),
 		pulsars_hir_builder::OutcomeSummary {
@@ -550,7 +557,8 @@ fn resolves_token_recognition_and_only_exposes_explicit_captures() {
 
 	let source = hir.generate().unwrap();
 	assert!(source.contains("__pulsars_sequence[__pulsars_source_index] == \"let\""));
-	assert!(source.contains("let __pulsars_capture_0 ="));
+	assert!(source.contains("__pulsars_sequence[__pulsars_source_index] == \"name\""));
+	assert!(!source.contains("__pulsars_capture_"));
 	assert!(source.contains("DiagnosticKind::PatternMismatch"));
 }
 
@@ -595,8 +603,8 @@ fn unit_is_a_total_zero_field_product() {
 #[test]
 fn requires_explicit_failure_propagation_from_a_fallible_product() {
 	fn fallible() -> Lowering {
-		lowering("fallible", |word: Input<ast::Word>| {
-			named("text", word.value().text())
+		lowering("fallible", |command: Input<ast::LetCommand>| {
+			named("name", command.name().lower_with(name()))
 		})
 	}
 
@@ -674,7 +682,7 @@ fn validates_category_policy_declarations_and_inputs() {
 
 	fn fallible() -> Lowering {
 		lowering("fallible-member", |command: Input<ast::Command>| {
-			named("value", command.value().text()).propagate_failure()
+			syntax(command)
 		})
 	}
 
@@ -757,8 +765,9 @@ fn rejects_policy_cycles_that_do_not_consume_syntax() {
 #[test]
 fn rejects_duplicate_product_fields() {
 	fn duplicate() -> Lowering {
-		lowering("duplicate", |word: Input<ast::Word>| {
-			named("text", word.value().text()).named("text", word.value().text())
+		lowering("duplicate", |command: Input<ast::LetCommand>| {
+			named("name", command.name().lower_with(name()))
+				.named("name", command.name().lower_with(name()))
 		})
 	}
 
@@ -768,7 +777,7 @@ fn rejects_duplicate_product_fields() {
 		error,
 		HirError::DuplicateField {
 			target: "duplicate".into(),
-			field: "text".into(),
+			field: "name".into(),
 		}
 	);
 }
@@ -797,15 +806,11 @@ fn rejects_a_role_and_lowering_input_mismatch() {
 #[test]
 fn rejects_one_target_name_with_two_input_types() {
 	fn first() -> Lowering {
-		lowering("shared", |program: Input<ast::Program>| {
-			named("text", program.value().text())
-		})
+		lowering("shared", |_program: Input<ast::Program>| unit())
 	}
 
 	fn conflicting() -> Lowering {
-		lowering("shared", |command: Input<ast::Command>| {
-			named("text", command.value().text())
-		})
+		lowering("shared", |_command: Input<ast::Command>| unit())
 	}
 
 	fn root() -> Lowering {
@@ -848,8 +853,8 @@ fn rejects_a_repeated_category_member() {
 
 // Keep the associated token type visible in this fixture: generated role traits
 // expose it abstractly through RoleSource rather than naming builder internals.
-fn _token_selection_shape(input: &Input<ast::Word>) -> Tokens<One> {
-	input.value()
+fn _token_selection_shape(input: &Input<ast::Program>) -> Tokens<Many> {
+	input.words()
 }
 
 #[test]
@@ -929,9 +934,7 @@ fn rejects_a_recursive_family_without_one_category_root() {
 #[test]
 fn reports_names_that_cannot_generate_rust_identifiers() {
 	fn invalid_target() -> Lowering {
-		lowering("123", |word: Input<ast::Word>| {
-			named("text", word.value().text()).propagate_failure()
-		})
+		lowering("123", |_word: Input<ast::Word>| unit())
 	}
 
 	fn error_word() -> Lowering {
@@ -956,16 +959,20 @@ fn reports_names_that_cannot_generate_rust_identifiers() {
 	);
 
 	fn invalid_field() -> Lowering {
-		lowering("name", |word: Input<ast::Word>| {
-			named("!!!", word.value().text()).propagate_failure()
+		lowering("valid", |command: Input<ast::LetCommand>| {
+			named("!!!", command.name().lower_with(name())).propagate_failure()
 		})
 	}
 
+	fn error_let() -> Lowering {
+		lowering("error-let", |_command: Input<ast::LetCommand>| unit())
+	}
+
 	fn root_with_invalid_field() -> Lowering {
-		lowering("root", |_word: Input<ast::Word>| {
+		lowering("root", |_command: Input<ast::LetCommand>| {
 			category((invalid_field(),))
-				.otherwise(error_word())
-				.recover_with(error_word())
+				.otherwise(error_let())
+				.recover_with(error_let())
 		})
 	}
 
@@ -976,7 +983,7 @@ fn reports_names_that_cannot_generate_rust_identifiers() {
 	assert_eq!(
 		hir.generate().unwrap_err(),
 		HirGenerateError::InvalidRustIdentifier {
-			name: "name.!!!".into(),
+			name: "valid.!!!".into(),
 		}
 	);
 }

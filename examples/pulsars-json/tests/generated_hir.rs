@@ -1,7 +1,7 @@
 use std::{fs, path::Path};
 
 use pulsars_hir_builder::{
-	capture, category, exact, lowering, named, unit, Input, Lowering, LoweringPlan,
+	capture, category, exact, lowering, named, syntax, unit, Input, Lowering, LoweringPlan,
 };
 use pulsars_json::ast::{self, ArrayRoles, MemberRoles, ObjectRoles};
 
@@ -40,10 +40,14 @@ fn object() -> Lowering {
 
 fn member() -> Lowering {
 	lowering("member", |member: Input<ast::Member>| {
-		named("key", member.key().text())
+		named("key", member.key().lower_with(key()))
 			.named("value", member.value().lower_with(value()))
 			.propagate_failure()
 	})
+}
+
+fn key() -> Lowering {
+	lowering("key", |key: Input<ast::Key>| syntax(key))
 }
 
 fn value() -> Lowering {

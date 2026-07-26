@@ -837,6 +837,7 @@ impl Language {
 				body,
 				"\n#[derive(Clone)]\npub struct {ty} {{ editor: Editor, handle: Handle }}\n\
 				 impl ::pulsars_syntax::AstNode for {ty} {{\n\
+				 \ttype Language = super::{prefix};\n\
 				 \ttype Kind = Kind;\n\
 				 \ttype Editor = Editor;\n\
 				 \tconst AST_TYPE: ::pulsars_syntax::AstTypeId = ::pulsars_syntax::AstTypeId::new({language:?}, {name:?});\n\
@@ -846,7 +847,15 @@ impl Language {
 				 \t\tlet matches = editor.borrow().syntax_kind(handle) == Some(super::{prefix}Syntax::{ty});\n\
 				 \t\tmatches.then(|| Self {{ editor: editor.clone(), handle }})\n\t}}\n\
 				 \tfn handle(&self) -> Handle {{ self.handle }}\n\
-				 \tfn editor(&self) -> &Editor {{ &self.editor }}\n}}\n\
+				 \tfn editor(&self) -> &Editor {{ &self.editor }}\n\
+				 \tfn syntax(&self) -> Option<::pulsars_syntax::Syntax<Self::Language>> {{\n\
+				 \t\tlet editor = self.editor.borrow();\n\
+				 \t\tlet cursor = editor.resolve(self.handle)?;\n\
+				 \t\tmatch cursor.green() {{\n\
+				 \t\t\tNode::Syntax(syntax) => Some(syntax.clone()),\n\
+				 \t\t\tNode::Token(_) => None,\n\
+				 \t\t}}\n\
+				 \t}}\n}}\n\
 				 impl {ty} {{\n\
 				 \t/// Parse `source` as this kind's rule into a fresh standalone node — the\n\
 				 \t/// way to build a typed value for a `set_*`/`push_*`/`insert_*` mutator.\n\
@@ -1093,10 +1102,16 @@ impl Language {
 				.map(|m| format!("Self::{0}(n) => n.editor()", pascal_case(m)))
 				.collect::<Vec<_>>()
 				.join(", ");
+			let syntax_arms = members
+				.iter()
+				.map(|m| format!("Self::{0}(n) => n.syntax()", pascal_case(m)))
+				.collect::<Vec<_>>()
+				.join(", ");
 			let _ = write!(
 				body,
 				"\n#[derive(Clone)]\npub enum {ty} {{\n{variants}\n}}\n\
 				 impl ::pulsars_syntax::AstNode for {ty} {{\n\
+				 \ttype Language = super::{prefix};\n\
 				 \ttype Kind = Kind;\n\
 				 \ttype Editor = Editor;\n\
 				 \tconst AST_TYPE: ::pulsars_syntax::AstTypeId = ::pulsars_syntax::AstTypeId::new({language:?}, {category:?});\n\
@@ -1104,7 +1119,10 @@ impl Language {
 				 \tfn matches_kind(kind: Kind) -> bool {{ {matches} }}\n\
 				 \tfn cast(editor: &Editor, handle: Handle) -> Option<Self> {{\n{casts}\n\t\tNone\n\t}}\n\
 				 \tfn handle(&self) -> Handle {{ match self {{ {handle_arms} }} }}\n\
-				 \tfn editor(&self) -> &Editor {{ match self {{ {editor_arms} }} }}\n}}\n\
+				 \tfn editor(&self) -> &Editor {{ match self {{ {editor_arms} }} }}\n\
+				 \tfn syntax(&self) -> Option<::pulsars_syntax::Syntax<Self::Language>> {{\n\
+				 \t\tmatch self {{ {syntax_arms} }}\n\
+				 \t}}\n}}\n\
 				 impl {ty} {{\n\
 				 \t/// Parse `source` as this category's (Pratt) rule into a fresh node.\n\
 				 \tpub fn parse(source: &str) -> Option<Self> {{ parse_as(rule_of_kind_any({category:?})?, source) }}\n}}\n"

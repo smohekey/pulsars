@@ -14,6 +14,10 @@ fn document(node: &impl AstNode<Editor = Editor>) -> String {
 	node.editor().borrow().text()
 }
 
+fn key_text(key: &ast::Key) -> String {
+	key.value().expect("every key has a string token")
+}
+
 // ── Reading ──────────────────────────────────────────────────────────────────
 
 #[test]
@@ -35,10 +39,15 @@ fn roles_read_through_as_typed_nodes() {
 	let members: Vec<_> = object.members().collect();
 	assert_eq!(members.len(), 2);
 
-	// A token role reads as its text; a rule role reads as a typed node.
-	assert_eq!(members[0].key().as_deref(), Some(r#""name""#));
+	assert_eq!(
+		members[0].key().map(|key| key_text(&key)).as_deref(),
+		Some(r#""name""#)
+	);
 	assert!(matches!(members[0].value(), Some(Value::Literal(_))));
-	assert_eq!(members[1].key().as_deref(), Some(r#""count""#));
+	assert_eq!(
+		members[1].key().map(|key| key_text(&key)).as_deref(),
+		Some(r#""count""#)
+	);
 }
 
 #[test]
@@ -65,7 +74,7 @@ fn trivia_does_not_disturb_role_resolution() {
 
 	let keys: Vec<_> = object
 		.members()
-		.map(|m| m.key().expect("every member has a key"))
+		.map(|m| key_text(&m.key().expect("every member has a key")))
 		.collect();
 	assert_eq!(keys, [r#""a""#, r#""b""#]);
 }
@@ -100,10 +109,16 @@ fn edits_are_visible_through_every_handle_onto_the_tree() {
 	};
 
 	let first = object.members().next().expect("a first member");
-	assert!(first.set_key(r#""renamed""#));
+	let key = first.key().expect("the first member has a key");
+	assert!(key.set_value(r#""renamed""#));
 
 	assert_eq!(
-		object.members().next().and_then(|m| m.key()).as_deref(),
+		object
+			.members()
+			.next()
+			.and_then(|m| m.key())
+			.map(|key| key_text(&key))
+			.as_deref(),
 		Some(r#""renamed""#)
 	);
 	assert!(document(&object).starts_with(r#"{"renamed": 1"#));
@@ -117,7 +132,11 @@ fn removing_a_member_shifts_the_rest() {
 
 	assert!(object.remove_member(1));
 
-	let keys: Vec<_> = object.members().filter_map(|m| m.key()).collect();
+	let keys: Vec<_> = object
+		.members()
+		.filter_map(|m| m.key())
+		.map(|key| key_text(&key))
+		.collect();
 	assert_eq!(keys, [r#""a""#, r#""c""#]);
 }
 
@@ -131,7 +150,8 @@ fn an_edit_preserves_the_untouched_source_exactly() {
 	};
 
 	let second = object.members().nth(1).expect("a second member");
-	assert!(second.set_key(r#""changed""#));
+	let key = second.key().expect("the second member has a key");
+	assert!(key.set_value(r#""changed""#));
 
 	assert_eq!(
 		document(&object),

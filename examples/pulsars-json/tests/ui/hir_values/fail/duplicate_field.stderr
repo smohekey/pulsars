@@ -1,8 +1,8 @@
-error[E0599]: no method named `key` found for struct `MemberBuilder<pulsars_hir::Present<Text>>` in the current scope
-  --> tests/ui/hir_values/fail/duplicate_field.rs:10:53
+error[E0599]: no method named `key` found for struct `MemberBuilder<pulsars_hir::Present<hir::Key>>` in the current scope
+  --> tests/ui/hir_values/fail/duplicate_field.rs:14:51
    |
-10 |       let _ = Member::build(|member| member.key("first").key("second"));
-   |                                      ------              ^^^ private field, not a method
+14 |       let _ = Member::build(|member| member.key(key()).key(key()));
+   |                                      ------            ^^^ private field, not a method
    |                                      |
    |                                      method `key` is available on `MemberBuilder`
    |

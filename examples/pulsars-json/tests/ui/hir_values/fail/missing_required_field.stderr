@@ -1,18 +1,18 @@
 error[E0277]: the trait bound `pulsars_hir::Missing: pulsars_hir::RequiredField<hir::Value>` is not satisfied
-  --> tests/ui/hir_values/fail/missing_required_field.rs:10:10
+  --> tests/ui/hir_values/fail/missing_required_field.rs:14:10
    |
-10 |     let _ = Member::build(|member| member.key("answer"));
-   |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ the trait `pulsars_hir::RequiredField<hir::Value>` is not implemented for `pulsars_hir::Missing`
+14 |     let _ = Member::build(|member| member.key(key()));
+   |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ the trait `pulsars_hir::RequiredField<hir::Value>` is not implemented for `pulsars_hir::Missing`
    |
 help: the trait `CompleteMemberBuilder` is implemented for `MemberBuilder<KeyState, ValueState>`
   --> tests/ui/hir_values/fail/../../../generated/json_hir.rs
    |
    | / impl<KeyState, ValueState> CompleteMemberBuilder for MemberBuilder<KeyState, ValueState>
    | | where
-   | |     KeyState: ::pulsars_hir::RequiredField<::pulsars_hir::Text>,
+   | |     KeyState: ::pulsars_hir::RequiredField<Key>,
    | |     ValueState: ::pulsars_hir::RequiredField<Value>,
    | |____________________________________________________^
-note: required for `MemberBuilder<pulsars_hir::Present<Text>>` to implement `CompleteMemberBuilder`
+note: required for `MemberBuilder<pulsars_hir::Present<hir::Key>>` to implement `CompleteMemberBuilder`
   --> tests/ui/hir_values/fail/../../../generated/json_hir.rs
    |
    | impl<KeyState, ValueState> CompleteMemberBuilder for MemberBuilder<KeyState, ValueState>

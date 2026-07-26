@@ -1,4 +1,4 @@
-use crate::Handle;
+use crate::{Handle, Language, Syntax, SyntaxKind};
 
 /// Stable, generated identity for an AST node or category type.
 ///
@@ -27,8 +27,11 @@ impl AstTypeId {
 /// while consumers such as lowering builders can depend on the shared stable
 /// identity without knowing either concrete type.
 pub trait AstNode: Sized + 'static {
+	/// The generated syntax language containing this AST type.
+	type Language: Language<SyntaxKind = Self::Kind>;
+
 	/// The generated language's syntax-kind type.
-	type Kind;
+	type Kind: SyntaxKind<Language = Self::Language>;
 
 	/// The generated language's shared editor type.
 	type Editor;
@@ -50,4 +53,9 @@ pub trait AstNode: Sized + 'static {
 
 	/// Shared editor containing this runtime AST value.
 	fn editor(&self) -> &Self::Editor;
+
+	/// Captures this value's current immutable green subtree.
+	///
+	/// Returns `None` when the editor handle became stale after an edit.
+	fn syntax(&self) -> Option<Syntax<Self::Language>>;
 }

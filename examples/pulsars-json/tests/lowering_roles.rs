@@ -1,5 +1,5 @@
 use pulsars_hir_builder::{
-	capture, category, exact, lowering, named, unit, AstNode, Cardinality, FieldValue, Input,
+	capture, category, exact, lowering, named, syntax, unit, AstNode, Cardinality, FieldValue, Input,
 	Lowering, LoweringPlan, PatternElement, SequenceItem, TargetDefinition,
 };
 use pulsars_json::ast::{self, ArrayRoles, MemberRoles, ObjectRoles, Value};
@@ -39,10 +39,14 @@ fn object() -> Lowering {
 
 fn member() -> Lowering {
 	lowering("member", |member: Input<ast::Member>| {
-		named("key", member.key().text())
+		named("key", member.key().lower_with(key()))
 			.named("value", member.value().lower_with(value()))
 			.propagate_failure()
 	})
+}
+
+fn key() -> Lowering {
+	lowering("key", |key: Input<ast::Key>| syntax(key))
 }
 
 fn value() -> Lowering {
@@ -78,6 +82,7 @@ fn generated_roles_project_runtime_nodes_and_symbolic_inputs() {
 			"unknown-document",
 			"error-document",
 			"member",
+			"key",
 			"value",
 			"unknown-value",
 		]
@@ -147,7 +152,13 @@ fn generated_roles_project_runtime_nodes_and_symbolic_inputs() {
 	);
 	assert!(matches!(
 		&fields[0].value,
-		FieldValue::Text { role, role_rust_name }
-			if role == "key" && role_rust_name == "MemberKey"
+		FieldValue::Target { role, role_rust_name, target }
+			if role == "key"
+				&& role_rust_name == "MemberKey"
+				&& hir.targets()[target.0].name == "key"
+	));
+	assert!(matches!(
+		hir.target("key").unwrap().1.definition,
+		TargetDefinition::Syntax
 	));
 }

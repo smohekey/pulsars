@@ -5,17 +5,35 @@ mod hir {
 }
 
 use hir::{
-	Document, ErrorDocument, HirField, HirTarget, Member, Object, ReservedArray, UnknownDocument,
-	UnknownValue, Value, ValueVariant, HIR_NAME, HIR_SCHEMA,
+	Document, ErrorDocument, HirField, HirTarget, Key, Member, Object, ReservedArray,
+	UnknownDocument, UnknownValue, Value, ValueVariant, HIR_NAME, HIR_SCHEMA,
 };
 use pulsars_hir::{DiagnosticKind, HirStep, Origin, SyntheticReason};
 use pulsars_json::{
 	ast::{self, SyntaxRole},
 	SYNTAX_SCHEMA_FINGERPRINT,
 };
-use pulsars_syntax::SyntaxAnchor;
+use pulsars_syntax::{Cursor, SyntaxAnchor};
 
 fn object_with_key(key: &str) -> Object {
+	lower_object(&format!(r#"{{"{key}": {{}}}}"#))
+}
+
+fn lower_object(source: &str) -> Object {
+	let root = ast::parse(source);
+	let (lowered, diagnostics) = hir::lower(&root);
+	assert!(diagnostics.is_empty());
+	let Document::Object(object) = lowered.into_value() else {
+		panic!("expected object HIR");
+	};
+	object
+}
+
+fn key_text(key: &Key) -> String {
+	Cursor::root(key.syntax().clone().into()).text()
+}
+
+fn rebuilt_object(key: Key) -> Object {
 	let nested = Object::build(|object| object);
 	let value = Value::object(nested);
 	let member = Member::build(|member| member.value(value).key(key));
@@ -24,14 +42,15 @@ fn object_with_key(key: &str) -> Object {
 
 #[test]
 fn generated_values_have_the_intended_public_api() {
-	let object = object_with_key("answer");
+	let lowered = object_with_key("answer");
+	let object = rebuilt_object(lowered.members()[0].key().clone());
 	let root = Document::object(object.clone());
 	let _: &hir::HirRoot = &root;
 
 	assert_eq!(HIR_NAME, "json-fixture");
 	assert_ne!(HIR_SCHEMA.as_bytes(), &[0; 32]);
 	assert_eq!(HirTarget::Object.name(), "object");
-	assert_eq!(HirTarget::Object.id(), pulsars_hir::HirTargetId::new(3));
+	assert_eq!(HirTarget::Object.id(), pulsars_hir::HirTargetId::new(4));
 	assert_eq!(HirField::MemberValue.name(), "value");
 	assert_eq!(HirField::MemberValue.id(), pulsars_hir::HirFieldId::new(1));
 	assert_eq!(HirField::MemberValue.owner(), HirTarget::Member);
@@ -67,7 +86,8 @@ fn generated_values_have_the_intended_public_api() {
 	));
 
 	let member = &object.members()[0];
-	assert_eq!(member.key(), "answer");
+	assert_eq!(key_text(member.key()), r#""answer""#);
+	assert_eq!(member.key().content_id(), member.key().clone().content_id());
 	match member.value().variant() {
 		ValueVariant::Object(nested) => assert!(nested.members().is_empty()),
 		ValueVariant::UnknownValue(value) => {
@@ -81,9 +101,11 @@ fn generated_values_have_the_intended_public_api() {
 fn content_ids_follow_semantic_values_not_allocations() {
 	let first = object_with_key("answer");
 	let same = object_with_key("answer");
+	let formatted = lower_object(r#"{ "answer" : {} }"#);
 	let changed = object_with_key("different");
 
 	assert_eq!(first.content_id(), same.content_id());
+	assert_eq!(first.content_id(), formatted.content_id());
 	assert_ne!(first.content_id(), changed.content_id());
 	assert_eq!(
 		first.members()[0].content_id(),
@@ -211,7 +233,10 @@ fn ordered_recognition_lowers_typed_captures_with_their_source_anchor() {
 		panic!("reserved array did not win ordered recognition");
 	};
 	assert_eq!(reserved.object().members().len(), 1);
-	assert_eq!(reserved.object().members()[0].key(), r#""answer""#);
+	assert_eq!(
+		key_text(reserved.object().members()[0].key()),
+		r#""answer""#
+	);
 	assert_eq!(
 		lowered
 			.origins()

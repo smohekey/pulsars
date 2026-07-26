@@ -4,8 +4,12 @@ mod hir {
 	include!("../../../generated/json_hir.rs");
 }
 
-use hir::Member;
+use hir::{Key, Member};
+
+fn key() -> Key {
+	unreachable!()
+}
 
 fn main() {
-	let _ = Member::build(|member| member.key("first").key("second"));
+	let _ = Member::build(|member| member.key(key()).key(key()));
 }

@@ -2,9 +2,10 @@
 
 ## Design and implementation plan
 
-**Status:** accepted design through Stage 5.1. The conventional HIR data-generation slice,
-Stages 4b.1-4b.4, and typed structural role-sequence matching are implemented in the current
-branch; named actions remain the next reviewable slice below.
+**Status:** accepted design through Stage 5.2. The conventional HIR data-generation slice,
+Stages 4b.1-4b.4, typed structural role-sequence matching, and typed source-backed HIR leaves are
+implemented in the current branch. Named actions are deferred until a concrete structural
+lowering case requires them.
 
 **Scope:** reusable lowering, generated HIR, and incremental compiler infrastructure for
 Pulsars-generated languages.
@@ -185,29 +186,40 @@ plan entry.
 This avoids two declarations drifting apart while keeping the output vocabulary language-defined
 through string names.
 
-Text extraction is the first built-in scalar construction:
+Source-backed leaves retain a generated AST node without assigning language semantics to its
+tokens:
 
 ```rust
 fn name() -> Lowering {
-    lowering("name", |name: Input<ast::WordMember>| {
-        named("text", name.value().text())
-    })
+    lowering("name", |name: Input<ast::WordMember>| syntax(name))
 }
 ```
 
-The explicit `.text()` distinguishes source spelling from other possible token-derived
-constructions. It produces the common immutable owned scalar:
+`syntax(input)` returns a generic `Syntax<T>` builder body. The lowering-body protocol retains the
+same `T`, so attempting to construct a target from a different symbolic input fails at Rust compile
+time. The generated nominal HIR target stores the existing immutable green allocation directly:
 
 ```rust
-pub struct Text(Arc<str>);
+pub struct Name {
+    syntax: pulsars_syntax::Syntax<<ast::WordMember as AstNode>::Language>,
+}
 ```
 
-Generated products store `Text`, while public scalar accessors return `&str`. Public construction
-accepts `Into<Text>` from `&str`, `String`, or `Arc<str>`. `Text` is cheaply cloneable but is not
-interned; its canonical semantic encoding is length-delimited UTF-8 bytes.
+`Syntax<L>` is already `Arc`-backed, so the HIR leaf adds neither another sharing layer nor a deep
+copy. Its inherent `syntax()` accessor exposes the complete lossless subtree, including trivia.
+HIR equality and content encoding traverse significant structure and token text while skipping
+trivia; they do not materialize a stripped copy. Exact lossless inspection remains available
+through the retained green subtree.
 
-The remaining scalar vocabulary is still open and must use concrete Rust types or dedicated
-newtypes rather than turning the framework into an untyped universal value arena.
+There is no framework-owned scalar registry and no built-in HIR `Text`. A language that needs to
+retain a lexical construct defines a grammar node for it and lowers that generated AST type as a
+syntax-backed target. Raw token roles and token pattern elements may participate in recognition,
+but they do not construct HIR fields. Token captures were removed rather than retained as an
+unusable or speculative action API.
+
+Generated `AstNode` implementations expose `syntax() -> Option<Syntax<Language>>`. It clones the
+current green subtree's existing `Arc`; `None` means the editor handle became stale. A generated
+syntax target treats that as committed `Failed` with a structured `StaleSyntax` diagnostic.
 
 ### Pull-oriented construction
 
@@ -406,11 +418,12 @@ DiagnosticKind::PatternMismatch {
 A present mismatch anchors the offending role occurrence, a missing item anchors the role owner,
 and trailing input anchors the first extra occurrence.
 
-### Named actions
+### Future named actions
 
 Most lowering consists of selection, matching, collection mapping, target construction, and
-recovery. Rare language-specific computations, such as parsing a numeric literal, use named,
-typed actions.
+recovery. If a concrete language later demonstrates a structural transformation that cannot be
+expressed with that vocabulary, it may motivate a named, typed action. No action API is part of
+the accepted builder surface yet.
 
 An action reference in the builder contributes a typed action signature to the plan. Code
 generation emits a language-specific action trait, and generated lowerers call that trait
@@ -435,7 +448,7 @@ placeholder values hidden from the language.
 Products declare propagation once at the target level rather than on every field:
 
 ```rust
-named("key", member.key().text())
+named("key", member.key().lower_with(key()))
     .named("value", member.value().lower_with(value()))
     .propagate_failure()
 ```
@@ -558,10 +571,10 @@ remain honest snapshots. Resolution rejects a mismatched schema.
 Contextual construction supplies default origins:
 
 - a target constructed by `lowering(name, |input| ...)` originates from that input occurrence;
-- a field constructed by `named(name, selection)` originates from the selected role, token, or
+- a field constructed by `named(name, selection)` originates from the selected role or typed node
   capture;
 - a recursively lowered target inherits the selected child occurrence;
-- a scalar such as `.text()` inherits the selected token occurrence;
+- a source-backed syntax leaf inherits its selected AST-node occurrence;
 - an action result inherits its arguments unless the lowering explicitly selects another origin;
   and
 - a recovery value retains the failed input as its anchor and is marked synthetic/recovered.
@@ -786,15 +799,17 @@ Optional<T> -> Option<&T>
 Many<T>     -> &[T]
 ```
 
-Scalar accessors may project a more convenient borrowed or copied public form, such as `&str` or
-`bool`. A recursive root exposes an explicit borrowed projection of its backing variant enum,
+Syntax-backed targets expose the retained green subtree through their inherent `syntax()`
+accessor. A recursive root exposes an explicit borrowed projection of its backing variant enum,
 conceptually `expression.variant() -> &ExpressionVariant`, so ordinary exhaustive pattern
 matching remains available without exposing the root's `Arc` representation.
 
-Generated HIR values are publicly constructible despite having private storage fields. This is
-required for language-specific named actions, explicit recovery, tests, and later HIR-to-HIR
-transformations. Public construction must preserve field types, cardinalities, immutability, and
-any content-identity invariants; it must not require access to generated lowering internals.
+Generated products and categories are publicly constructible despite having private storage
+fields. This is required for explicit recovery, tests, and later HIR-to-HIR transformations.
+Syntax-backed leaves are constructed by generated lowering and remain cloneable, but do not expose
+an unrelated public constructor. Public construction must preserve field types, cardinalities,
+immutability, and content-identity invariants; it must not require access to generated lowering
+internals.
 
 Products use the same contextual construction shape as the grammar builder:
 
@@ -991,7 +1006,7 @@ occurrence sidecar.
 - private singular, optional, and repeated fields with borrowed accessors;
 - contextual type-state product builders;
 - explicit category member constructors;
-- the common `Text` scalar; and
+- nominal syntax-backed leaf targets retaining generated AST subtrees; and
 - canonical semantic encoding and allocation-independent content IDs.
 
 This slice deliberately generates values only. It contains no runtime lowering functions,
@@ -1125,10 +1140,12 @@ Add, in that order:
 1. structural role-sequence patterns and typed captures; **implemented as Stage 5.1**
 2. ordered category matching with `NoMatch`, `Matched`, and committed `Failed`; **implemented as
    Stage 5.1**
-3. generated named-action traits;
-4. named language diagnostics, labels, and presentation metadata;
-5. explicit provenance overrides for actions and HIR transformations; and
-6. any recovery combinators motivated by real structural-matching cases beyond the Stage 4b
+3. typed source-backed targets and removal of token-to-scalar construction; **implemented as
+   Stage 5.2**
+4. generated named-action traits, only after a concrete structural case requires them;
+5. named language diagnostics, labels, and presentation metadata;
+6. explicit provenance overrides for actions and HIR transformations; and
+7. any recovery combinators motivated by real structural-matching cases beyond the Stage 4b
    category policies.
 
 Test malformed reserved forms specifically: once recognized, they must recover as that form and
@@ -1138,7 +1155,7 @@ Review gate:
 
 - approve the final public lowering vocabulary;
 - verify that common rules need no custom Rust action;
-- verify that action dispatch is a direct trait call; and
+- if actions become necessary, verify that dispatch is a direct generated call; and
 - verify total lowering of malformed test inputs.
 
 ### Stage 6: incremental query core
@@ -1203,7 +1220,6 @@ The framework should fail at the earliest appropriate layer:
 |---|---|
 | role does not exist on a generated source type | Rust compile time |
 | collection operation used on a singular role | Rust compile time |
-| generated action trait is not implemented | Rust compile time |
 | target is unbound or defined incompatibly | plan build |
 | product fields conflict or category members are invalid | plan build |
 | one action name has inconsistent signatures | plan build |
@@ -1237,13 +1253,13 @@ The first reusable framework slice is complete when:
 - output target types are generated from string-named definitions;
 - the source side is statically constrained by generated AST types and cardinalities;
 - one definition exists per target and recursive references work;
-- products, categories, structural matching, named actions, diagnostics, and recovery are
+- products, categories, structural matching, syntax-backed leaves, diagnostics, and recovery are
   represented in an inspectable plan;
 - generated runtime lowering contains no plan interpreter, dynamic action registry, or generic
   bag-of-values IR;
 - incremental lowering demonstrates HIR reuse after a small edit without unbounded cache
   retention;
-- every generated target and scalar occurrence can resolve direct, composite, or synthetic
+- every generated target and syntax-backed occurrence can resolve direct, composite, or synthetic
   provenance when that artifact is retained;
 - the query engine is independently usable for non-HIR artifacts;
 - persistence is optional; and
@@ -1254,9 +1270,10 @@ The first reusable framework slice is complete when:
 The following should not be inferred from the prototype or silently settled during implementation:
 
 - exact builder and crate names;
-- exact spellings of structural-pattern, named-action, rich-diagnostic, and provenance-override
+- exact spellings of structural-pattern, future action, rich-diagnostic, and provenance-override
   combinators not already fixed above;
-- additional built-in scalar types and encodings beyond `Text`;
+- whether any future named action belongs in structural lowering rather than a language-specific
+  semantic query;
 - explicit provenance override API for named actions and HIR transformations;
 - incremental query-cache ownership and eviction policy;
 - whether the plan needs a stable serialized format or only deterministic inspection/codegen;
@@ -1265,5 +1282,6 @@ The following should not be inferred from the prototype or silently settled duri
 - durable cache format and compaction; and
 - whether the Gitana adapter is retained.
 
-The next concrete implementation step is the Stage 5 named-action design gate. Stage 5.1 does not
-by itself authorize named-action generation.
+The next concrete implementation step is Stage 6's incremental query core. Stage 5.2 does not
+authorize named-action generation without a concrete structural transformation that the accepted
+target vocabulary cannot express.

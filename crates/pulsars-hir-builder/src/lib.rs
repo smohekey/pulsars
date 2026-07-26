@@ -73,9 +73,16 @@ pub fn with_config<Config: 'static, Output>(read: impl FnOnce(&Config) -> Output
 pub fn lowering<T, Body>(name: impl Into<String>, define: impl FnOnce(Input<T>) -> Body) -> Lowering
 where
 	T: AstNode,
-	Body: IntoLoweringBody,
+	Body: IntoLoweringBody<T>,
 {
 	CURRENT_PLAN.with(|context| context.lowering(name.into(), define))
+}
+
+/// Defines a source-backed target from its complete typed syntax input.
+pub const fn syntax<T: AstNode>(_input: Input<T>) -> Syntax<T> {
+	Syntax {
+		_marker: PhantomData,
+	}
 }
 
 /// Starts a product definition with one named field.
@@ -279,7 +286,6 @@ impl<T: AstNode> Nodes<T, Many> {
 	) -> Recognized<Body>
 	where
 		Pattern: SequencePattern<NodeSequenceItems<T>>,
-		Body: IntoLoweringBody,
 	{
 		let scope = Rc::new(());
 		let (elements, captures) = pattern.into_sequence(Rc::clone(&scope));
@@ -306,18 +312,6 @@ pub struct Tokens<C: CardinalityMarker> {
 	_marker: PhantomData<fn() -> C>,
 }
 
-impl<C: CardinalityMarker> Tokens<C> {
-	/// Extracts source spelling as a generated HIR text field.
-	#[must_use]
-	pub fn text(self) -> Value {
-		Value(ValueKind::Text {
-			role: self.role,
-			role_rust_name: self.role_rust_name,
-			cardinality: C::CARDINALITY,
-		})
-	}
-}
-
 impl Tokens<Many> {
 	/// Structurally matches this complete repeated token role and builds a
 	/// target body from its typed symbolic captures.
@@ -328,7 +322,6 @@ impl Tokens<Many> {
 	) -> Recognized<Body>
 	where
 		Pattern: SequencePattern<TokenSequenceItems>,
-		Body: IntoLoweringBody,
 	{
 		let scope = Rc::new(());
 		let (elements, captures) = pattern.into_sequence(Rc::clone(&scope));
@@ -364,16 +357,6 @@ pub const fn capture_many<T: AstNode>() -> CaptureMany<T> {
 	CaptureMany {
 		_marker: PhantomData,
 	}
-}
-
-/// Captures one token from a repeated token role.
-pub const fn capture_token() -> CaptureToken {
-	CaptureToken
-}
-
-/// Captures the remainder of a repeated token role.
-pub const fn capture_tokens() -> CaptureTokens {
-	CaptureTokens
 }
 
 /// A non-capturing exact-spelling sequence element.
@@ -415,28 +398,6 @@ impl<T: AstNode> CaptureMany<T> {
 	}
 }
 
-/// A singular token capture pattern.
-#[must_use]
-pub struct CaptureToken;
-
-impl CaptureToken {
-	/// Commits the target after this token capture matches.
-	pub const fn commit(self) -> Committed<Self> {
-		Committed(self)
-	}
-}
-
-/// A capture of all remaining tokens.
-#[must_use]
-pub struct CaptureTokens;
-
-impl CaptureTokens {
-	/// Commits the target after this remaining-token capture matches.
-	pub const fn commit(self) -> Committed<Self> {
-		Committed(self)
-	}
-}
-
 /// A sequence element whose successful match commits the target.
 #[must_use]
 pub struct Committed<Pattern>(Pattern);
@@ -457,25 +418,6 @@ impl<T: AstNode, C: CardinalityMarker> CapturedNodes<T, C> {
 			capture: self.capture,
 			source_type: T::AST_TYPE,
 			target: target.reference(),
-			cardinality: C::CARDINALITY,
-		})
-	}
-}
-
-/// A typed symbolic token capture passed to a match callback.
-pub struct CapturedTokens<C: CardinalityMarker> {
-	scope: Rc<()>,
-	capture: u32,
-	_marker: PhantomData<fn() -> C>,
-}
-
-impl<C: CardinalityMarker> CapturedTokens<C> {
-	/// Extracts captured source spelling as generated HIR text.
-	#[must_use]
-	pub fn text(self) -> Value {
-		Value(ValueKind::CapturedText {
-			scope: self.scope,
-			capture: self.capture,
 			cardinality: C::CARDINALITY,
 		})
 	}
@@ -608,64 +550,6 @@ where
 			},
 			CaptureCons(
 				CapturedNodes {
-					scope: Rc::clone(scope),
-					capture,
-					_marker: PhantomData,
-				},
-				CaptureNil,
-			),
-		)
-	}
-}
-
-impl pattern_sealed::Element<TokenSequenceItems> for CaptureToken {}
-
-impl SequenceElement<TokenSequenceItems> for CaptureToken {
-	type Captures = CaptureCons<CapturedTokens<One>, CaptureNil>;
-
-	fn into_element(
-		self,
-		scope: &Rc<()>,
-		next_capture: &mut u32,
-	) -> (PatternElementExpression, Self::Captures) {
-		let capture = allocate_capture(next_capture);
-		(
-			PatternElementExpression::TokenCapture {
-				capture,
-				cardinality: Cardinality::One,
-				commit: false,
-			},
-			CaptureCons(
-				CapturedTokens {
-					scope: Rc::clone(scope),
-					capture,
-					_marker: PhantomData,
-				},
-				CaptureNil,
-			),
-		)
-	}
-}
-
-impl pattern_sealed::Element<TokenSequenceItems> for CaptureTokens {}
-
-impl SequenceElement<TokenSequenceItems> for CaptureTokens {
-	type Captures = CaptureCons<CapturedTokens<Many>, CaptureNil>;
-
-	fn into_element(
-		self,
-		scope: &Rc<()>,
-		next_capture: &mut u32,
-	) -> (PatternElementExpression, Self::Captures) {
-		let capture = allocate_capture(next_capture);
-		(
-			PatternElementExpression::TokenCapture {
-				capture,
-				cardinality: Cardinality::Many,
-				commit: false,
-			},
-			CaptureCons(
-				CapturedTokens {
 					scope: Rc::clone(scope),
 					capture,
 					_marker: PhantomData,
@@ -950,19 +834,12 @@ pub enum PatternElementExpression {
 		cardinality: Cardinality,
 		commit: bool,
 	},
-	TokenCapture {
-		capture: u32,
-		cardinality: Cardinality,
-		commit: bool,
-	},
 }
 
 impl PatternElementExpression {
 	fn set_commit(&mut self) {
 		match self {
-			Self::Exact { commit, .. }
-			| Self::NodeCapture { commit, .. }
-			| Self::TokenCapture { commit, .. } => *commit = true,
+			Self::Exact { commit, .. } | Self::NodeCapture { commit, .. } => *commit = true,
 		}
 	}
 }
@@ -978,21 +855,11 @@ enum ValueKind {
 		target: LoweringRef,
 		cardinality: Cardinality,
 	},
-	Text {
-		role: String,
-		role_rust_name: &'static str,
-		cardinality: Cardinality,
-	},
 	CapturedTarget {
 		scope: Rc<()>,
 		capture: u32,
 		source_type: AstTypeId,
 		target: LoweringRef,
-		cardinality: Cardinality,
-	},
-	CapturedText {
-		scope: Rc<()>,
-		capture: u32,
 		cardinality: Cardinality,
 	},
 }
@@ -1110,13 +977,19 @@ impl LoweringMembers for Tuple {
 	}
 }
 
+/// A source-backed target body returned by [`syntax`].
+#[must_use]
+pub struct Syntax<T: AstNode> {
+	_marker: PhantomData<fn() -> T>,
+}
+
 /// Conversion accepted as the body of [`lowering`].
-pub trait IntoLoweringBody: private::Sealed {
+pub trait IntoLoweringBody<Source: AstNode>: private::Sealed {
 	#[doc(hidden)]
 	fn into_lowering_body(self) -> LoweringBody;
 }
 
-impl IntoLoweringBody for Fields {
+impl<Source: AstNode> IntoLoweringBody<Source> for Fields {
 	fn into_lowering_body(self) -> LoweringBody {
 		LoweringBody(BodyKind::Product {
 			fields: self.fields,
@@ -1125,7 +998,7 @@ impl IntoLoweringBody for Fields {
 	}
 }
 
-impl IntoLoweringBody for Category {
+impl<Source: AstNode> IntoLoweringBody<Source> for Category {
 	fn into_lowering_body(self) -> LoweringBody {
 		LoweringBody(BodyKind::Category {
 			members: self.members,
@@ -1139,15 +1012,22 @@ impl IntoLoweringBody for Category {
 #[must_use]
 pub struct Unit;
 
-impl IntoLoweringBody for Unit {
+impl<Source: AstNode> IntoLoweringBody<Source> for Unit {
 	fn into_lowering_body(self) -> LoweringBody {
 		LoweringBody(BodyKind::Unit)
 	}
 }
 
-impl<Body> IntoLoweringBody for Recognized<Body>
+impl<T: AstNode> IntoLoweringBody<T> for Syntax<T> {
+	fn into_lowering_body(self) -> LoweringBody {
+		LoweringBody(BodyKind::Syntax)
+	}
+}
+
+impl<Source, Body> IntoLoweringBody<Source> for Recognized<Body>
 where
-	Body: IntoLoweringBody,
+	Source: AstNode,
+	Body: IntoLoweringBody<Source>,
 {
 	fn into_lowering_body(self) -> LoweringBody {
 		LoweringBody(BodyKind::Recognized {
@@ -1163,7 +1043,8 @@ mod private {
 	impl Sealed for super::Fields {}
 	impl Sealed for super::Category {}
 	impl Sealed for super::Unit {}
-	impl<Body: super::IntoLoweringBody> Sealed for super::Recognized<Body> {}
+	impl<T: super::AstNode> Sealed for super::Syntax<T> {}
+	impl<Body> Sealed for super::Recognized<Body> {}
 }
 
 /// Opaque lowering body used by the sealed [`IntoLoweringBody`] protocol.
@@ -1171,6 +1052,7 @@ mod private {
 pub struct LoweringBody(BodyKind);
 
 enum BodyKind {
+	Syntax,
 	Unit,
 	Product {
 		fields: Vec<FieldExpression>,
@@ -1205,7 +1087,7 @@ impl PlanContext {
 	fn lowering<T, Body>(&self, name: String, define: impl FnOnce(Input<T>) -> Body) -> Lowering
 	where
 		T: AstNode,
-		Body: IntoLoweringBody,
+		Body: IntoLoweringBody<T>,
 	{
 		if name.is_empty() {
 			self.errors.borrow_mut().push(HirError::EmptyTargetName);
@@ -1315,14 +1197,13 @@ impl PlanContext {
 impl BodyKind {
 	fn references(&self) -> Vec<LoweringRef> {
 		match self {
-			Self::Unit => Vec::new(),
+			Self::Syntax | Self::Unit => Vec::new(),
 			Self::Product { fields, .. } => fields
 				.iter()
-				.filter_map(|field| match &field.value.0 {
+				.map(|field| match &field.value.0 {
 					ValueKind::Target { target, .. } | ValueKind::CapturedTarget { target, .. } => {
-						Some(target.clone())
+						target.clone()
 					}
-					ValueKind::Text { .. } | ValueKind::CapturedText { .. } => None,
 				})
 				.collect(),
 			Self::Category {
@@ -1366,6 +1247,7 @@ fn resolve_target(
 		.transpose()?;
 
 	let definition = match body {
+		BodyKind::Syntax => TargetDefinition::Syntax,
 		BodyKind::Unit => TargetDefinition::Unit,
 		BodyKind::Product {
 			fields,
@@ -1414,17 +1296,6 @@ fn resolve_target(
 							},
 						)
 					}
-					ValueKind::Text {
-						role,
-						role_rust_name,
-						cardinality,
-					} => (
-						*cardinality,
-						FieldValue::Text {
-							role: role.clone(),
-							role_rust_name: (*role_rust_name).to_owned(),
-						},
-					),
 					ValueKind::CapturedTarget {
 						scope,
 						capture,
@@ -1465,30 +1336,6 @@ fn resolve_target(
 								target: ids[&pointer_key(&field_target)],
 							},
 						)
-					}
-					ValueKind::CapturedText {
-						scope,
-						capture,
-						cardinality,
-					} => {
-						let recognition =
-							recognition
-								.as_ref()
-								.ok_or_else(|| HirError::CaptureOutsideRecognition {
-									target: target.name().to_owned(),
-									field: field.name.clone(),
-									capture: *capture,
-								})?;
-						let recognition_expression =
-							recognition_expression.expect("resolved recognition has an expression");
-						CaptureValidation {
-							target,
-							field: &field.name,
-							recognition,
-							expected_scope: &recognition_expression.scope,
-						}
-						.token(scope, *capture, *cardinality)?;
-						(*cardinality, FieldValue::CapturedText { capture: *capture })
 					}
 				};
 
@@ -1591,24 +1438,6 @@ fn resolve_recognition(
 					commit: *commit,
 				}
 			}
-			PatternElementExpression::TokenCapture {
-				capture,
-				cardinality,
-				commit,
-			} => {
-				if *cardinality == Cardinality::Many && index + 1 != expression.elements.len() {
-					return Err(HirError::NonTerminalManyCapture {
-						target: target.name().to_owned(),
-						pattern_index: u32::try_from(index)
-							.expect("pattern length was already bounded by u32 capture IDs"),
-					});
-				}
-				PatternElement::TokenCapture {
-					capture: *capture,
-					cardinality: *cardinality,
-					commit: *commit,
-				}
-			}
 		};
 		elements.push(resolved);
 	}
@@ -1644,21 +1473,6 @@ impl CaptureValidation<'_> {
 				cardinality: captured_cardinality,
 				..
 			} if *captured_type == source_type && *captured_cardinality == cardinality
-		) {
-			Ok(())
-		} else {
-			Err(self.incompatible(capture))
-		}
-	}
-
-	fn token(&self, scope: &Rc<()>, capture: u32, cardinality: Cardinality) -> Result<(), HirError> {
-		let element = self.element(scope, capture)?;
-		if matches!(
-			element,
-			PatternElement::TokenCapture {
-				cardinality: captured_cardinality,
-				..
-			} if *captured_cardinality == cardinality
 		) {
 			Ok(())
 		} else {
@@ -1748,6 +1562,10 @@ fn analyze_outcomes(targets: &[Target]) -> Vec<OutcomeSummary> {
 		let mut changed = false;
 		for (index, target) in targets.iter().enumerate() {
 			let mut next = match &target.definition {
+				TargetDefinition::Syntax => OutcomeSummary {
+					may_no_match: false,
+					may_fail: true,
+				},
 				TargetDefinition::Unit => OutcomeSummary::default(),
 				TargetDefinition::Product(product) => OutcomeSummary {
 					may_no_match: false,
@@ -1778,12 +1596,10 @@ fn product_may_fail(product: &Product, outcomes: &[OutcomeSummary]) -> bool {
 			let target = outcomes[target.0];
 			field.cardinality == Cardinality::One || target.may_no_match || target.may_fail
 		}
-		FieldValue::Text { .. } => field.cardinality == Cardinality::One,
 		FieldValue::CapturedTarget { target, .. } => {
 			let target = outcomes[target.0];
 			target.may_no_match || target.may_fail
 		}
-		FieldValue::CapturedText { .. } => false,
 	})
 }
 
@@ -1815,10 +1631,6 @@ fn recognition_element_may_mismatch(recognition: &Recognition, element: &Pattern
 		| PatternElement::NodeCapture {
 			cardinality: Cardinality::One,
 			..
-		}
-		| PatternElement::TokenCapture {
-			cardinality: Cardinality::One,
-			..
 		} => true,
 		PatternElement::NodeCapture {
 			source_type,
@@ -1831,15 +1643,7 @@ fn recognition_element_may_mismatch(recognition: &Recognition, element: &Pattern
 				..
 			} if item_type == *source_type
 		),
-		PatternElement::TokenCapture {
-			cardinality: Cardinality::Many,
-			..
-		} => false,
 		PatternElement::NodeCapture {
-			cardinality: Cardinality::Optional,
-			..
-		}
-		| PatternElement::TokenCapture {
 			cardinality: Cardinality::Optional,
 			..
 		} => unreachable!("recognition captures are never optional"),
@@ -1849,15 +1653,10 @@ fn recognition_element_may_mismatch(recognition: &Recognition, element: &Pattern
 fn recognition_consumes_suffix(recognition: &Recognition) -> bool {
 	matches!(
 		recognition.elements.last(),
-		Some(
-			PatternElement::NodeCapture {
-				cardinality: Cardinality::Many,
-				..
-			} | PatternElement::TokenCapture {
-				cardinality: Cardinality::Many,
-				..
-			}
-		)
+		Some(PatternElement::NodeCapture {
+			cardinality: Cardinality::Many,
+			..
+		})
 	)
 }
 
@@ -1910,7 +1709,7 @@ fn validate_outcome_policies(
 ) -> Result<(), HirError> {
 	for target in targets {
 		match &target.definition {
-			TargetDefinition::Unit => {}
+			TargetDefinition::Syntax | TargetDefinition::Unit => {}
 			TargetDefinition::Product(product) => {
 				if product_may_fail(product, outcomes) && !product.propagate_failure {
 					return Err(HirError::MissingOutcomePolicy {
@@ -2098,21 +1897,12 @@ impl fmt::Display for Hir {
 								write!(formatter, " commit")?;
 							}
 						}
-						PatternElement::TokenCapture {
-							capture,
-							cardinality,
-							commit,
-						} => {
-							write!(formatter, "capture {capture}: {cardinality} text")?;
-							if *commit {
-								write!(formatter, " commit")?;
-							}
-						}
 					}
 					writeln!(formatter)?;
 				}
 			}
 			match &target.definition {
+				TargetDefinition::Syntax => writeln!(formatter, "  syntax")?,
 				TargetDefinition::Unit => writeln!(formatter, "  unit")?,
 				TargetDefinition::Product(product) => {
 					for field in &product.fields {
@@ -2122,20 +1912,10 @@ impl fmt::Display for Hir {
 								"  {}: {} {} <- {}",
 								field.name, field.cardinality, self.targets[target.0].name, role
 							)?,
-							FieldValue::Text { role, .. } => writeln!(
-								formatter,
-								"  {}: {} text <- {}",
-								field.name, field.cardinality, role
-							)?,
 							FieldValue::CapturedTarget { capture, target } => writeln!(
 								formatter,
 								"  {}: {} {} <- capture {}",
 								field.name, field.cardinality, self.targets[target.0].name, capture
-							)?,
-							FieldValue::CapturedText { capture } => writeln!(
-								formatter,
-								"  {}: {} text <- capture {}",
-								field.name, field.cardinality, capture
 							)?,
 						}
 					}
@@ -2213,8 +1993,7 @@ pub struct Recognition {
 impl Recognition {
 	fn capture(&self, id: u32) -> Option<&PatternElement> {
 		self.elements.iter().find(|element| match element {
-			PatternElement::NodeCapture { capture, .. }
-			| PatternElement::TokenCapture { capture, .. } => *capture == id,
+			PatternElement::NodeCapture { capture, .. } => *capture == id,
 			PatternElement::Exact { .. } => false,
 		})
 	}
@@ -2257,23 +2036,12 @@ pub enum PatternElement {
 		/// Whether a successful capture commits the target.
 		commit: bool,
 	},
-	/// Capture one token spelling or the remaining token spellings.
-	TokenCapture {
-		/// Pattern-local capture identity.
-		capture: u32,
-		/// One item or the complete remaining suffix.
-		cardinality: Cardinality,
-		/// Whether a successful capture commits the target.
-		commit: bool,
-	},
 }
 
 impl PatternElement {
 	fn commit(&self) -> bool {
 		match self {
-			Self::Exact { commit, .. }
-			| Self::NodeCapture { commit, .. }
-			| Self::TokenCapture { commit, .. } => *commit,
+			Self::Exact { commit, .. } | Self::NodeCapture { commit, .. } => *commit,
 		}
 	}
 }
@@ -2281,6 +2049,8 @@ impl PatternElement {
 /// Resolved shape of a target.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TargetDefinition {
+	/// A nominal HIR leaf retaining its complete immutable source subtree.
+	Syntax,
 	/// A generated zero-field product.
 	Unit,
 	/// A generated product with ordered fields.
@@ -2416,24 +2186,12 @@ pub enum FieldValue {
 		/// Reachable dependent target.
 		target: TargetId,
 	},
-	/// Extract source spelling from a token role.
-	Text {
-		/// Stable generated source-role name.
-		role: String,
-		/// Exact generated Rust identifier for the role marker type.
-		role_rust_name: String,
-	},
 	/// Lower syntax nodes captured by the target's recognition pattern.
 	CapturedTarget {
 		/// Pattern-local capture identity.
 		capture: u32,
 		/// Reachable dependent target.
 		target: TargetId,
-	},
-	/// Extract source spelling from a token capture.
-	CapturedText {
-		/// Pattern-local capture identity.
-		capture: u32,
 	},
 }
 

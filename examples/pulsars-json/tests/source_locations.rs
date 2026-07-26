@@ -15,9 +15,10 @@ fn member_key_anchor(index: u32) -> SyntaxAnchor {
 #[test]
 fn generated_role_ids_and_rust_names_are_exact_and_canonical() {
 	assert_eq!(SyntaxRole::ArrayElements.id().get(), 0);
-	assert_eq!(SyntaxRole::MemberKey.id().get(), 1);
-	assert_eq!(SyntaxRole::MemberValue.id().get(), 2);
-	assert_eq!(SyntaxRole::ObjectMembers.id().get(), 3);
+	assert_eq!(SyntaxRole::KeyValue.id().get(), 1);
+	assert_eq!(SyntaxRole::MemberKey.id().get(), 2);
+	assert_eq!(SyntaxRole::MemberValue.id().get(), 3);
+	assert_eq!(SyntaxRole::ObjectMembers.id().get(), 4);
 
 	assert_eq!(<ast::Object as AstNode>::RUST_NAME, "Object");
 	assert_eq!(<roles::MemberValue as AstRole>::RUST_NAME, "MemberValue");
@@ -52,11 +53,8 @@ fn trivia_changes_ranges_without_changing_logical_anchors() {
 		.unwrap();
 	assert_eq!(compact_key.source(), &"compact");
 	assert_eq!(compact_key.range(), 1..4);
-	let formatted_key_start = formatted_source.find("\"a\"").unwrap();
-	assert_eq!(
-		formatted_key.range(),
-		formatted_key_start..formatted_key_start + 3
-	);
+	let formatted_key_end = formatted_source.find("\"a\"").unwrap() + 3;
+	assert_eq!(formatted_key.range(), 1..formatted_key_end);
 
 	let compact_second = compact
 		.resolve(SYNTAX_SCHEMA_FINGERPRINT, &second_member)
@@ -91,7 +89,8 @@ fn rebuilding_after_an_edit_does_not_mutate_the_older_snapshot() {
 		panic!("expected an object");
 	};
 	let member = object.members().next().expect("one member");
-	assert!(member.set_key(r#""longer""#));
+	let key_node = member.key().expect("the member has a key");
+	assert!(key_node.set_value(r#""longer""#));
 
 	let after = ast::source_locations(&root, "document");
 	let key = member_key_anchor(0);

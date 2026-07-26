@@ -4,9 +4,9 @@
 pub const HIR_NAME: &str = "json-fixture";
 /// Canonical fingerprint of the complete resolved HIR schema.
 pub const HIR_SCHEMA: ::pulsars_hir::SchemaFingerprint = ::pulsars_hir::SchemaFingerprint::new([
-    141u8, 188u8, 155u8, 203u8, 53u8, 119u8, 1u8, 235u8, 202u8, 133u8, 176u8, 107u8,
-    48u8, 19u8, 159u8, 160u8, 76u8, 62u8, 63u8, 221u8, 39u8, 88u8, 43u8, 223u8, 84u8,
-    193u8, 202u8, 209u8, 11u8, 198u8, 181u8, 129u8,
+    167u8, 124u8, 47u8, 32u8, 252u8, 135u8, 197u8, 135u8, 196u8, 53u8, 171u8, 180u8,
+    167u8, 88u8, 144u8, 197u8, 25u8, 213u8, 174u8, 5u8, 13u8, 153u8, 159u8, 43u8, 0u8,
+    243u8, 169u8, 52u8, 100u8, 203u8, 154u8, 201u8,
 ]);
 /// Root value type generated for this HIR.
 pub type HirRoot = Document;
@@ -16,12 +16,13 @@ pub type HirRoot = Document;
 pub enum HirTarget {
     Document = 0u32,
     ErrorDocument = 1u32,
-    Member = 2u32,
-    Object = 3u32,
-    ReservedArray = 4u32,
-    UnknownDocument = 5u32,
-    UnknownValue = 6u32,
-    Value = 7u32,
+    Key = 2u32,
+    Member = 3u32,
+    Object = 4u32,
+    ReservedArray = 5u32,
+    UnknownDocument = 6u32,
+    UnknownValue = 7u32,
+    Value = 8u32,
 }
 impl HirTarget {
     /// Erases this generated target for language-agnostic runtime artifacts.
@@ -35,6 +36,7 @@ impl HirTarget {
         match self {
             Self::Document => "document",
             Self::ErrorDocument => "error-document",
+            Self::Key => "key",
             Self::Member => "member",
             Self::Object => "object",
             Self::ReservedArray => "reserved-array",
@@ -152,9 +154,43 @@ impl ::pulsars_hir::SemanticValue for ErrorDocument {
         encoder.u64(0);
     }
 }
+#[derive(Clone, Debug)]
+pub struct Key {
+    syntax: ::pulsars_syntax::Syntax<
+        <syntax::Key as ::pulsars_syntax::AstNode>::Language,
+    >,
+}
+impl Key {
+    /// Returns the complete immutable source subtree retained by this leaf.
+    #[must_use]
+    pub const fn syntax(
+        &self,
+    ) -> &::pulsars_syntax::Syntax<
+        <syntax::Key as ::pulsars_syntax::AstNode>::Language,
+    > {
+        &self.syntax
+    }
+    #[must_use]
+    pub fn content_id(&self) -> ::pulsars_hir::ContentId {
+        <Self as ::pulsars_hir::SemanticValue>::content_id(self, HIR_SCHEMA)
+    }
+}
+impl ::std::cmp::PartialEq for Key {
+    fn eq(&self, other: &Self) -> bool {
+        ::pulsars_hir::syntax_semantic_eq(&self.syntax, &other.syntax)
+    }
+}
+impl ::std::cmp::Eq for Key {}
+impl ::pulsars_hir::SemanticValue for Key {
+    fn encode_semantic(&self, encoder: &mut ::pulsars_hir::SemanticEncoder) {
+        encoder.u8(3);
+        encoder.u32(HirTarget::Key as u32);
+        ::pulsars_hir::encode_syntax_semantic(&self.syntax, encoder);
+    }
+}
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Member {
-    key: ::pulsars_hir::Text,
+    key: Key,
     value: Value,
 }
 impl Member {
@@ -166,8 +202,8 @@ impl Member {
         configure(MemberBuilder::new()).complete()
     }
     #[must_use]
-    pub fn key(&self) -> &str {
-        self.key.as_str()
+    pub fn key(&self) -> &Key {
+        &self.key
     }
     #[must_use]
     pub fn value(&self) -> &Value {
@@ -196,14 +232,10 @@ impl MemberBuilder {
 }
 impl<ValueState> MemberBuilder<::pulsars_hir::Missing, ValueState> {
     #[must_use]
-    pub fn key<Value>(
+    pub fn key(
         self,
-        value: Value,
-    ) -> MemberBuilder<::pulsars_hir::Present<::pulsars_hir::Text>, ValueState>
-    where
-        Value: ::std::convert::Into<::pulsars_hir::Text>,
-    {
-        let value = value.into();
+        value: Key,
+    ) -> MemberBuilder<::pulsars_hir::Present<Key>, ValueState> {
         MemberBuilder {
             key: ::pulsars_hir::Present(value),
             value: self.value,
@@ -228,13 +260,13 @@ pub trait CompleteMemberBuilder {
 }
 impl<KeyState, ValueState> CompleteMemberBuilder for MemberBuilder<KeyState, ValueState>
 where
-    KeyState: ::pulsars_hir::RequiredField<::pulsars_hir::Text>,
+    KeyState: ::pulsars_hir::RequiredField<Key>,
     ValueState: ::pulsars_hir::RequiredField<Value>,
 {
     fn complete(self) -> Member {
         Member {
             key: <KeyState as ::pulsars_hir::RequiredField<
-                ::pulsars_hir::Text,
+                Key,
             >>::into_required(self.key),
             value: <ValueState as ::pulsars_hir::RequiredField<
                 Value,
@@ -549,6 +581,17 @@ impl LoweringFailure {
             },
         }
     }
+    fn stale_syntax(
+        target: ::pulsars_hir::HirTargetId,
+        anchor: ::pulsars_syntax::SyntaxAnchor,
+    ) -> Self {
+        Self {
+            target,
+            path: ::std::vec::Vec::new(),
+            anchor,
+            kind: ::pulsars_hir::DiagnosticKind::StaleSyntax,
+        }
+    }
     fn prefix(mut self, step: ::pulsars_hir::HirStep) -> Self {
         self.path.insert(0, step);
         self
@@ -687,6 +730,28 @@ fn __pulsars_lower_error_document(
     let _ = (source, anchor, diagnostics);
     ::pulsars_hir::Lowered::new(ErrorDocument::new(), origins)
 }
+fn __pulsars_lower_key(
+    source: &syntax::Key,
+    anchor: ::pulsars_syntax::SyntaxAnchor,
+    origin: ::pulsars_hir::Origin,
+    diagnostics: &mut ::std::vec::Vec<::pulsars_hir::Diagnostic>,
+) -> ::std::result::Result<::pulsars_hir::Lowered<Key>, LoweringFailure> {
+    let ::std::option::Option::Some(syntax) = <syntax::Key as ::pulsars_syntax::AstNode>::syntax(
+        source,
+    ) else {
+        return ::std::result::Result::Err(
+            LoweringFailure::stale_syntax(HirTarget::Key.id(), anchor.clone()),
+        );
+    };
+    let origins = ::pulsars_hir::Origins::new(
+            HIR_SCHEMA,
+            syntax::SYNTAX_SCHEMA_FINGERPRINT,
+            origin,
+        )
+        .expect("generated lowering root origin is schema compatible");
+    let _ = diagnostics;
+    ::std::result::Result::Ok(::pulsars_hir::Lowered::new(Key { syntax }, origins))
+}
 fn __pulsars_lower_member(
     source: &syntax::Member,
     anchor: ::pulsars_syntax::SyntaxAnchor,
@@ -714,18 +779,32 @@ fn __pulsars_lower_member(
                 <syntax::roles::MemberKey as ::pulsars_syntax::AstRole>::ID,
                 __pulsars_index,
             );
-        let __pulsars_origins = ::pulsars_hir::Origins::new(
-                HIR_SCHEMA,
-                syntax::SYNTAX_SCHEMA_FINGERPRINT,
-                ::pulsars_hir::Origin::direct(__pulsars_anchor_0),
-            )
-            .expect("generated text origin is schema compatible");
+        let __pulsars_lowered_0 = match __pulsars_lower_key(
+            &__pulsars_selected_0,
+            __pulsars_anchor_0.clone(),
+            ::pulsars_hir::Origin::direct(__pulsars_anchor_0.clone()),
+            diagnostics,
+        ) {
+            ::std::result::Result::Ok(lowered) => lowered,
+            ::std::result::Result::Err(__pulsars_failure) => {
+                return ::std::result::Result::Err(
+                    __pulsars_failure
+                        .prefix(
+                            ::pulsars_hir::HirStep::new(
+                                HirField::MemberKey.id(),
+                                __pulsars_index,
+                            ),
+                        ),
+                );
+            }
+        };
+        let (__pulsars_value, __pulsars_origins) = __pulsars_lowered_0.into_parts();
         children
             .push((
                 ::pulsars_hir::HirStep::new(HirField::MemberKey.id(), __pulsars_index),
                 __pulsars_origins,
             ));
-        ::pulsars_hir::Text::from(__pulsars_selected_0)
+        __pulsars_value
     };
     let __pulsars_selection_1 = <syntax::Member as ::pulsars_syntax::RoleSource<
         syntax::roles::MemberValue,

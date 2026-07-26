@@ -1,0 +1,15 @@
+error[E0308]: mismatched types
+ --> tests/ui/lowering_roles/fail/role_selection_as_syntax.rs:6:10
+  |
+6 |         syntax(member.key())
+  |         ------ ^^^^^^^^^^^^ expected `Input<_>`, found `Nodes<Key, One>`
+  |         |
+  |         arguments to this function are incorrect
+  |
+  = note: expected struct `Input<_>`
+             found struct `Nodes<pulsars_json::ast::Key, pulsars_hir_builder::One>`
+note: function defined here
+ --> $WORKSPACE/crates/pulsars-hir-builder/src/lib.rs
+  |
+  | pub const fn syntax<T: AstNode>(_input: Input<T>) -> Syntax<T> {
+  |              ^^^^^^

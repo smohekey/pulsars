@@ -19,3 +19,6 @@ scoped-tls-hkt = "0.1.5"
 sha2 = "0.10.9"
 syn = { version = "2.0.117", features = ["full", "parsing"] }
 thiserror = "2.0.18"
+
+[dev-dependencies]
+regex-automata = "0.4.14"
