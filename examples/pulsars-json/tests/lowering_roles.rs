@@ -1,19 +1,34 @@
 use pulsars_hir_builder::{
-	category, lowering, named, unit, Cardinality, FieldValue, Input, Lowering, LoweringPlan,
-	TargetDefinition,
+	capture, category, exact, lowering, named, unit, AstNode, Cardinality, FieldValue, Input,
+	Lowering, LoweringPlan, PatternElement, SequenceItem, TargetDefinition,
 };
-use pulsars_json::ast::{self, MemberRoles, ObjectRoles, Value};
+use pulsars_json::ast::{self, ArrayRoles, MemberRoles, ObjectRoles, Value};
 
 fn document() -> Lowering {
-	lowering("document", |_object: Input<ast::Object>| {
-		category((object(),))
-			.otherwise(error_document())
+	lowering("document", |_value: Input<ast::Value>| {
+		category((reserved_array(), object()))
+			.otherwise(unknown_document())
 			.recover_with(error_document())
 	})
 }
 
 fn error_document() -> Lowering {
-	lowering("error-document", |_object: Input<ast::Object>| unit())
+	lowering("error-document", |_value: Input<ast::Value>| unit())
+}
+
+fn unknown_document() -> Lowering {
+	lowering("unknown-document", |_value: Input<ast::Value>| unit())
+}
+
+fn reserved_array() -> Lowering {
+	lowering("reserved-array", |array: Input<ast::Array>| {
+		array.elements().match_sequence(
+			(exact("null").commit(), capture::<ast::Object>()),
+			|(captured_object,)| {
+				named("object", captured_object.lower_with(object())).propagate_failure()
+			},
+		)
+	})
 }
 
 fn object() -> Lowering {
@@ -58,13 +73,49 @@ fn generated_roles_project_runtime_nodes_and_symbolic_inputs() {
 			.collect::<Vec<_>>(),
 		[
 			"document",
+			"reserved-array",
 			"object",
+			"unknown-document",
 			"error-document",
 			"member",
 			"value",
 			"unknown-value",
 		]
 	);
+
+	let (_, reserved) = hir.target("reserved-array").unwrap();
+	let recognition = reserved
+		.recognition
+		.as_ref()
+		.expect("reserved array should have structural recognition");
+	assert_eq!(recognition.role, "elements");
+	let SequenceItem::Node { source_type, .. } = recognition.item else {
+		panic!("array elements should be syntax nodes");
+	};
+	assert_eq!(source_type, ast::Value::AST_TYPE);
+	let [PatternElement::Exact {
+		spelling,
+		commit: true,
+	}, PatternElement::NodeCapture {
+		capture: 0,
+		source_type,
+		cardinality: Cardinality::One,
+		commit: false,
+		..
+	}] = &recognition.elements[..]
+	else {
+		panic!("unexpected reserved-array recognition pattern");
+	};
+	assert_eq!(spelling, "null");
+	assert_eq!(*source_type, ast::Object::AST_TYPE);
+	let TargetDefinition::Product(product) = &reserved.definition else {
+		panic!("reserved array should be a product");
+	};
+	assert!(matches!(
+		product.fields[0].value,
+		FieldValue::CapturedTarget { capture: 0, target }
+			if hir.targets()[target.0].name == "object"
+	));
 
 	let (_, object) = hir.target("object").unwrap();
 	assert_eq!(object.input_rust_name, "Object");

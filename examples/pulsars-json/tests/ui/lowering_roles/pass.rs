@@ -1,9 +1,15 @@
-use pulsars_hir_builder::{Input, Many, Nodes, One, Tokens};
-use pulsars_json::ast::{self, MemberRoles, ObjectRoles};
+use pulsars_hir_builder::{
+	capture, exact, named, Input, Lowering, Many, Nodes, One, Tokens,
+};
+use pulsars_json::ast::{self, ArrayRoles, MemberRoles, ObjectRoles};
 
 fn expect_members(_: Nodes<ast::Member, Many>) {}
 fn expect_value_category(_: Nodes<ast::Value, One>) {}
 fn expect_key_token(_: Tokens<One>) {}
+
+fn object() -> Lowering {
+	unreachable!()
+}
 
 fn projections(object: Input<ast::Object>, member: Input<ast::Member>) {
 	expect_members(object.members());
@@ -11,6 +17,14 @@ fn projections(object: Input<ast::Object>, member: Input<ast::Member>) {
 	expect_key_token(member.key());
 }
 
+fn recognition(array: Input<ast::Array>) {
+	let _ = array.elements().match_sequence(
+		(exact("null").commit(), capture::<ast::Object>()),
+		|(object_capture,)| named("object", object_capture.lower_with(object())),
+	);
+}
+
 fn main() {
 	let _ = projections;
+	let _ = recognition;
 }

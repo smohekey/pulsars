@@ -15,8 +15,8 @@ use std::{
 
 use impl_trait_for_tuples::impl_for_tuples;
 pub use pulsars_syntax::{
-	AstNode, AstRole, AstTypeId, Cardinality, CardinalityMarker, Many, NodeRoleTarget, One, Optional,
-	RoleSource, RoleTarget, TokenRoleTarget,
+	AstCastFrom, AstNode, AstRole, AstTypeId, Cardinality, CardinalityMarker, Many, NodeRoleTarget,
+	One, Optional, RoleSource, RoleTarget, TokenRoleTarget,
 };
 use scoped_tls_hkt::scoped_thread_local;
 use thiserror::Error;
@@ -269,6 +269,36 @@ impl<T: AstNode, C: CardinalityMarker> Nodes<T, C> {
 	}
 }
 
+impl<T: AstNode> Nodes<T, Many> {
+	/// Structurally matches this complete repeated role and builds a target body
+	/// from its typed symbolic captures.
+	pub fn match_sequence<Pattern, Body>(
+		self,
+		pattern: Pattern,
+		build: impl FnOnce(Pattern::Captures) -> Body,
+	) -> Recognized<Body>
+	where
+		Pattern: SequencePattern<NodeSequenceItems<T>>,
+		Body: IntoLoweringBody,
+	{
+		let scope = Rc::new(());
+		let (elements, captures) = pattern.into_sequence(Rc::clone(&scope));
+		Recognized {
+			recognition: RecognitionExpression {
+				scope,
+				role: self.role,
+				role_rust_name: self.role_rust_name,
+				item: SequenceItemExpression::Node {
+					source_type: T::AST_TYPE,
+					source_rust_name: T::RUST_NAME,
+				},
+				elements,
+			},
+			body: build(captures),
+		}
+	}
+}
+
 /// A symbolic selection of source tokens from a generated source role.
 pub struct Tokens<C: CardinalityMarker> {
 	role: String,
@@ -288,6 +318,655 @@ impl<C: CardinalityMarker> Tokens<C> {
 	}
 }
 
+impl Tokens<Many> {
+	/// Structurally matches this complete repeated token role and builds a
+	/// target body from its typed symbolic captures.
+	pub fn match_sequence<Pattern, Body>(
+		self,
+		pattern: Pattern,
+		build: impl FnOnce(Pattern::Captures) -> Body,
+	) -> Recognized<Body>
+	where
+		Pattern: SequencePattern<TokenSequenceItems>,
+		Body: IntoLoweringBody,
+	{
+		let scope = Rc::new(());
+		let (elements, captures) = pattern.into_sequence(Rc::clone(&scope));
+		Recognized {
+			recognition: RecognitionExpression {
+				scope,
+				role: self.role,
+				role_rust_name: self.role_rust_name,
+				item: SequenceItemExpression::Token,
+				elements,
+			},
+			body: build(captures),
+		}
+	}
+}
+
+/// Matches one sequence item by its sole significant token spelling.
+pub fn exact(spelling: impl Into<String>) -> Exact {
+	Exact {
+		spelling: spelling.into(),
+	}
+}
+
+/// Captures one sequence node narrowed to `T`.
+pub const fn capture<T: AstNode>() -> Capture<T> {
+	Capture {
+		_marker: PhantomData,
+	}
+}
+
+/// Captures the remainder of a node sequence, narrowing every item to `T`.
+pub const fn capture_many<T: AstNode>() -> CaptureMany<T> {
+	CaptureMany {
+		_marker: PhantomData,
+	}
+}
+
+/// Captures one token from a repeated token role.
+pub const fn capture_token() -> CaptureToken {
+	CaptureToken
+}
+
+/// Captures the remainder of a repeated token role.
+pub const fn capture_tokens() -> CaptureTokens {
+	CaptureTokens
+}
+
+/// A non-capturing exact-spelling sequence element.
+#[must_use]
+pub struct Exact {
+	spelling: String,
+}
+
+impl Exact {
+	/// Commits the target after this exact element matches.
+	pub fn commit(self) -> Committed<Self> {
+		Committed(self)
+	}
+}
+
+/// A typed singular node capture.
+#[must_use]
+pub struct Capture<T: AstNode> {
+	_marker: PhantomData<fn() -> T>,
+}
+
+impl<T: AstNode> Capture<T> {
+	/// Commits the target after this typed capture matches.
+	pub const fn commit(self) -> Committed<Self> {
+		Committed(self)
+	}
+}
+
+/// A typed capture of the remaining sequence nodes.
+#[must_use]
+pub struct CaptureMany<T: AstNode> {
+	_marker: PhantomData<fn() -> T>,
+}
+
+impl<T: AstNode> CaptureMany<T> {
+	/// Commits the target after this remaining-node capture matches.
+	pub const fn commit(self) -> Committed<Self> {
+		Committed(self)
+	}
+}
+
+/// A singular token capture pattern.
+#[must_use]
+pub struct CaptureToken;
+
+impl CaptureToken {
+	/// Commits the target after this token capture matches.
+	pub const fn commit(self) -> Committed<Self> {
+		Committed(self)
+	}
+}
+
+/// A capture of all remaining tokens.
+#[must_use]
+pub struct CaptureTokens;
+
+impl CaptureTokens {
+	/// Commits the target after this remaining-token capture matches.
+	pub const fn commit(self) -> Committed<Self> {
+		Committed(self)
+	}
+}
+
+/// A sequence element whose successful match commits the target.
+#[must_use]
+pub struct Committed<Pattern>(Pattern);
+
+/// A typed symbolic node capture passed to a match callback.
+pub struct CapturedNodes<T: AstNode, C: CardinalityMarker> {
+	scope: Rc<()>,
+	capture: u32,
+	_marker: PhantomData<fn() -> (T, C)>,
+}
+
+impl<T: AstNode, C: CardinalityMarker> CapturedNodes<T, C> {
+	/// Lowers every captured node through `target`.
+	#[must_use]
+	pub fn lower_with(self, target: Lowering) -> Value {
+		Value(ValueKind::CapturedTarget {
+			scope: self.scope,
+			capture: self.capture,
+			source_type: T::AST_TYPE,
+			target: target.reference(),
+			cardinality: C::CARDINALITY,
+		})
+	}
+}
+
+/// A typed symbolic token capture passed to a match callback.
+pub struct CapturedTokens<C: CardinalityMarker> {
+	scope: Rc<()>,
+	capture: u32,
+	_marker: PhantomData<fn() -> C>,
+}
+
+impl<C: CardinalityMarker> CapturedTokens<C> {
+	/// Extracts captured source spelling as generated HIR text.
+	#[must_use]
+	pub fn text(self) -> Value {
+		Value(ValueKind::CapturedText {
+			scope: self.scope,
+			capture: self.capture,
+			cardinality: C::CARDINALITY,
+		})
+	}
+}
+
+/// Node-sequence item marker used by the typed pattern protocol.
+#[doc(hidden)]
+pub struct NodeSequenceItems<T: AstNode>(PhantomData<fn() -> T>);
+
+/// Token-sequence item marker used by the typed pattern protocol.
+#[doc(hidden)]
+pub struct TokenSequenceItems;
+
+/// Converts a tuple of structural pattern elements into a resolved sequence
+/// plus only its explicit typed captures.
+#[doc(hidden)]
+#[allow(private_bounds)]
+pub trait SequencePattern<Item>: pattern_sealed::Pattern<Item> {
+	/// Flat tuple passed to the plan-building callback.
+	type Captures;
+
+	/// Resolves the authored pattern and constructs symbolic captures.
+	fn into_sequence(self, scope: Rc<()>) -> (Vec<PatternElementExpression>, Self::Captures);
+}
+
+mod pattern_sealed {
+	pub trait Element<Item> {}
+	pub trait Pattern<Item> {}
+}
+
+#[doc(hidden)]
+#[allow(private_bounds)]
+pub trait SequenceElement<Item>: pattern_sealed::Element<Item> {
+	type Captures: CaptureList;
+
+	fn into_element(
+		self,
+		scope: &Rc<()>,
+		next_capture: &mut u32,
+	) -> (PatternElementExpression, Self::Captures);
+}
+
+impl<Item> pattern_sealed::Element<Item> for Exact {}
+
+impl<Item> SequenceElement<Item> for Exact {
+	type Captures = CaptureNil;
+
+	fn into_element(
+		self,
+		_scope: &Rc<()>,
+		_next_capture: &mut u32,
+	) -> (PatternElementExpression, Self::Captures) {
+		(
+			PatternElementExpression::Exact {
+				spelling: self.spelling,
+				commit: false,
+			},
+			CaptureNil,
+		)
+	}
+}
+
+impl<Source, Target> pattern_sealed::Element<NodeSequenceItems<Source>> for Capture<Target>
+where
+	Source: AstNode,
+	Target: AstCastFrom<Source>,
+{
+}
+
+impl<Source, Target> SequenceElement<NodeSequenceItems<Source>> for Capture<Target>
+where
+	Source: AstNode,
+	Target: AstCastFrom<Source>,
+{
+	type Captures = CaptureCons<CapturedNodes<Target, One>, CaptureNil>;
+
+	fn into_element(
+		self,
+		scope: &Rc<()>,
+		next_capture: &mut u32,
+	) -> (PatternElementExpression, Self::Captures) {
+		let capture = allocate_capture(next_capture);
+		(
+			PatternElementExpression::NodeCapture {
+				capture,
+				source_type: Target::AST_TYPE,
+				source_rust_name: Target::RUST_NAME,
+				cardinality: Cardinality::One,
+				commit: false,
+			},
+			CaptureCons(
+				CapturedNodes {
+					scope: Rc::clone(scope),
+					capture,
+					_marker: PhantomData,
+				},
+				CaptureNil,
+			),
+		)
+	}
+}
+
+impl<Source, Target> pattern_sealed::Element<NodeSequenceItems<Source>> for CaptureMany<Target>
+where
+	Source: AstNode,
+	Target: AstCastFrom<Source>,
+{
+}
+
+impl<Source, Target> SequenceElement<NodeSequenceItems<Source>> for CaptureMany<Target>
+where
+	Source: AstNode,
+	Target: AstCastFrom<Source>,
+{
+	type Captures = CaptureCons<CapturedNodes<Target, Many>, CaptureNil>;
+
+	fn into_element(
+		self,
+		scope: &Rc<()>,
+		next_capture: &mut u32,
+	) -> (PatternElementExpression, Self::Captures) {
+		let capture = allocate_capture(next_capture);
+		(
+			PatternElementExpression::NodeCapture {
+				capture,
+				source_type: Target::AST_TYPE,
+				source_rust_name: Target::RUST_NAME,
+				cardinality: Cardinality::Many,
+				commit: false,
+			},
+			CaptureCons(
+				CapturedNodes {
+					scope: Rc::clone(scope),
+					capture,
+					_marker: PhantomData,
+				},
+				CaptureNil,
+			),
+		)
+	}
+}
+
+impl pattern_sealed::Element<TokenSequenceItems> for CaptureToken {}
+
+impl SequenceElement<TokenSequenceItems> for CaptureToken {
+	type Captures = CaptureCons<CapturedTokens<One>, CaptureNil>;
+
+	fn into_element(
+		self,
+		scope: &Rc<()>,
+		next_capture: &mut u32,
+	) -> (PatternElementExpression, Self::Captures) {
+		let capture = allocate_capture(next_capture);
+		(
+			PatternElementExpression::TokenCapture {
+				capture,
+				cardinality: Cardinality::One,
+				commit: false,
+			},
+			CaptureCons(
+				CapturedTokens {
+					scope: Rc::clone(scope),
+					capture,
+					_marker: PhantomData,
+				},
+				CaptureNil,
+			),
+		)
+	}
+}
+
+impl pattern_sealed::Element<TokenSequenceItems> for CaptureTokens {}
+
+impl SequenceElement<TokenSequenceItems> for CaptureTokens {
+	type Captures = CaptureCons<CapturedTokens<Many>, CaptureNil>;
+
+	fn into_element(
+		self,
+		scope: &Rc<()>,
+		next_capture: &mut u32,
+	) -> (PatternElementExpression, Self::Captures) {
+		let capture = allocate_capture(next_capture);
+		(
+			PatternElementExpression::TokenCapture {
+				capture,
+				cardinality: Cardinality::Many,
+				commit: false,
+			},
+			CaptureCons(
+				CapturedTokens {
+					scope: Rc::clone(scope),
+					capture,
+					_marker: PhantomData,
+				},
+				CaptureNil,
+			),
+		)
+	}
+}
+
+impl<Item, Pattern> pattern_sealed::Element<Item> for Committed<Pattern> where
+	Pattern: SequenceElement<Item>
+{
+}
+
+impl<Item, Pattern> SequenceElement<Item> for Committed<Pattern>
+where
+	Pattern: SequenceElement<Item>,
+{
+	type Captures = Pattern::Captures;
+
+	fn into_element(
+		self,
+		scope: &Rc<()>,
+		next_capture: &mut u32,
+	) -> (PatternElementExpression, Self::Captures) {
+		let (mut element, captures) = self.0.into_element(scope, next_capture);
+		element.set_commit();
+		(element, captures)
+	}
+}
+
+fn allocate_capture(next_capture: &mut u32) -> u32 {
+	let capture = *next_capture;
+	*next_capture = next_capture
+		.checked_add(1)
+		.expect("a lowering pattern cannot contain more than u32::MAX captures");
+	capture
+}
+
+#[doc(hidden)]
+pub trait CaptureList {}
+
+#[doc(hidden)]
+pub struct CaptureNil;
+#[doc(hidden)]
+pub struct CaptureCons<Head, Tail>(pub Head, pub Tail);
+
+impl CaptureList for CaptureNil {}
+impl<Head, Tail: CaptureList> CaptureList for CaptureCons<Head, Tail> {}
+
+#[doc(hidden)]
+pub trait ConcatCaptures<Tail: CaptureList>: CaptureList {
+	type Output: CaptureList;
+
+	fn concat(self, tail: Tail) -> Self::Output;
+}
+
+impl<Tail: CaptureList> ConcatCaptures<Tail> for CaptureNil {
+	type Output = Tail;
+
+	fn concat(self, tail: Tail) -> Self::Output {
+		tail
+	}
+}
+
+impl<Head, Rest, Tail> ConcatCaptures<Tail> for CaptureCons<Head, Rest>
+where
+	Rest: ConcatCaptures<Tail>,
+	Tail: CaptureList,
+{
+	type Output = CaptureCons<Head, Rest::Output>;
+
+	fn concat(self, tail: Tail) -> Self::Output {
+		CaptureCons(self.0, self.1.concat(tail))
+	}
+}
+
+#[doc(hidden)]
+pub struct PatternNil;
+#[doc(hidden)]
+pub struct PatternCons<Head, Tail>(pub Head, pub Tail);
+
+#[doc(hidden)]
+pub trait BuildPattern<Item> {
+	type Captures: CaptureList;
+
+	fn build(
+		self,
+		scope: &Rc<()>,
+		next_capture: &mut u32,
+		elements: &mut Vec<PatternElementExpression>,
+	) -> Self::Captures;
+}
+
+impl<Item> BuildPattern<Item> for PatternNil {
+	type Captures = CaptureNil;
+
+	fn build(
+		self,
+		_scope: &Rc<()>,
+		_next_capture: &mut u32,
+		_elements: &mut Vec<PatternElementExpression>,
+	) -> Self::Captures {
+		CaptureNil
+	}
+}
+
+impl<Item, Head, Tail> BuildPattern<Item> for PatternCons<Head, Tail>
+where
+	Head: SequenceElement<Item>,
+	Tail: BuildPattern<Item>,
+	Head::Captures: ConcatCaptures<Tail::Captures>,
+{
+	type Captures = <Head::Captures as ConcatCaptures<Tail::Captures>>::Output;
+
+	fn build(
+		self,
+		scope: &Rc<()>,
+		next_capture: &mut u32,
+		elements: &mut Vec<PatternElementExpression>,
+	) -> Self::Captures {
+		let (element, head) = self.0.into_element(scope, next_capture);
+		elements.push(element);
+		let tail = self.1.build(scope, next_capture, elements);
+		head.concat(tail)
+	}
+}
+
+#[doc(hidden)]
+pub trait IntoCaptureTuple {
+	type Tuple;
+
+	fn into_tuple(self) -> Self::Tuple;
+}
+
+impl IntoCaptureTuple for CaptureNil {
+	type Tuple = ();
+
+	fn into_tuple(self) -> Self::Tuple {}
+}
+
+macro_rules! impl_capture_tuple {
+	($($capture:ident),+) => {
+		impl<$($capture),+> IntoCaptureTuple for capture_list_type!($($capture),+) {
+			type Tuple = ($($capture,)+);
+
+			#[allow(non_snake_case)]
+			fn into_tuple(self) -> Self::Tuple {
+				let capture_list_pattern!($($capture),+) = self;
+				($($capture,)+)
+			}
+		}
+	};
+}
+
+macro_rules! capture_list_type {
+	($head:ident) => {
+		CaptureCons<$head, CaptureNil>
+	};
+	($head:ident, $($tail:ident),+) => {
+		CaptureCons<$head, capture_list_type!($($tail),+)>
+	};
+}
+
+macro_rules! capture_list_pattern {
+	($head:ident) => {
+		CaptureCons($head, CaptureNil)
+	};
+	($head:ident, $($tail:ident),+) => {
+		CaptureCons($head, capture_list_pattern!($($tail),+))
+	};
+}
+
+impl_capture_tuple!(A);
+impl_capture_tuple!(A, B);
+impl_capture_tuple!(A, B, C);
+impl_capture_tuple!(A, B, C, D);
+impl_capture_tuple!(A, B, C, D, E);
+impl_capture_tuple!(A, B, C, D, E, F);
+impl_capture_tuple!(A, B, C, D, E, F, G);
+impl_capture_tuple!(A, B, C, D, E, F, G, H);
+
+macro_rules! pattern_list_type {
+	($head:ident) => {
+		PatternCons<$head, PatternNil>
+	};
+	($head:ident, $($tail:ident),+) => {
+		PatternCons<$head, pattern_list_type!($($tail),+)>
+	};
+}
+
+macro_rules! pattern_list_value {
+	($head:ident) => {
+		PatternCons($head, PatternNil)
+	};
+	($head:ident, $($tail:ident),+) => {
+		PatternCons($head, pattern_list_value!($($tail),+))
+	};
+}
+
+macro_rules! impl_sequence_pattern {
+	($($pattern:ident),+) => {
+		impl<Item, $($pattern),+> pattern_sealed::Pattern<Item> for ($($pattern,)+)
+		where
+			pattern_list_type!($($pattern),+): BuildPattern<Item>,
+			<pattern_list_type!($($pattern),+) as BuildPattern<Item>>::Captures:
+				IntoCaptureTuple,
+		{
+		}
+
+		impl<Item, $($pattern),+> SequencePattern<Item> for ($($pattern,)+)
+		where
+			pattern_list_type!($($pattern),+): BuildPattern<Item>,
+			<pattern_list_type!($($pattern),+) as BuildPattern<Item>>::Captures:
+				IntoCaptureTuple,
+		{
+			type Captures =
+				<<pattern_list_type!($($pattern),+) as BuildPattern<Item>>::Captures
+					as IntoCaptureTuple>::Tuple;
+
+			#[allow(non_snake_case)]
+			fn into_sequence(
+				self,
+				scope: Rc<()>,
+			) -> (Vec<PatternElementExpression>, Self::Captures) {
+				let ($($pattern,)+) = self;
+				let patterns = pattern_list_value!($($pattern),+);
+				let mut next_capture = 0;
+				let mut elements = Vec::new();
+				let captures = patterns
+					.build(&scope, &mut next_capture, &mut elements)
+					.into_tuple();
+				(elements, captures)
+			}
+		}
+	};
+}
+
+impl_sequence_pattern!(A);
+impl_sequence_pattern!(A, B);
+impl_sequence_pattern!(A, B, C);
+impl_sequence_pattern!(A, B, C, D);
+impl_sequence_pattern!(A, B, C, D, E);
+impl_sequence_pattern!(A, B, C, D, E, F);
+impl_sequence_pattern!(A, B, C, D, E, F, G);
+impl_sequence_pattern!(A, B, C, D, E, F, G, H);
+
+/// A target body guarded by structural source recognition.
+#[must_use]
+pub struct Recognized<Body> {
+	recognition: RecognitionExpression,
+	body: Body,
+}
+
+struct RecognitionExpression {
+	scope: Rc<()>,
+	role: String,
+	role_rust_name: &'static str,
+	item: SequenceItemExpression,
+	elements: Vec<PatternElementExpression>,
+}
+
+enum SequenceItemExpression {
+	Node {
+		source_type: AstTypeId,
+		source_rust_name: &'static str,
+	},
+	Token,
+}
+
+#[doc(hidden)]
+pub enum PatternElementExpression {
+	Exact {
+		spelling: String,
+		commit: bool,
+	},
+	NodeCapture {
+		capture: u32,
+		source_type: AstTypeId,
+		source_rust_name: &'static str,
+		cardinality: Cardinality,
+		commit: bool,
+	},
+	TokenCapture {
+		capture: u32,
+		cardinality: Cardinality,
+		commit: bool,
+	},
+}
+
+impl PatternElementExpression {
+	fn set_commit(&mut self) {
+		match self {
+			Self::Exact { commit, .. }
+			| Self::NodeCapture { commit, .. }
+			| Self::TokenCapture { commit, .. } => *commit = true,
+		}
+	}
+}
+
 /// An opaque field construction produced by a typed source selection.
 pub struct Value(ValueKind);
 
@@ -302,6 +981,18 @@ enum ValueKind {
 	Text {
 		role: String,
 		role_rust_name: &'static str,
+		cardinality: Cardinality,
+	},
+	CapturedTarget {
+		scope: Rc<()>,
+		capture: u32,
+		source_type: AstTypeId,
+		target: LoweringRef,
+		cardinality: Cardinality,
+	},
+	CapturedText {
+		scope: Rc<()>,
+		capture: u32,
 		cardinality: Cardinality,
 	},
 }
@@ -454,12 +1145,25 @@ impl IntoLoweringBody for Unit {
 	}
 }
 
+impl<Body> IntoLoweringBody for Recognized<Body>
+where
+	Body: IntoLoweringBody,
+{
+	fn into_lowering_body(self) -> LoweringBody {
+		LoweringBody(BodyKind::Recognized {
+			recognition: self.recognition,
+			body: Box::new(self.body.into_lowering_body().0),
+		})
+	}
+}
+
 mod private {
 	pub trait Sealed {}
 
 	impl Sealed for super::Fields {}
 	impl Sealed for super::Category {}
 	impl Sealed for super::Unit {}
+	impl<Body: super::IntoLoweringBody> Sealed for super::Recognized<Body> {}
 }
 
 /// Opaque lowering body used by the sealed [`IntoLoweringBody`] protocol.
@@ -476,6 +1180,10 @@ enum BodyKind {
 		members: Vec<LoweringRef>,
 		no_match: PolicySlot<NoMatchExpression>,
 		failure: PolicySlot<FailureExpression>,
+	},
+	Recognized {
+		recognition: RecognitionExpression,
+		body: Box<BodyKind>,
 	},
 }
 
@@ -611,8 +1319,10 @@ impl BodyKind {
 			Self::Product { fields, .. } => fields
 				.iter()
 				.filter_map(|field| match &field.value.0 {
-					ValueKind::Target { target, .. } => Some(target.clone()),
-					ValueKind::Text { .. } => None,
+					ValueKind::Target { target, .. } | ValueKind::CapturedTarget { target, .. } => {
+						Some(target.clone())
+					}
+					ValueKind::Text { .. } | ValueKind::CapturedText { .. } => None,
 				})
 				.collect(),
 			Self::Category {
@@ -629,6 +1339,7 @@ impl BodyKind {
 				}
 				references
 			}
+			Self::Recognized { body, .. } => body.references(),
 		}
 	}
 }
@@ -645,6 +1356,14 @@ fn resolve_target(
 	let body = body.as_ref().ok_or_else(|| HirError::UnboundTarget {
 		target: target.name().to_owned(),
 	})?;
+
+	let (recognition_expression, body) = match body {
+		BodyKind::Recognized { recognition, body } => (Some(recognition), body.as_ref()),
+		_ => (None, body),
+	};
+	let recognition = recognition_expression
+		.map(|expression| resolve_recognition(target, expression))
+		.transpose()?;
 
 	let definition = match body {
 		BodyKind::Unit => TargetDefinition::Unit,
@@ -706,6 +1425,71 @@ fn resolve_target(
 							role_rust_name: (*role_rust_name).to_owned(),
 						},
 					),
+					ValueKind::CapturedTarget {
+						scope,
+						capture,
+						source_type,
+						target: field_target,
+						cardinality,
+					} => {
+						let recognition =
+							recognition
+								.as_ref()
+								.ok_or_else(|| HirError::CaptureOutsideRecognition {
+									target: target.name().to_owned(),
+									field: field.name.clone(),
+									capture: *capture,
+								})?;
+						let recognition_expression =
+							recognition_expression.expect("resolved recognition has an expression");
+						CaptureValidation {
+							target,
+							field: &field.name,
+							recognition,
+							expected_scope: &recognition_expression.scope,
+						}
+						.node(scope, *capture, *source_type, *cardinality)?;
+						let field_target = field_target.upgrade()?;
+						if *source_type != field_target.input_type() {
+							return Err(HirError::IncompatibleFieldInput {
+								target: target.name().to_owned(),
+								field: field.name.clone(),
+								role_type: *source_type,
+								lowering_type: field_target.input_type(),
+							});
+						}
+						(
+							*cardinality,
+							FieldValue::CapturedTarget {
+								capture: *capture,
+								target: ids[&pointer_key(&field_target)],
+							},
+						)
+					}
+					ValueKind::CapturedText {
+						scope,
+						capture,
+						cardinality,
+					} => {
+						let recognition =
+							recognition
+								.as_ref()
+								.ok_or_else(|| HirError::CaptureOutsideRecognition {
+									target: target.name().to_owned(),
+									field: field.name.clone(),
+									capture: *capture,
+								})?;
+						let recognition_expression =
+							recognition_expression.expect("resolved recognition has an expression");
+						CaptureValidation {
+							target,
+							field: &field.name,
+							recognition,
+							expected_scope: &recognition_expression.scope,
+						}
+						.token(scope, *capture, *cardinality)?;
+						(*cardinality, FieldValue::CapturedText { capture: *capture })
+					}
 				};
 
 				resolved.push(Field {
@@ -748,14 +1532,159 @@ fn resolve_target(
 				failure,
 			})
 		}
+		BodyKind::Recognized { .. } => {
+			return Err(HirError::NestedRecognition {
+				target: target.name().to_owned(),
+			});
+		}
 	};
 
 	Ok(Target {
 		name: target.name().to_owned(),
 		input_type: target.input_type(),
 		input_rust_name: target.0.input_rust_name.to_owned(),
+		recognition,
 		definition,
 	})
+}
+
+fn resolve_recognition(
+	target: &Lowering,
+	expression: &RecognitionExpression,
+) -> Result<Recognition, HirError> {
+	let item = match expression.item {
+		SequenceItemExpression::Node {
+			source_type,
+			source_rust_name,
+		} => SequenceItem::Node {
+			source_type,
+			source_rust_name: source_rust_name.to_owned(),
+		},
+		SequenceItemExpression::Token => SequenceItem::Token,
+	};
+	let mut elements = Vec::with_capacity(expression.elements.len());
+	for (index, element) in expression.elements.iter().enumerate() {
+		let resolved = match element {
+			PatternElementExpression::Exact { spelling, commit } => PatternElement::Exact {
+				spelling: spelling.clone(),
+				commit: *commit,
+			},
+			PatternElementExpression::NodeCapture {
+				capture,
+				source_type,
+				source_rust_name,
+				cardinality,
+				commit,
+			} => {
+				if *cardinality == Cardinality::Many && index + 1 != expression.elements.len() {
+					return Err(HirError::NonTerminalManyCapture {
+						target: target.name().to_owned(),
+						pattern_index: u32::try_from(index)
+							.expect("pattern length was already bounded by u32 capture IDs"),
+					});
+				}
+				PatternElement::NodeCapture {
+					capture: *capture,
+					source_type: *source_type,
+					source_rust_name: (*source_rust_name).to_owned(),
+					cardinality: *cardinality,
+					commit: *commit,
+				}
+			}
+			PatternElementExpression::TokenCapture {
+				capture,
+				cardinality,
+				commit,
+			} => {
+				if *cardinality == Cardinality::Many && index + 1 != expression.elements.len() {
+					return Err(HirError::NonTerminalManyCapture {
+						target: target.name().to_owned(),
+						pattern_index: u32::try_from(index)
+							.expect("pattern length was already bounded by u32 capture IDs"),
+					});
+				}
+				PatternElement::TokenCapture {
+					capture: *capture,
+					cardinality: *cardinality,
+					commit: *commit,
+				}
+			}
+		};
+		elements.push(resolved);
+	}
+
+	Ok(Recognition {
+		role: expression.role.clone(),
+		role_rust_name: expression.role_rust_name.to_owned(),
+		item,
+		elements,
+	})
+}
+
+struct CaptureValidation<'a> {
+	target: &'a Lowering,
+	field: &'a str,
+	recognition: &'a Recognition,
+	expected_scope: &'a Rc<()>,
+}
+
+impl CaptureValidation<'_> {
+	fn node(
+		&self,
+		scope: &Rc<()>,
+		capture: u32,
+		source_type: AstTypeId,
+		cardinality: Cardinality,
+	) -> Result<(), HirError> {
+		let element = self.element(scope, capture)?;
+		if matches!(
+			element,
+			PatternElement::NodeCapture {
+				source_type: captured_type,
+				cardinality: captured_cardinality,
+				..
+			} if *captured_type == source_type && *captured_cardinality == cardinality
+		) {
+			Ok(())
+		} else {
+			Err(self.incompatible(capture))
+		}
+	}
+
+	fn token(&self, scope: &Rc<()>, capture: u32, cardinality: Cardinality) -> Result<(), HirError> {
+		let element = self.element(scope, capture)?;
+		if matches!(
+			element,
+			PatternElement::TokenCapture {
+				cardinality: captured_cardinality,
+				..
+			} if *captured_cardinality == cardinality
+		) {
+			Ok(())
+		} else {
+			Err(self.incompatible(capture))
+		}
+	}
+
+	fn element(&self, scope: &Rc<()>, capture: u32) -> Result<&PatternElement, HirError> {
+		self
+			.recognition
+			.capture(capture)
+			.filter(|_| Rc::ptr_eq(self.expected_scope, scope))
+			.ok_or_else(|| HirError::UnknownCapture {
+				target: self.target.name().to_owned(),
+				field: self.field.to_owned(),
+				capture,
+			})
+	}
+
+	fn incompatible(&self, capture: u32) -> HirError {
+		HirError::IncompatibleCapture {
+			target: self.target.name().to_owned(),
+			field: self.field.to_owned(),
+			capture,
+		}
+	}
 }
 
 fn resolve_no_match_policy(
@@ -818,7 +1747,7 @@ fn analyze_outcomes(targets: &[Target]) -> Vec<OutcomeSummary> {
 	loop {
 		let mut changed = false;
 		for (index, target) in targets.iter().enumerate() {
-			let next = match &target.definition {
+			let mut next = match &target.definition {
 				TargetDefinition::Unit => OutcomeSummary::default(),
 				TargetDefinition::Product(product) => OutcomeSummary {
 					may_no_match: false,
@@ -828,6 +1757,10 @@ fn analyze_outcomes(targets: &[Target]) -> Vec<OutcomeSummary> {
 					category_outcomes(target, category, targets, &outcomes)
 				}
 			};
+			if let Some(recognition) = &target.recognition {
+				next.may_no_match |= recognition_may_no_match(recognition);
+				next.may_fail |= recognition_may_fail(recognition);
+			}
 			if outcomes[index] != next {
 				outcomes[index] = next;
 				changed = true;
@@ -840,16 +1773,92 @@ fn analyze_outcomes(targets: &[Target]) -> Vec<OutcomeSummary> {
 }
 
 fn product_may_fail(product: &Product, outcomes: &[OutcomeSummary]) -> bool {
-	product.fields.iter().any(|field| {
-		field.cardinality == Cardinality::One
-			|| match field.value {
-				FieldValue::Target { target, .. } => {
-					let target = outcomes[target.0];
-					target.may_no_match || target.may_fail
-				}
-				FieldValue::Text { .. } => false,
-			}
+	product.fields.iter().any(|field| match field.value {
+		FieldValue::Target { target, .. } => {
+			let target = outcomes[target.0];
+			field.cardinality == Cardinality::One || target.may_no_match || target.may_fail
+		}
+		FieldValue::Text { .. } => field.cardinality == Cardinality::One,
+		FieldValue::CapturedTarget { target, .. } => {
+			let target = outcomes[target.0];
+			target.may_no_match || target.may_fail
+		}
+		FieldValue::CapturedText { .. } => false,
 	})
+}
+
+fn recognition_may_no_match(recognition: &Recognition) -> bool {
+	let mut committed = false;
+	for element in &recognition.elements {
+		if !committed && recognition_element_may_mismatch(recognition, element) {
+			return true;
+		}
+		committed |= element.commit();
+	}
+	!committed && !recognition_consumes_suffix(recognition)
+}
+
+fn recognition_may_fail(recognition: &Recognition) -> bool {
+	let mut committed = false;
+	for element in &recognition.elements {
+		if committed && recognition_element_may_mismatch(recognition, element) {
+			return true;
+		}
+		committed |= element.commit();
+	}
+	committed && !recognition_consumes_suffix(recognition)
+}
+
+fn recognition_element_may_mismatch(recognition: &Recognition, element: &PatternElement) -> bool {
+	match element {
+		PatternElement::Exact { .. }
+		| PatternElement::NodeCapture {
+			cardinality: Cardinality::One,
+			..
+		}
+		| PatternElement::TokenCapture {
+			cardinality: Cardinality::One,
+			..
+		} => true,
+		PatternElement::NodeCapture {
+			source_type,
+			cardinality: Cardinality::Many,
+			..
+		} => !matches!(
+			recognition.item,
+			SequenceItem::Node {
+				source_type: item_type,
+				..
+			} if item_type == *source_type
+		),
+		PatternElement::TokenCapture {
+			cardinality: Cardinality::Many,
+			..
+		} => false,
+		PatternElement::NodeCapture {
+			cardinality: Cardinality::Optional,
+			..
+		}
+		| PatternElement::TokenCapture {
+			cardinality: Cardinality::Optional,
+			..
+		} => unreachable!("recognition captures are never optional"),
+	}
+}
+
+fn recognition_consumes_suffix(recognition: &Recognition) -> bool {
+	matches!(
+		recognition.elements.last(),
+		Some(
+			PatternElement::NodeCapture {
+				cardinality: Cardinality::Many,
+				..
+			} | PatternElement::TokenCapture {
+				cardinality: Cardinality::Many,
+				..
+			}
+		)
+	)
 }
 
 fn category_outcomes(
@@ -1053,6 +2062,56 @@ impl fmt::Display for Hir {
 				"target {} <- {}::{}",
 				target.name, target.input_type.language, target.input_type.name
 			)?;
+			if let Some(recognition) = &target.recognition {
+				match &recognition.item {
+					SequenceItem::Node { source_type, .. } => writeln!(
+						formatter,
+						"  recognize {}: {}::{} nodes",
+						recognition.role, source_type.language, source_type.name
+					)?,
+					SequenceItem::Token => {
+						writeln!(formatter, "  recognize {}: tokens", recognition.role)?;
+					}
+				}
+				for (index, element) in recognition.elements.iter().enumerate() {
+					write!(formatter, "    {index}: ")?;
+					match element {
+						PatternElement::Exact { spelling, commit } => {
+							write!(formatter, "exact {spelling:?}")?;
+							if *commit {
+								write!(formatter, " commit")?;
+							}
+						}
+						PatternElement::NodeCapture {
+							capture,
+							source_type,
+							cardinality,
+							commit,
+							..
+						} => {
+							write!(
+								formatter,
+								"capture {capture}: {cardinality} {}::{}",
+								source_type.language, source_type.name
+							)?;
+							if *commit {
+								write!(formatter, " commit")?;
+							}
+						}
+						PatternElement::TokenCapture {
+							capture,
+							cardinality,
+							commit,
+						} => {
+							write!(formatter, "capture {capture}: {cardinality} text")?;
+							if *commit {
+								write!(formatter, " commit")?;
+							}
+						}
+					}
+					writeln!(formatter)?;
+				}
+			}
 			match &target.definition {
 				TargetDefinition::Unit => writeln!(formatter, "  unit")?,
 				TargetDefinition::Product(product) => {
@@ -1067,6 +2126,16 @@ impl fmt::Display for Hir {
 								formatter,
 								"  {}: {} text <- {}",
 								field.name, field.cardinality, role
+							)?,
+							FieldValue::CapturedTarget { capture, target } => writeln!(
+								formatter,
+								"  {}: {} {} <- capture {}",
+								field.name, field.cardinality, self.targets[target.0].name, capture
+							)?,
+							FieldValue::CapturedText { capture } => writeln!(
+								formatter,
+								"  {}: {} text <- capture {}",
+								field.name, field.cardinality, capture
 							)?,
 						}
 					}
@@ -1122,8 +2191,91 @@ pub struct Target {
 	pub input_type: AstTypeId,
 	/// Exact generated Rust identifier for the input syntax type.
 	pub input_rust_name: String,
+	/// Optional ordered structural recognition performed before construction.
+	pub recognition: Option<Recognition>,
 	/// Product fields or ordered category members.
 	pub definition: TargetDefinition,
+}
+
+/// Ordered source-role recognition attached to one lowering target.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Recognition {
+	/// Stable generated source-role name.
+	pub role: String,
+	/// Exact generated Rust identifier for the role marker type.
+	pub role_rust_name: String,
+	/// Kind of item projected from the repeated source role.
+	pub item: SequenceItem,
+	/// Complete ordered pattern matched against the projected role.
+	pub elements: Vec<PatternElement>,
+}
+
+impl Recognition {
+	fn capture(&self, id: u32) -> Option<&PatternElement> {
+		self.elements.iter().find(|element| match element {
+			PatternElement::NodeCapture { capture, .. }
+			| PatternElement::TokenCapture { capture, .. } => *capture == id,
+			PatternElement::Exact { .. } => false,
+		})
+	}
+}
+
+/// Item projected from a repeated source role for structural recognition.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SequenceItem {
+	/// Repeated generated syntax nodes.
+	Node {
+		/// Stable generated item AST type.
+		source_type: AstTypeId,
+		/// Exact generated Rust identifier for the item AST type.
+		source_rust_name: String,
+	},
+	/// Repeated source token spellings.
+	Token,
+}
+
+/// One element of an ordered structural recognition pattern.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PatternElement {
+	/// Match a node or token containing exactly one significant spelling.
+	Exact {
+		/// Required spelling.
+		spelling: String,
+		/// Whether a successful match commits the target.
+		commit: bool,
+	},
+	/// Capture one node or the remaining nodes after a generated AST cast.
+	NodeCapture {
+		/// Pattern-local capture identity.
+		capture: u32,
+		/// Generated syntax type produced by the capture.
+		source_type: AstTypeId,
+		/// Exact generated Rust identifier for that syntax type.
+		source_rust_name: String,
+		/// One item or the complete remaining suffix.
+		cardinality: Cardinality,
+		/// Whether a successful capture commits the target.
+		commit: bool,
+	},
+	/// Capture one token spelling or the remaining token spellings.
+	TokenCapture {
+		/// Pattern-local capture identity.
+		capture: u32,
+		/// One item or the complete remaining suffix.
+		cardinality: Cardinality,
+		/// Whether a successful capture commits the target.
+		commit: bool,
+	},
+}
+
+impl PatternElement {
+	fn commit(&self) -> bool {
+		match self {
+			Self::Exact { commit, .. }
+			| Self::NodeCapture { commit, .. }
+			| Self::TokenCapture { commit, .. } => *commit,
+		}
+	}
 }
 
 /// Resolved shape of a target.
@@ -1271,6 +2423,18 @@ pub enum FieldValue {
 		/// Exact generated Rust identifier for the role marker type.
 		role_rust_name: String,
 	},
+	/// Lower syntax nodes captured by the target's recognition pattern.
+	CapturedTarget {
+		/// Pattern-local capture identity.
+		capture: u32,
+		/// Reachable dependent target.
+		target: TargetId,
+	},
+	/// Extract source spelling from a token capture.
+	CapturedText {
+		/// Pattern-local capture identity.
+		capture: u32,
+	},
 }
 
 /// A lowering-plan validation error.
@@ -1331,6 +2495,52 @@ pub enum HirError {
 		role_type: AstTypeId,
 		/// AST type accepted by the target lowering.
 		lowering_type: AstTypeId,
+	},
+	/// A captured value was used outside the recognition callback that created it.
+	#[error(
+		"target `{target}` field `{field}` uses capture {capture} without structural recognition"
+	)]
+	CaptureOutsideRecognition {
+		/// Product target.
+		target: String,
+		/// Product field.
+		field: String,
+		/// Pattern-local capture identity.
+		capture: u32,
+	},
+	/// A captured value came from another recognition scope or no longer exists.
+	#[error("target `{target}` field `{field}` refers to unknown capture {capture}")]
+	UnknownCapture {
+		/// Product target.
+		target: String,
+		/// Product field.
+		field: String,
+		/// Pattern-local capture identity.
+		capture: u32,
+	},
+	/// A captured field disagreed with the capture's kind, type, or cardinality.
+	#[error("target `{target}` field `{field}` uses capture {capture} with an incompatible shape")]
+	IncompatibleCapture {
+		/// Product target.
+		target: String,
+		/// Product field.
+		field: String,
+		/// Pattern-local capture identity.
+		capture: u32,
+	},
+	/// A suffix capture appeared before the end of an ordered pattern.
+	#[error("target `{target}` has a many capture at non-terminal pattern index {pattern_index}")]
+	NonTerminalManyCapture {
+		/// Lowering target.
+		target: String,
+		/// Zero-based pattern index.
+		pattern_index: u32,
+	},
+	/// A target body attempted to attach more than one recognition layer.
+	#[error("lowering target `{target}` attaches nested structural recognition")]
+	NestedRecognition {
+		/// Lowering target.
+		target: String,
 	},
 	/// A category repeated one member target.
 	#[error("lowering category `{target}` includes member `{member}` more than once")]

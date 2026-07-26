@@ -1,18 +1,35 @@
 use std::{fs, path::Path};
 
-use pulsars_hir_builder::{category, lowering, named, unit, Input, Lowering, LoweringPlan};
-use pulsars_json::ast::{self, MemberRoles, ObjectRoles};
+use pulsars_hir_builder::{
+	capture, category, exact, lowering, named, unit, Input, Lowering, LoweringPlan,
+};
+use pulsars_json::ast::{self, ArrayRoles, MemberRoles, ObjectRoles};
 
 fn document() -> Lowering {
-	lowering("document", |_object: Input<ast::Object>| {
-		category((object(),))
-			.otherwise(error_document())
+	lowering("document", |_value: Input<ast::Value>| {
+		category((reserved_array(), object()))
+			.otherwise(unknown_document())
 			.recover_with(error_document())
 	})
 }
 
 fn error_document() -> Lowering {
-	lowering("error-document", |_object: Input<ast::Object>| unit())
+	lowering("error-document", |_value: Input<ast::Value>| unit())
+}
+
+fn unknown_document() -> Lowering {
+	lowering("unknown-document", |_value: Input<ast::Value>| unit())
+}
+
+fn reserved_array() -> Lowering {
+	lowering("reserved-array", |array: Input<ast::Array>| {
+		array.elements().match_sequence(
+			(exact("null").commit(), capture::<ast::Object>()),
+			|(captured_object,)| {
+				named("object", captured_object.lower_with(object())).propagate_failure()
+			},
+		)
+	})
 }
 
 fn object() -> Lowering {

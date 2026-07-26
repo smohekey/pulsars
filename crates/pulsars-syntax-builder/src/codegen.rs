@@ -813,6 +813,16 @@ impl Language {
 		let categories = self.categories();
 		let category_set: std::collections::HashSet<&str> =
 			categories.iter().map(|(n, _)| n.as_str()).collect();
+		let cast_relations = category_cast_relations(&categories)
+			.into_iter()
+			.map(|(source, target)| {
+				format!(
+					"\nimpl ::pulsars_syntax::AstCastFrom<{}> for {} {{}}\n",
+					pascal_case(&source),
+					pascal_case(&target),
+				)
+			})
+			.collect::<String>();
 
 		let mut body = String::new();
 		let mut role_markers = String::new();
@@ -1098,8 +1108,9 @@ impl Language {
 				 impl {ty} {{\n\
 				 \t/// Parse `source` as this category's (Pratt) rule into a fresh node.\n\
 				 \tpub fn parse(source: &str) -> Option<Self> {{ parse_as(rule_of_kind_any({category:?})?, source) }}\n}}\n"
-				);
+			);
 		}
+		body.push_str(&cast_relations);
 
 		let mut location_collectors = String::new();
 		for rule in self.rules() {
@@ -1355,9 +1366,26 @@ impl Language {
 			 \teditor.borrow_mut().child(parent, index)\n}}\n\n\
 			 /// Whether `kind` is a trivia terminal (whitespace / comments), interleaved\n\
 			 /// as token children but skipped by the operator-token accessor.\n\
-			 #[allow(dead_code)]\n\
-			 fn is_trivia_kind(kind: &str) -> bool {{ {trivia_match} }}\n\n\
-			 /// The text of the `n`-th token child of *any* kind (the operator token of a\n\
+				 #[allow(dead_code)]\n\
+				 fn is_trivia_kind(kind: &str) -> bool {{ {trivia_match} }}\n\n\
+				 /// Whether `node` contains exactly one significant token with `spelling`.\n\
+				 #[doc(hidden)]\n\
+				 pub fn __pulsars_matches_exact<T: AstNode<Kind = Kind, Editor = Editor>>(node: &T, spelling: &str) -> bool {{\n\
+				 \tfn walk(cursor: &::pulsars_syntax::Cursor<super::{prefix}>, spelling: &str, seen: &mut bool) -> bool {{\n\
+				 \t\tif cursor.is_token() {{\n\
+				 \t\t\tif is_trivia_kind(cursor.kind()) {{ return true; }}\n\
+				 \t\t\tif *seen || cursor.text() != spelling {{ return false; }}\n\
+				 \t\t\t*seen = true;\n\
+				 \t\t\treturn true;\n\
+				 \t\t}}\n\
+				 \t\tcursor.children().iter().all(|child| walk(child, spelling, seen))\n\
+				 \t}}\n\
+				 \tlet editor = node.editor().borrow();\n\
+				 \tlet Some(cursor) = editor.resolve(node.handle()) else {{ return false; }};\n\
+				 \tlet mut seen = false;\n\
+				 \twalk(&cursor, spelling, &mut seen) && seen\n\
+				 }}\n\n\
+				 /// The text of the `n`-th token child of *any* kind (the operator token of a\n\
 			 /// Pratt node — what fixes `binary` to `+` vs `*`).\n\
 			 #[allow(dead_code)]\n\
 			 fn nth_any_token(editor: &Editor, parent: Handle, n: usize) -> Option<String> {{\n\
@@ -1411,6 +1439,46 @@ fn escape_ident(name: &str) -> String {
 	} else {
 		name.to_owned()
 	}
+}
+
+fn category_cast_relations(categories: &[(String, Vec<String>)]) -> Vec<(String, String)> {
+	fn collect(
+		source: &str,
+		current: &str,
+		categories: &HashMap<&str, &[String]>,
+		visited: &mut std::collections::HashSet<String>,
+		relations: &mut std::collections::HashSet<(String, String)>,
+	) {
+		let Some(members) = categories.get(current) else {
+			return;
+		};
+		for member in *members {
+			if member != source {
+				relations.insert((source.to_owned(), member.clone()));
+			}
+			if visited.insert(member.clone()) {
+				collect(source, member, categories, visited, relations);
+			}
+		}
+	}
+
+	let categories = categories
+		.iter()
+		.map(|(name, members)| (name.as_str(), members.as_slice()))
+		.collect::<HashMap<_, _>>();
+	let mut relations = std::collections::HashSet::new();
+	for source in categories.keys() {
+		collect(
+			source,
+			source,
+			&categories,
+			&mut std::collections::HashSet::new(),
+			&mut relations,
+		);
+	}
+	let mut relations = relations.into_iter().collect::<Vec<_>>();
+	relations.sort();
+	relations
 }
 
 fn location_collector(name: &str) -> String {

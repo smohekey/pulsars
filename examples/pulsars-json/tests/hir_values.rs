@@ -5,8 +5,8 @@ mod hir {
 }
 
 use hir::{
-	Document, ErrorDocument, HirField, HirTarget, Member, Object, UnknownValue, Value, ValueVariant,
-	HIR_NAME, HIR_SCHEMA,
+	Document, ErrorDocument, HirField, HirTarget, Member, Object, ReservedArray, UnknownDocument,
+	UnknownValue, Value, ValueVariant, HIR_NAME, HIR_SCHEMA,
 };
 use pulsars_hir::{DiagnosticKind, HirStep, Origin, SyntheticReason};
 use pulsars_json::{
@@ -48,6 +48,17 @@ fn generated_values_have_the_intended_public_api() {
 		error_document.content_id(),
 		ErrorDocument::new().content_id()
 	);
+	assert_eq!(
+		Document::unknown_document(UnknownDocument::new()),
+		Document::UnknownDocument(UnknownDocument)
+	);
+	assert_eq!(
+		UnknownDocument::new().content_id(),
+		UnknownDocument::new().content_id()
+	);
+	let reserved = ReservedArray::build(|reserved| reserved.object(object.clone()));
+	assert_eq!(reserved.object(), &object);
+	assert_eq!(reserved.content_id(), reserved.content_id());
 	let unknown = Value::unknown_value(UnknownValue::new());
 	assert!(matches!(
 		unknown.variant(),
@@ -87,11 +98,8 @@ fn content_ids_follow_semantic_values_not_allocations() {
 #[test]
 fn generated_hir_paths_resolve_back_through_generated_syntax_anchors() {
 	let root = ast::parse(r#"{"answer": 42}"#);
-	let ast::Value::Object(source) = &root else {
-		panic!("expected an object");
-	};
 	let locations = ast::source_locations(&root, "fixture.json");
-	let (lowered, diagnostics) = hir::lower(source);
+	let (lowered, diagnostics) = hir::lower(&root);
 	let member_anchor = SyntaxAnchor::root().child(SyntaxRole::ObjectMembers.id(), 0);
 	let key_anchor = member_anchor.clone().child(SyntaxRole::MemberKey.id(), 0);
 
@@ -117,10 +125,7 @@ fn generated_hir_paths_resolve_back_through_generated_syntax_anchors() {
 #[test]
 fn generated_lowering_uses_fallback_without_diagnosing() {
 	let root = ast::parse(r#"{"nested": {}, "scalar": 42}"#);
-	let ast::Value::Object(source) = &root else {
-		panic!("expected an object");
-	};
-	let (lowered, diagnostics) = hir::lower(source);
+	let (lowered, diagnostics) = hir::lower(&root);
 
 	assert!(diagnostics.is_empty());
 	let Document::Object(object) = lowered.value() else {
@@ -153,10 +158,7 @@ fn generated_lowering_uses_fallback_without_diagnosing() {
 #[test]
 fn generated_lowering_recovers_committed_structural_failure() {
 	let root = ast::parse(r#"{"answer":}"#);
-	let ast::Value::Object(source) = &root else {
-		panic!("expected parser recovery to retain the object");
-	};
-	let (lowered, diagnostics) = hir::lower(source);
+	let (lowered, diagnostics) = hir::lower(&root);
 
 	assert!(matches!(lowered.value(), Document::ErrorDocument(_)));
 	assert!(matches!(
@@ -182,5 +184,59 @@ fn generated_lowering_recovers_committed_structural_failure() {
 		diagnostic.kind(),
 		DiagnosticKind::MissingRole { role }
 			if *role == SyntaxRole::MemberValue.id()
+	));
+}
+
+#[test]
+fn ordered_recognition_falls_through_before_commit() {
+	let root = ast::parse(r#"[42, {}]"#);
+	let (lowered, diagnostics) = hir::lower(&root);
+
+	assert!(diagnostics.is_empty());
+	assert!(matches!(lowered.value(), Document::UnknownDocument(_)));
+	assert!(matches!(
+		lowered.origins().origin(&[]),
+		Origin::Synthetic { anchors, reason: SyntheticReason::Generated }
+			if anchors.as_ref() == [SyntaxAnchor::root()]
+	));
+}
+
+#[test]
+fn ordered_recognition_lowers_typed_captures_with_their_source_anchor() {
+	let root = ast::parse(r#"[null, {"answer": 42}]"#);
+	let (lowered, diagnostics) = hir::lower(&root);
+
+	assert!(diagnostics.is_empty());
+	let Document::ReservedArray(reserved) = lowered.value() else {
+		panic!("reserved array did not win ordered recognition");
+	};
+	assert_eq!(reserved.object().members().len(), 1);
+	assert_eq!(reserved.object().members()[0].key(), r#""answer""#);
+	assert_eq!(
+		lowered
+			.origins()
+			.origin(&[HirStep::new(HirField::ReservedArrayObject.id(), 0)]),
+		&Origin::direct(SyntaxAnchor::root().child(SyntaxRole::ArrayElements.id(), 1))
+	);
+}
+
+#[test]
+fn ordered_recognition_reports_a_missing_item_after_commit() {
+	let root = ast::parse("[null]");
+	let (lowered, diagnostics) = hir::lower(&root);
+
+	assert!(matches!(lowered.value(), Document::ErrorDocument(_)));
+	assert_eq!(diagnostics.len(), 1);
+	let diagnostic = diagnostics.iter().next().unwrap();
+	assert_eq!(diagnostic.target(), HirTarget::ReservedArray.id());
+	assert!(diagnostic.path().is_empty());
+	assert_eq!(diagnostic.anchor(), &SyntaxAnchor::root());
+	assert!(matches!(
+		diagnostic.kind(),
+		DiagnosticKind::PatternMismatch {
+			role,
+			pattern_index: 1,
+			source_index: 1,
+		} if *role == SyntaxRole::ArrayElements.id()
 	));
 }

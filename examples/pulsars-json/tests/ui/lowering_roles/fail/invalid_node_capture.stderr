@@ -1,0 +1,20 @@
+error[E0277]: the trait bound `pulsars_json::ast::Member: AstCastFrom<pulsars_json::ast::Value>` is not satisfied
+ --> tests/ui/lowering_roles/fail/invalid_node_capture.rs:8:5
+  |
+8 |             .match_sequence((capture::<ast::Member>(),), |(_member,)| unit())
+  |              ^^^^^^^^^^^^^^ the trait `AstCastFrom<pulsars_json::ast::Value>` is not implemented for `pulsars_json::ast::Member`
+  |
+help: the following other types implement trait `AstCastFrom<Source>`
+ --> $OUT_DIR[pulsars-json]/json_ast.rs
+  |
+  | impl ::pulsars_syntax::AstCastFrom<Value> for Array {}
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `pulsars_json::ast::Array`
+  |
+  | impl ::pulsars_syntax::AstCastFrom<Value> for Literal {}
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `pulsars_json::ast::Literal`
+  |
+  | impl ::pulsars_syntax::AstCastFrom<Value> for Object {}
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `pulsars_json::ast::Object`
+  = note: required for `Capture<pulsars_json::ast::Member>` to implement `pulsars_hir_builder::SequenceElement<pulsars_hir_builder::NodeSequenceItems<pulsars_json::ast::Value>>`
+  = note: required for `pulsars_hir_builder::PatternCons<Capture<pulsars_json::ast::Member>, pulsars_hir_builder::PatternNil>` to implement `pulsars_hir_builder::BuildPattern<pulsars_hir_builder::NodeSequenceItems<pulsars_json::ast::Value>>`
+  = note: required for `(Capture<pulsars_json::ast::Member>,)` to implement `pulsars_hir_builder::SequencePattern<pulsars_hir_builder::NodeSequenceItems<pulsars_json::ast::Value>>`

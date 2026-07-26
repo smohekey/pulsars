@@ -1,8 +1,8 @@
 use pulsars_hir_builder::{
-	category, lowering, named, unit, with_config, AstNode, AstRole, AstTypeId, Cardinality,
-	FailurePolicy, FieldValue, HirError, HirGenerateError, Input, Lowering, LoweringPlan, Many,
-	NoMatchPolicy, NodeRoleTarget, One, Optional, Outcome, RoleSource, TargetDefinition,
-	TokenRoleTarget, Tokens,
+	capture_many, capture_token, category, exact, lowering, named, unit, with_config, AstNode,
+	AstRole, AstTypeId, Cardinality, FailurePolicy, FieldValue, HirError, HirGenerateError, Input,
+	Lowering, LoweringPlan, Many, NoMatchPolicy, NodeRoleTarget, One, Optional, Outcome,
+	PatternElement, RoleSource, SequenceItem, TargetDefinition, TokenRoleTarget, Tokens,
 };
 use pulsars_syntax::Handle;
 
@@ -488,6 +488,90 @@ fn preserves_optional_node_and_many_token_cardinality() {
 	assert!(source.contains("pub fn optional_command(&self) -> ::std::option::Option<&Command>"));
 	assert!(source.contains("words: ::std::sync::Arc<[::pulsars_hir::Text]>"));
 	assert!(source.contains("pub fn words(&self) -> &[::pulsars_hir::Text]"));
+}
+
+#[test]
+fn resolves_token_recognition_and_only_exposes_explicit_captures() {
+	fn recognized_words() -> Lowering {
+		lowering("recognized-words", |program: Input<ast::Program>| {
+			program
+				.words()
+				.match_sequence((exact("let").commit(), capture_token()), |(word,)| {
+					named("word", word.text())
+				})
+		})
+	}
+
+	fn error_program() -> Lowering {
+		lowering("error-program", |_program: Input<ast::Program>| unit())
+	}
+
+	fn root() -> Lowering {
+		lowering("token-root", |_program: Input<ast::Program>| {
+			category((recognized_words(),))
+				.otherwise(error_program())
+				.recover_with(error_program())
+		})
+	}
+
+	let hir = LoweringPlan::build((), |hir| hir.name("fixture").root(root())).unwrap();
+	let (_, recognized) = hir.target("recognized-words").unwrap();
+	let recognition = recognized.recognition.as_ref().unwrap();
+	assert_eq!(recognition.role, "words");
+	assert_eq!(recognition.item, SequenceItem::Token);
+	assert!(matches!(
+		&recognition.elements[..],
+		[
+			PatternElement::Exact {
+				spelling,
+				commit: true,
+			},
+			PatternElement::TokenCapture {
+				capture: 0,
+				cardinality: Cardinality::One,
+				commit: false,
+			}
+		] if spelling == "let"
+	));
+	let TargetDefinition::Product(product) = &recognized.definition else {
+		panic!("recognized words should build a product");
+	};
+	assert!(matches!(
+		product.fields[0].value,
+		FieldValue::CapturedText { capture: 0 }
+	));
+	assert_eq!(
+		hir.outcomes(hir.target("recognized-words").unwrap().0),
+		pulsars_hir_builder::OutcomeSummary {
+			may_no_match: true,
+			may_fail: true,
+		}
+	);
+
+	let source = hir.generate().unwrap();
+	assert!(source.contains("__pulsars_sequence[__pulsars_source_index] == \"let\""));
+	assert!(source.contains("let __pulsars_capture_0 ="));
+	assert!(source.contains("DiagnosticKind::PatternMismatch"));
+}
+
+#[test]
+fn rejects_a_non_terminal_many_capture() {
+	fn invalid() -> Lowering {
+		lowering("invalid-pattern", |program: Input<ast::Program>| {
+			program.commands().match_sequence(
+				(capture_many::<ast::Command>(), exact("tail")),
+				|(commands,)| named("commands", commands.lower_with(command())),
+			)
+		})
+	}
+
+	assert_eq!(
+		LoweringPlan::build((), |hir| hir.name("fixture").root(invalid())).unwrap_err(),
+		HirError::NonTerminalManyCapture {
+			target: "invalid-pattern".into(),
+			pattern_index: 0,
+		}
+	);
 }
 
 #[test]

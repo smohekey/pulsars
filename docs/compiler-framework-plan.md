@@ -2,9 +2,9 @@
 
 ## Design and implementation plan
 
-**Status:** accepted design through Stage 4b. The conventional HIR data-generation slice and
-Stages 4b.1-4b.4 are implemented in the current branch; structural matching and named actions
-remain the next reviewable stage below.
+**Status:** accepted design through Stage 5.1. The conventional HIR data-generation slice,
+Stages 4b.1-4b.4, and typed structural role-sequence matching are implemented in the current
+branch; named actions remain the next reviewable slice below.
 
 **Scope:** reusable lowering, generated HIR, and incremental compiler infrastructure for
 Pulsars-generated languages.
@@ -358,11 +358,11 @@ fn let_command() -> Lowering {
     lowering("let-command", |command: Input<ast::NonEmptyCommand>| {
         command.members().match_sequence(
             (
-                exact("let"),
+                exact("let").commit(),
                 capture::<ast::WordMember>(),
                 capture_many::<ast::Member>(),
             ),
-            |(_, name, values)| {
+            |(name, values)| {
                 named("name", name.lower_with(name_value()))
                     .named("values", values.lower_with(expression()))
             },
@@ -373,14 +373,38 @@ fn let_command() -> Lowering {
 
 This is illustrative API. The important semantics are:
 
-- patterns operate over typed symbolic roles;
-- captures have typed cardinalities;
+- patterns operate over complete typed repeated roles;
+- exact elements recognize one significant spelling, ignore trivia, and do not become callback
+  arguments;
+- only explicit captures become callback arguments, with typed `One` or `Many` cardinality;
+- generated category-to-member `AstCastFrom` evidence rejects impossible node captures during
+  Rust compilation, while generated runtime code performs the corresponding direct `AstNode`
+  cast;
 - the callback runs while constructing the plan over symbolic captures;
 - no opaque runtime closure is stored;
-- discriminating patterns can commit a category member;
+- `.commit()` takes effect after its element matches: an earlier mismatch is `NoMatch`, while a
+  later mismatch is committed `Failed`;
+- the complete role must be consumed, and a `Many` capture is terminal;
 - a final total fallback can be required where a category is intended to be total; and
 - positional navigation, if provided, is an exceptional escape hatch rather than the primary
   model.
+
+Recognition is optional metadata on a named target, orthogonal to that target's unit, product, or
+category definition. Generated lowering projects and matches it directly; there is no pattern
+interpreter. Captured source indices remain attached to the generated locals so dependent
+lowering and field provenance use the original role occurrence. The initial committed mismatch
+diagnostic is intentionally structural:
+
+```rust
+DiagnosticKind::PatternMismatch {
+    role,
+    pattern_index,
+    source_index,
+}
+```
+
+A present mismatch anchors the offending role occurrence, a missing item anchors the role owner,
+and trailing input anchors the first extra occurrence.
 
 ### Named actions
 
@@ -1098,8 +1122,9 @@ Review gate:
 
 Add, in that order:
 
-1. structural role-sequence patterns and typed captures;
-2. ordered category matching with `NoMatch`, `Matched`, and committed `Failed`;
+1. structural role-sequence patterns and typed captures; **implemented as Stage 5.1**
+2. ordered category matching with `NoMatch`, `Matched`, and committed `Failed`; **implemented as
+   Stage 5.1**
 3. generated named-action traits;
 4. named language diagnostics, labels, and presentation metadata;
 5. explicit provenance overrides for actions and HIR transformations; and
@@ -1240,5 +1265,5 @@ The following should not be inferred from the prototype or silently settled duri
 - durable cache format and compaction; and
 - whether the Gitana adapter is retained.
 
-The next concrete implementation step is Stage 5. Stage 4b does not by itself authorize
-structural matching or named-action generation.
+The next concrete implementation step is the Stage 5 named-action design gate. Stage 5.1 does not
+by itself authorize named-action generation.

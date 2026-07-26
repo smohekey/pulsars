@@ -22,6 +22,7 @@
 //! See the `examples/` in the repository — `pulsars-json` (a tutorial) and
 //! `pulsars-arithmetic` (Pratt expressions) — for complete grammars end to end.
 
+mod ast_cast;
 mod ast_node;
 mod builder;
 mod cache;
@@ -50,6 +51,7 @@ mod token_mode;
 mod token_reader;
 
 pub use self::{
+	ast_cast::AstCastFrom,
 	ast_node::{AstNode, AstTypeId},
 	builder::Diagnostic,
 	cache::Cache,

@@ -17,6 +17,15 @@ pub enum DiagnosticKind {
 		/// Generated identity of the dependent target.
 		target: HirTargetId,
 	},
+	/// An ordered structural recognition pattern mismatched after commitment.
+	PatternMismatch {
+		/// Generated identity of the repeated role being recognized.
+		role: SyntaxRoleId,
+		/// Zero-based pattern position, or the pattern length when input remained.
+		pattern_index: u32,
+		/// Zero-based source position at which recognition stopped.
+		source_index: u32,
+	},
 }
 
 /// One recovered structural lowering failure.
