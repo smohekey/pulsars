@@ -3,7 +3,7 @@
 ## Design and implementation plan
 
 **Status:** accepted design through Stage 4b. The conventional HIR data-generation slice and
-Stage 4b.1 syntax-provenance foundation are implemented in the current working tree; the
+Stages 4b.1-4b.2 of the provenance foundation are implemented in the current branch; the
 remaining direct-lowering work is split into the reviewable implementation slices below.
 
 **Scope:** reusable lowering, generated HIR, and incremental compiler infrastructure for
@@ -1010,12 +1010,26 @@ Evidence:
 
 #### Stage 4b.2: HIR provenance runtime
 
+**Implemented in the current branch.**
+
 - add erased HIR target and field IDs plus `HirStep`;
 - add direct, composite, and synthetic `Origin`;
 - implement immutable `Origins` branch construction, schema validation, sharing, and sparse
   lookup;
 - add the deliberately small `Lowered<T>` API; and
 - add immutable structured diagnostics sufficient to retain recovered failures.
+
+Evidence:
+
+- generated target and field enums erase explicitly to schema-scoped runtime IDs;
+- runtime tests cover canonical and deduplicated origins, sorted branch construction, duplicate
+  rejection, both schema mismatch cases, physical child-root sharing, and total nearest-ancestor
+  lookup;
+- `Lowered<T>` exposes only the agreed value/origin access and consuming operations;
+- diagnostics retain schema identities, target, HIR path, syntax anchor, and structured failure
+  kind without rendering or eager spans; and
+- the JSON fixture follows a generated HIR path to a generated syntax anchor and resolves its
+  current source range.
 
 #### Stage 4b.3: outcome policies and totality
 
@@ -1193,5 +1207,5 @@ The following should not be inferred from the prototype or silently settled duri
 - durable cache format and compaction; and
 - whether the Gitana adapter is retained.
 
-The next concrete implementation step is Stage 4b.2. Completing Stage 4b.1 does not authorize
-that provenance-runtime slice or the direct-lowering slices that follow.
+The next concrete implementation step is Stage 4b.3. Completing Stage 4b.2 does not by itself
+authorize the outcome-policy or direct-lowering slices that follow.

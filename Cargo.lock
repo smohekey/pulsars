@@ -331,6 +331,7 @@ dependencies = [
 name = "pulsars-hir"
 version = "0.1.0"
 dependencies = [
+ "pulsars-syntax",
  "sha2",
 ]
 

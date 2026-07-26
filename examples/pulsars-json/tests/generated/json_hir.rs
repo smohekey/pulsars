@@ -19,6 +19,11 @@ pub enum HirTarget {
     Value = 2u32,
 }
 impl HirTarget {
+    /// Erases this generated target for language-agnostic runtime artifacts.
+    #[must_use]
+    pub const fn id(self) -> ::pulsars_hir::HirTargetId {
+        ::pulsars_hir::HirTargetId::new(self as u32)
+    }
     /// Returns the language-defined target name.
     #[must_use]
     pub const fn name(self) -> &'static str {
@@ -38,6 +43,11 @@ pub enum HirField {
     ObjectMembers = 2u32,
 }
 impl HirField {
+    /// Erases this generated field for language-agnostic runtime artifacts.
+    #[must_use]
+    pub const fn id(self) -> ::pulsars_hir::HirFieldId {
+        ::pulsars_hir::HirFieldId::new(self as u32)
+    }
     /// Returns the field's language-defined name.
     #[must_use]
     pub const fn name(self) -> &'static str {

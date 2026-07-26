@@ -7,6 +7,17 @@ use std::{fmt, sync::Arc};
 
 use sha2::{Digest, Sha256};
 
+mod diagnostics;
+mod provenance;
+
+pub use self::{
+	diagnostics::{Diagnostic, DiagnosticKind, Diagnostics},
+	provenance::{
+		HirFieldId, HirStep, HirTargetId, Lowered, Origin, OriginError, Origins, OriginsError,
+		SyntheticReason,
+	},
+};
+
 const CONTENT_DOMAIN: &[u8] = b"pulsars-hir/semantic-content/v1";
 
 /// Immutable owned UTF-8 text used by generated HIR fields.

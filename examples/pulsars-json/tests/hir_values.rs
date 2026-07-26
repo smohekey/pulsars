@@ -3,6 +3,12 @@ mod hir {
 }
 
 use hir::{HirField, HirTarget, Member, Object, Value, ValueVariant, HIR_NAME, HIR_SCHEMA};
+use pulsars_hir::{HirStep, Origin, Origins};
+use pulsars_json::{
+	ast::{self, SyntaxRole},
+	SYNTAX_SCHEMA_FINGERPRINT,
+};
+use pulsars_syntax::SyntaxAnchor;
 
 fn object_with_key(key: &str) -> Object {
 	let nested = Object::build(|object| object);
@@ -19,7 +25,9 @@ fn generated_values_have_the_intended_public_api() {
 	assert_eq!(HIR_NAME, "json-fixture");
 	assert_ne!(HIR_SCHEMA.as_bytes(), &[0; 32]);
 	assert_eq!(HirTarget::Object.name(), "object");
+	assert_eq!(HirTarget::Object.id(), pulsars_hir::HirTargetId::new(1));
 	assert_eq!(HirField::MemberValue.name(), "value");
+	assert_eq!(HirField::MemberValue.id(), pulsars_hir::HirFieldId::new(1));
 	assert_eq!(HirField::MemberValue.owner(), HirTarget::Member);
 
 	let member = &object.members()[0];
@@ -44,5 +52,48 @@ fn content_ids_follow_semantic_values_not_allocations() {
 	assert_eq!(
 		first.members()[0].value().content_id(),
 		same.members()[0].value().content_id()
+	);
+}
+
+#[test]
+fn generated_hir_paths_resolve_back_through_generated_syntax_anchors() {
+	let root = ast::parse(r#"{"answer": 42}"#);
+	let locations = ast::source_locations(&root, "fixture.json");
+	let member_anchor = SyntaxAnchor::root().child(SyntaxRole::ObjectMembers.id(), 0);
+	let key_anchor = member_anchor.clone().child(SyntaxRole::MemberKey.id(), 0);
+
+	let key = Origins::new(
+		HIR_SCHEMA,
+		SYNTAX_SCHEMA_FINGERPRINT,
+		Origin::direct(key_anchor.clone()),
+	)
+	.unwrap();
+	let member = Origins::branch(
+		HIR_SCHEMA,
+		SYNTAX_SCHEMA_FINGERPRINT,
+		Origin::direct(member_anchor),
+		[(HirStep::new(HirField::MemberKey.id(), 0), key)],
+	)
+	.unwrap();
+	let origins = Origins::branch(
+		HIR_SCHEMA,
+		SYNTAX_SCHEMA_FINGERPRINT,
+		Origin::direct(SyntaxAnchor::root()),
+		[(HirStep::new(HirField::ObjectMembers.id(), 0), member)],
+	)
+	.unwrap();
+
+	let origin = origins.origin(&[
+		HirStep::new(HirField::ObjectMembers.id(), 0),
+		HirStep::new(HirField::MemberKey.id(), 0),
+	]);
+	assert_eq!(origin, &Origin::direct(key_anchor.clone()));
+	assert_eq!(
+		locations
+			.resolve(origins.syntax_schema(), &key_anchor)
+			.unwrap()
+			.unwrap()
+			.range(),
+		1..9
 	);
 }

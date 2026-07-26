@@ -555,6 +555,8 @@ fn generates_conventional_types_with_one_recursive_root() {
 	assert!(source.contains("pub fn application(value: Application) -> Self"));
 	assert!(source.contains("pub enum HirTarget"));
 	assert!(source.contains("pub enum HirField"));
+	assert!(source.contains("pub const fn id(self) -> ::pulsars_hir::HirTargetId"));
+	assert!(source.contains("pub const fn id(self) -> ::pulsars_hir::HirFieldId"));
 }
 
 #[test]
