@@ -145,6 +145,7 @@ impl fmt::Debug for Lowering {
 struct LoweringData {
 	name: String,
 	input_type: AstTypeId,
+	input_rust_name: &'static str,
 	body: RefCell<Option<BodyKind>>,
 }
 
@@ -199,7 +200,7 @@ where
 	type Output = <Role::Target as SymbolicRoleTarget<Role::Cardinality>>::Output;
 
 	fn role(&self) -> Self::Output {
-		<Role::Target as SymbolicRoleTarget<Role::Cardinality>>::select(Role::NAME)
+		<Role::Target as SymbolicRoleTarget<Role::Cardinality>>::select(Role::NAME, Role::RUST_NAME)
 	}
 }
 
@@ -213,7 +214,7 @@ where
 	type Output;
 
 	/// Creates the selection for a stable generated role name.
-	fn select(role: &'static str) -> Self::Output;
+	fn select(role: &'static str, role_rust_name: &'static str) -> Self::Output;
 }
 
 impl<Node, RoleCardinality> SymbolicRoleTarget<RoleCardinality> for NodeRoleTarget<Node>
@@ -223,9 +224,10 @@ where
 {
 	type Output = Nodes<Node, RoleCardinality>;
 
-	fn select(role: &'static str) -> Self::Output {
+	fn select(role: &'static str, role_rust_name: &'static str) -> Self::Output {
 		Nodes {
 			role: role.to_owned(),
+			role_rust_name,
 			_marker: PhantomData,
 		}
 	}
@@ -237,9 +239,10 @@ where
 {
 	type Output = Tokens<RoleCardinality>;
 
-	fn select(role: &'static str) -> Self::Output {
+	fn select(role: &'static str, role_rust_name: &'static str) -> Self::Output {
 		Tokens {
 			role: role.to_owned(),
+			role_rust_name,
 			_marker: PhantomData,
 		}
 	}
@@ -248,6 +251,7 @@ where
 /// A symbolic selection of AST nodes from a generated source role.
 pub struct Nodes<T: AstNode, C: CardinalityMarker> {
 	role: String,
+	role_rust_name: &'static str,
 	_marker: PhantomData<fn() -> (T, C)>,
 }
 
@@ -257,6 +261,7 @@ impl<T: AstNode, C: CardinalityMarker> Nodes<T, C> {
 	pub fn lower_with(self, target: Lowering) -> Value {
 		Value(ValueKind::Target {
 			role: self.role,
+			role_rust_name: self.role_rust_name,
 			source_type: T::AST_TYPE,
 			target: target.reference(),
 			cardinality: C::CARDINALITY,
@@ -267,6 +272,7 @@ impl<T: AstNode, C: CardinalityMarker> Nodes<T, C> {
 /// A symbolic selection of source tokens from a generated source role.
 pub struct Tokens<C: CardinalityMarker> {
 	role: String,
+	role_rust_name: &'static str,
 	_marker: PhantomData<fn() -> C>,
 }
 
@@ -276,6 +282,7 @@ impl<C: CardinalityMarker> Tokens<C> {
 	pub fn text(self) -> Value {
 		Value(ValueKind::Text {
 			role: self.role,
+			role_rust_name: self.role_rust_name,
 			cardinality: C::CARDINALITY,
 		})
 	}
@@ -287,12 +294,14 @@ pub struct Value(ValueKind);
 enum ValueKind {
 	Target {
 		role: String,
+		role_rust_name: &'static str,
 		source_type: AstTypeId,
 		target: LoweringRef,
 		cardinality: Cardinality,
 	},
 	Text {
 		role: String,
+		role_rust_name: &'static str,
 		cardinality: Cardinality,
 	},
 }
@@ -511,6 +520,7 @@ impl PlanContext {
 		let target = Lowering(Rc::new(LoweringData {
 			name: name.clone(),
 			input_type: T::AST_TYPE,
+			input_rust_name: T::RUST_NAME,
 			body: RefCell::new(None),
 		}));
 
@@ -661,6 +671,7 @@ fn resolve_target(
 				let (cardinality, value) = match &field.value.0 {
 					ValueKind::Target {
 						role,
+						role_rust_name,
 						source_type,
 						target: field_target,
 						cardinality,
@@ -679,13 +690,22 @@ fn resolve_target(
 							*cardinality,
 							FieldValue::Target {
 								role: role.clone(),
+								role_rust_name: (*role_rust_name).to_owned(),
 								target: target_id,
 							},
 						)
 					}
-					ValueKind::Text { role, cardinality } => {
-						(*cardinality, FieldValue::Text { role: role.clone() })
-					}
+					ValueKind::Text {
+						role,
+						role_rust_name,
+						cardinality,
+					} => (
+						*cardinality,
+						FieldValue::Text {
+							role: role.clone(),
+							role_rust_name: (*role_rust_name).to_owned(),
+						},
+					),
 				};
 
 				resolved.push(Field {
@@ -733,6 +753,7 @@ fn resolve_target(
 	Ok(Target {
 		name: target.name().to_owned(),
 		input_type: target.input_type(),
+		input_rust_name: target.0.input_rust_name.to_owned(),
 		definition,
 	})
 }
@@ -1037,12 +1058,12 @@ impl fmt::Display for Hir {
 				TargetDefinition::Product(product) => {
 					for field in &product.fields {
 						match &field.value {
-							FieldValue::Target { role, target } => writeln!(
+							FieldValue::Target { role, target, .. } => writeln!(
 								formatter,
 								"  {}: {} {} <- {}",
 								field.name, field.cardinality, self.targets[target.0].name, role
 							)?,
-							FieldValue::Text { role } => writeln!(
+							FieldValue::Text { role, .. } => writeln!(
 								formatter,
 								"  {}: {} text <- {}",
 								field.name, field.cardinality, role
@@ -1099,6 +1120,8 @@ pub struct Target {
 	pub name: String,
 	/// Stable generated input syntax type.
 	pub input_type: AstTypeId,
+	/// Exact generated Rust identifier for the input syntax type.
+	pub input_rust_name: String,
 	/// Product fields or ordered category members.
 	pub definition: TargetDefinition,
 }
@@ -1236,6 +1259,8 @@ pub enum FieldValue {
 	Target {
 		/// Stable generated source-role name.
 		role: String,
+		/// Exact generated Rust identifier for the role marker type.
+		role_rust_name: String,
 		/// Reachable dependent target.
 		target: TargetId,
 	},
@@ -1243,6 +1268,8 @@ pub enum FieldValue {
 	Text {
 		/// Stable generated source-role name.
 		role: String,
+		/// Exact generated Rust identifier for the role marker type.
+		role_rust_name: String,
 	},
 }
 
@@ -1390,7 +1417,7 @@ pub enum HirGenerateError {
 		/// Parser error from the generated token stream.
 		message: String,
 	},
-	/// Stage 4a requires one category root for each recursive family.
+	/// Generated recursive values require one category root per family.
 	#[error(
 		"recursive family {targets:?} requires exactly one category root, found {category_roots:?}"
 	)]

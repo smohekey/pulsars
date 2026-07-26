@@ -340,7 +340,7 @@ fn builds_a_recursive_root_reachable_plan() {
 	assert_eq!(fields[0].cardinality, Cardinality::Many);
 	assert!(matches!(
 		&fields[0].value,
-		FieldValue::Target { role, target }
+		FieldValue::Target { role, target, .. }
 			if role == "commands" && hir.targets()[target.0].name == "command"
 	));
 
@@ -476,7 +476,7 @@ fn preserves_optional_node_and_many_token_cardinality() {
 	);
 	assert!(matches!(
 		&fields[1].value,
-		FieldValue::Text { role } if role == "words"
+		FieldValue::Text { role, .. } if role == "words"
 	));
 
 	let source = hir.generate().unwrap();
@@ -784,6 +784,13 @@ fn generates_conventional_types_with_one_recursive_root() {
 	assert!(source.contains("pub enum HirField"));
 	assert!(source.contains("pub const fn id(self) -> ::pulsars_hir::HirTargetId"));
 	assert!(source.contains("pub const fn id(self) -> ::pulsars_hir::HirFieldId"));
+	assert!(source.contains("fn __pulsars_lower_program("));
+	assert!(source.contains("fn __pulsars_lower_application("));
+	assert!(source.contains("::pulsars_syntax::RoleSource<"));
+	assert!(source.contains("pub fn lower("));
+	assert!(!source.contains("HashMap"));
+	assert!(!source.contains("dynamic target"));
+	assert!(!source.contains("interpreter"));
 }
 
 #[test]

@@ -67,6 +67,7 @@ fn generated_roles_project_runtime_nodes_and_symbolic_inputs() {
 	);
 
 	let (_, object) = hir.target("object").unwrap();
+	assert_eq!(object.input_rust_name, "Object");
 	let TargetDefinition::Product(product) = &object.definition else {
 		panic!("object should be a product");
 	};
@@ -75,8 +76,10 @@ fn generated_roles_project_runtime_nodes_and_symbolic_inputs() {
 	assert_eq!(fields[0].cardinality, Cardinality::Many);
 	assert!(matches!(
 		&fields[0].value,
-		FieldValue::Target { role, target }
-			if role == "members" && hir.targets()[target.0].name == "member"
+		FieldValue::Target { role, role_rust_name, target }
+			if role == "members"
+				&& role_rust_name == "ObjectMembers"
+				&& hir.targets()[target.0].name == "member"
 	));
 
 	let (_, member) = hir.target("member").unwrap();
@@ -93,6 +96,7 @@ fn generated_roles_project_runtime_nodes_and_symbolic_inputs() {
 	);
 	assert!(matches!(
 		&fields[0].value,
-		FieldValue::Text { role } if role == "key"
+		FieldValue::Text { role, role_rust_name }
+			if role == "key" && role_rust_name == "MemberKey"
 	));
 }

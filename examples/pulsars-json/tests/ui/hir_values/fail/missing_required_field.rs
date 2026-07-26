@@ -1,4 +1,6 @@
 mod hir {
+	use pulsars_json::ast as syntax;
+
 	include!("../../../generated/json_hir.rs");
 }
 

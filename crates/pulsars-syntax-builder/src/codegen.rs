@@ -1216,7 +1216,7 @@ impl Language {
 				 \tlet anchor = ::pulsars_syntax::SyntaxAnchor::root();\n\
 				 \tlet mut entries = Vec::new();\n\
 				 \t{root_collector}(root, &anchor, &mut entries);\n\
-				 \t::pulsars_syntax::SourceLocations::from_entries(super::SYNTAX_SCHEMA_FINGERPRINT, source, entries)\n\
+				 \t::pulsars_syntax::SourceLocations::from_entries(SYNTAX_SCHEMA_FINGERPRINT, source, entries)\n\
 				 }}\n"
 			);
 
@@ -1230,6 +1230,9 @@ impl Language {
 			 use std::sync::LazyLock;\n\n\
 			 use pulsars_syntax::{{parse_fragment, Handle, Node, ParseTable, SyntaxEditor, SyntaxKind}};\n\n\
 			 {syntax_role_enum}\
+			 /// Canonical fingerprint of the generated syntax and role schema.\n\
+			 pub const SYNTAX_SCHEMA_FINGERPRINT: ::pulsars_syntax::SyntaxSchemaFingerprint =\n\
+			 \tsuper::SYNTAX_SCHEMA_FINGERPRINT;\n\n\
 			 /// A shared, mutable editor over one parsed tree. Every typed node holds a\n\
 			 /// clone of this `Rc` plus a stable `Handle`, so edits through one node are\n\
 			 /// visible through the others.\n\

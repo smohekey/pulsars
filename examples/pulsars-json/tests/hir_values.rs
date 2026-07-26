@@ -1,4 +1,6 @@
 mod hir {
+	use pulsars_json::ast as syntax;
+
 	include!("generated/json_hir.rs");
 }
 
@@ -6,7 +8,7 @@ use hir::{
 	Document, ErrorDocument, HirField, HirTarget, Member, Object, UnknownValue, Value, ValueVariant,
 	HIR_NAME, HIR_SCHEMA,
 };
-use pulsars_hir::{HirStep, Origin, Origins};
+use pulsars_hir::{DiagnosticKind, HirStep, Origin, SyntheticReason};
 use pulsars_json::{
 	ast::{self, SyntaxRole},
 	SYNTAX_SCHEMA_FINGERPRINT,
@@ -85,42 +87,100 @@ fn content_ids_follow_semantic_values_not_allocations() {
 #[test]
 fn generated_hir_paths_resolve_back_through_generated_syntax_anchors() {
 	let root = ast::parse(r#"{"answer": 42}"#);
+	let ast::Value::Object(source) = &root else {
+		panic!("expected an object");
+	};
 	let locations = ast::source_locations(&root, "fixture.json");
+	let (lowered, diagnostics) = hir::lower(source);
 	let member_anchor = SyntaxAnchor::root().child(SyntaxRole::ObjectMembers.id(), 0);
 	let key_anchor = member_anchor.clone().child(SyntaxRole::MemberKey.id(), 0);
 
-	let key = Origins::new(
-		HIR_SCHEMA,
-		SYNTAX_SCHEMA_FINGERPRINT,
-		Origin::direct(key_anchor.clone()),
-	)
-	.unwrap();
-	let member = Origins::branch(
-		HIR_SCHEMA,
-		SYNTAX_SCHEMA_FINGERPRINT,
-		Origin::direct(member_anchor),
-		[(HirStep::new(HirField::MemberKey.id(), 0), key)],
-	)
-	.unwrap();
-	let origins = Origins::branch(
-		HIR_SCHEMA,
-		SYNTAX_SCHEMA_FINGERPRINT,
-		Origin::direct(SyntaxAnchor::root()),
-		[(HirStep::new(HirField::ObjectMembers.id(), 0), member)],
-	)
-	.unwrap();
-
-	let origin = origins.origin(&[
+	assert!(diagnostics.is_empty());
+	assert_eq!(lowered.origins().hir_schema(), HIR_SCHEMA);
+	assert_eq!(lowered.origins().syntax_schema(), SYNTAX_SCHEMA_FINGERPRINT);
+	assert!(matches!(lowered.value(), Document::Object(_)));
+	let origin = lowered.origins().origin(&[
 		HirStep::new(HirField::ObjectMembers.id(), 0),
 		HirStep::new(HirField::MemberKey.id(), 0),
 	]);
 	assert_eq!(origin, &Origin::direct(key_anchor.clone()));
 	assert_eq!(
 		locations
-			.resolve(origins.syntax_schema(), &key_anchor)
+			.resolve(lowered.origins().syntax_schema(), &key_anchor)
 			.unwrap()
 			.unwrap()
 			.range(),
 		1..9
 	);
+}
+
+#[test]
+fn generated_lowering_uses_fallback_without_diagnosing() {
+	let root = ast::parse(r#"{"nested": {}, "scalar": 42}"#);
+	let ast::Value::Object(source) = &root else {
+		panic!("expected an object");
+	};
+	let (lowered, diagnostics) = hir::lower(source);
+
+	assert!(diagnostics.is_empty());
+	let Document::Object(object) = lowered.value() else {
+		panic!("valid input recovered to an error document");
+	};
+	assert_eq!(object.members().len(), 2);
+	assert!(matches!(
+		object.members()[0].value().variant(),
+		ValueVariant::Object(_)
+	));
+	assert!(matches!(
+		object.members()[1].value().variant(),
+		ValueVariant::UnknownValue(_)
+	));
+
+	let scalar_value = [
+		HirStep::new(HirField::ObjectMembers.id(), 1),
+		HirStep::new(HirField::MemberValue.id(), 0),
+	];
+	assert!(matches!(
+		lowered.origins().origin(&scalar_value),
+		Origin::Synthetic { anchors, reason: SyntheticReason::Generated }
+			if anchors.as_ref()
+				== [SyntaxAnchor::root()
+					.child(SyntaxRole::ObjectMembers.id(), 1)
+					.child(SyntaxRole::MemberValue.id(), 0)]
+	));
+}
+
+#[test]
+fn generated_lowering_recovers_committed_structural_failure() {
+	let root = ast::parse(r#"{"answer":}"#);
+	let ast::Value::Object(source) = &root else {
+		panic!("expected parser recovery to retain the object");
+	};
+	let (lowered, diagnostics) = hir::lower(source);
+
+	assert!(matches!(lowered.value(), Document::ErrorDocument(_)));
+	assert!(matches!(
+		lowered.origins().origin(&[]),
+		Origin::Synthetic { anchors, reason: SyntheticReason::Recovered }
+			if anchors.as_ref() == [SyntaxAnchor::root()]
+	));
+	assert_eq!(diagnostics.len(), 1);
+	let diagnostic = diagnostics.iter().next().unwrap();
+	assert_eq!(diagnostic.target(), HirTarget::Member.id());
+	assert_eq!(
+		diagnostic.path(),
+		[
+			HirStep::new(HirField::ObjectMembers.id(), 0),
+			HirStep::new(HirField::MemberValue.id(), 0),
+		]
+	);
+	assert_eq!(
+		diagnostic.anchor(),
+		&SyntaxAnchor::root().child(SyntaxRole::ObjectMembers.id(), 0)
+	);
+	assert!(matches!(
+		diagnostic.kind(),
+		DiagnosticKind::MissingRole { role }
+			if *role == SyntaxRole::MemberValue.id()
+	));
 }

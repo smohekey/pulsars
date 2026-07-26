@@ -371,3 +371,364 @@ impl ::pulsars_hir::SemanticValue for Value {
         }
     }
 }
+#[allow(dead_code)]
+enum LoweringAttempt<T> {
+    NoMatch,
+    Matched(::pulsars_hir::Lowered<T>),
+    Failed(LoweringFailure),
+}
+#[allow(dead_code)]
+struct LoweringFailure {
+    target: ::pulsars_hir::HirTargetId,
+    path: ::std::vec::Vec<::pulsars_hir::HirStep>,
+    anchor: ::pulsars_syntax::SyntaxAnchor,
+    kind: ::pulsars_hir::DiagnosticKind,
+}
+#[allow(dead_code)]
+impl LoweringFailure {
+    fn missing_role(
+        target: ::pulsars_hir::HirTargetId,
+        step: ::pulsars_hir::HirStep,
+        anchor: ::pulsars_syntax::SyntaxAnchor,
+        role: ::pulsars_syntax::SyntaxRoleId,
+    ) -> Self {
+        Self {
+            target,
+            path: ::std::vec![step],
+            anchor,
+            kind: ::pulsars_hir::DiagnosticKind::MissingRole {
+                role,
+            },
+        }
+    }
+    fn dependent_no_match(
+        target: ::pulsars_hir::HirTargetId,
+        path: ::std::vec::Vec<::pulsars_hir::HirStep>,
+        anchor: ::pulsars_syntax::SyntaxAnchor,
+        dependent: ::pulsars_hir::HirTargetId,
+    ) -> Self {
+        Self {
+            target,
+            path,
+            anchor,
+            kind: ::pulsars_hir::DiagnosticKind::DependentNoMatch {
+                target: dependent,
+            },
+        }
+    }
+    fn prefix(mut self, step: ::pulsars_hir::HirStep) -> Self {
+        self.path.insert(0, step);
+        self
+    }
+    fn into_diagnostic(self) -> ::pulsars_hir::Diagnostic {
+        ::pulsars_hir::Diagnostic::new(self.target, self.path, self.anchor, self.kind)
+    }
+}
+fn __pulsars_lower_document(
+    source: &syntax::Object,
+    anchor: ::pulsars_syntax::SyntaxAnchor,
+    origin: ::pulsars_hir::Origin,
+    diagnostics: &mut ::std::vec::Vec<::pulsars_hir::Diagnostic>,
+) -> ::pulsars_hir::Lowered<Document> {
+    let __pulsars_candidate_0 = source.clone();
+    match __pulsars_lower_object(
+        &__pulsars_candidate_0,
+        anchor.clone(),
+        origin,
+        diagnostics,
+    ) {
+        ::std::result::Result::Ok(lowered) => {
+            let (value, origins) = lowered.into_parts();
+            ::pulsars_hir::Lowered::new(Document::object(value), origins)
+        }
+        ::std::result::Result::Err(failure) => {
+            let recovered_failure = failure;
+            diagnostics.push(recovered_failure.into_diagnostic());
+            let recovery_origin = ::pulsars_hir::Origin::synthetic(
+                    [anchor.clone()],
+                    ::pulsars_hir::SyntheticReason::Recovered,
+                )
+                .expect("generated recovery has its failed input anchor");
+            {
+                let lowered = __pulsars_lower_error_document(
+                    source,
+                    anchor.clone(),
+                    recovery_origin,
+                    diagnostics,
+                );
+                {
+                    let (value, origins) = lowered.into_parts();
+                    ::pulsars_hir::Lowered::new(Document::error_document(value), origins)
+                }
+            }
+        }
+    }
+}
+fn __pulsars_lower_error_document(
+    _source: &syntax::Object,
+    _anchor: ::pulsars_syntax::SyntaxAnchor,
+    origin: ::pulsars_hir::Origin,
+    _diagnostics: &mut ::std::vec::Vec<::pulsars_hir::Diagnostic>,
+) -> ::pulsars_hir::Lowered<ErrorDocument> {
+    let origins = ::pulsars_hir::Origins::new(
+            HIR_SCHEMA,
+            syntax::SYNTAX_SCHEMA_FINGERPRINT,
+            origin,
+        )
+        .expect("generated lowering root origin is schema compatible");
+    ::pulsars_hir::Lowered::new(ErrorDocument::new(), origins)
+}
+fn __pulsars_lower_member(
+    source: &syntax::Member,
+    anchor: ::pulsars_syntax::SyntaxAnchor,
+    origin: ::pulsars_hir::Origin,
+    diagnostics: &mut ::std::vec::Vec<::pulsars_hir::Diagnostic>,
+) -> ::std::result::Result<::pulsars_hir::Lowered<Member>, LoweringFailure> {
+    let mut children = ::std::vec::Vec::new();
+    let __pulsars_selection_0 = <syntax::Member as ::pulsars_syntax::RoleSource<
+        syntax::roles::MemberKey,
+    >>::role(source);
+    let ::std::option::Option::Some(__pulsars_selected_0) = __pulsars_selection_0 else {
+        return ::std::result::Result::Err(
+            LoweringFailure::missing_role(
+                HirTarget::Member.id(),
+                ::pulsars_hir::HirStep::new(HirField::MemberKey.id(), 0),
+                anchor.clone(),
+                <syntax::roles::MemberKey as ::pulsars_syntax::AstRole>::ID,
+            ),
+        );
+    };
+    let __pulsars_index = 0;
+    let __pulsars_field_0 = {
+        let __pulsars_anchor_0 = anchor
+            .child(
+                <syntax::roles::MemberKey as ::pulsars_syntax::AstRole>::ID,
+                __pulsars_index,
+            );
+        let __pulsars_origins = ::pulsars_hir::Origins::new(
+                HIR_SCHEMA,
+                syntax::SYNTAX_SCHEMA_FINGERPRINT,
+                ::pulsars_hir::Origin::direct(__pulsars_anchor_0),
+            )
+            .expect("generated text origin is schema compatible");
+        children
+            .push((
+                ::pulsars_hir::HirStep::new(HirField::MemberKey.id(), __pulsars_index),
+                __pulsars_origins,
+            ));
+        ::pulsars_hir::Text::from(__pulsars_selected_0)
+    };
+    let __pulsars_selection_1 = <syntax::Member as ::pulsars_syntax::RoleSource<
+        syntax::roles::MemberValue,
+    >>::role(source);
+    let ::std::option::Option::Some(__pulsars_selected_1) = __pulsars_selection_1 else {
+        return ::std::result::Result::Err(
+            LoweringFailure::missing_role(
+                HirTarget::Member.id(),
+                ::pulsars_hir::HirStep::new(HirField::MemberValue.id(), 0),
+                anchor.clone(),
+                <syntax::roles::MemberValue as ::pulsars_syntax::AstRole>::ID,
+            ),
+        );
+    };
+    let __pulsars_index = 0;
+    let __pulsars_field_1 = {
+        let __pulsars_anchor_1 = anchor
+            .child(
+                <syntax::roles::MemberValue as ::pulsars_syntax::AstRole>::ID,
+                __pulsars_index,
+            );
+        let __pulsars_lowered_1 = __pulsars_lower_value(
+            &__pulsars_selected_1,
+            __pulsars_anchor_1.clone(),
+            ::pulsars_hir::Origin::direct(__pulsars_anchor_1.clone()),
+            diagnostics,
+        );
+        let (__pulsars_value, __pulsars_origins) = __pulsars_lowered_1.into_parts();
+        children
+            .push((
+                ::pulsars_hir::HirStep::new(HirField::MemberValue.id(), __pulsars_index),
+                __pulsars_origins,
+            ));
+        __pulsars_value
+    };
+    let value = Member {
+        key: __pulsars_field_0,
+        value: __pulsars_field_1,
+    };
+    let origins = ::pulsars_hir::Origins::branch(
+            HIR_SCHEMA,
+            syntax::SYNTAX_SCHEMA_FINGERPRINT,
+            origin,
+            children,
+        )
+        .expect("generated lowering origin paths are unique and schema compatible");
+    let _ = diagnostics;
+    ::std::result::Result::Ok(::pulsars_hir::Lowered::new(value, origins))
+}
+fn __pulsars_lower_object(
+    source: &syntax::Object,
+    anchor: ::pulsars_syntax::SyntaxAnchor,
+    origin: ::pulsars_hir::Origin,
+    diagnostics: &mut ::std::vec::Vec<::pulsars_hir::Diagnostic>,
+) -> ::std::result::Result<::pulsars_hir::Lowered<Object>, LoweringFailure> {
+    let mut children = ::std::vec::Vec::new();
+    let __pulsars_selection_0 = <syntax::Object as ::pulsars_syntax::RoleSource<
+        syntax::roles::ObjectMembers,
+    >>::role(source);
+    let mut __pulsars_values = ::std::vec::Vec::new();
+    for (__pulsars_index, __pulsars_selected_0) in (0_u32..).zip(__pulsars_selection_0) {
+        __pulsars_values
+            .push({
+                let __pulsars_anchor_0 = anchor
+                    .child(
+                        <syntax::roles::ObjectMembers as ::pulsars_syntax::AstRole>::ID,
+                        __pulsars_index,
+                    );
+                let __pulsars_lowered_0 = match __pulsars_lower_member(
+                    &__pulsars_selected_0,
+                    __pulsars_anchor_0.clone(),
+                    ::pulsars_hir::Origin::direct(__pulsars_anchor_0.clone()),
+                    diagnostics,
+                ) {
+                    ::std::result::Result::Ok(lowered) => lowered,
+                    ::std::result::Result::Err(__pulsars_failure) => {
+                        return ::std::result::Result::Err(
+                            __pulsars_failure
+                                .prefix(
+                                    ::pulsars_hir::HirStep::new(
+                                        HirField::ObjectMembers.id(),
+                                        __pulsars_index,
+                                    ),
+                                ),
+                        );
+                    }
+                };
+                let (__pulsars_value, __pulsars_origins) = __pulsars_lowered_0
+                    .into_parts();
+                children
+                    .push((
+                        ::pulsars_hir::HirStep::new(
+                            HirField::ObjectMembers.id(),
+                            __pulsars_index,
+                        ),
+                        __pulsars_origins,
+                    ));
+                __pulsars_value
+            });
+    }
+    let __pulsars_field_0 = ::std::sync::Arc::from(__pulsars_values);
+    let value = Object {
+        members: __pulsars_field_0,
+    };
+    let origins = ::pulsars_hir::Origins::branch(
+            HIR_SCHEMA,
+            syntax::SYNTAX_SCHEMA_FINGERPRINT,
+            origin,
+            children,
+        )
+        .expect("generated lowering origin paths are unique and schema compatible");
+    let _ = diagnostics;
+    ::std::result::Result::Ok(::pulsars_hir::Lowered::new(value, origins))
+}
+fn __pulsars_lower_unknown_value(
+    _source: &syntax::Value,
+    _anchor: ::pulsars_syntax::SyntaxAnchor,
+    origin: ::pulsars_hir::Origin,
+    _diagnostics: &mut ::std::vec::Vec<::pulsars_hir::Diagnostic>,
+) -> ::pulsars_hir::Lowered<UnknownValue> {
+    let origins = ::pulsars_hir::Origins::new(
+            HIR_SCHEMA,
+            syntax::SYNTAX_SCHEMA_FINGERPRINT,
+            origin,
+        )
+        .expect("generated lowering root origin is schema compatible");
+    ::pulsars_hir::Lowered::new(UnknownValue::new(), origins)
+}
+fn __pulsars_lower_value(
+    source: &syntax::Value,
+    anchor: ::pulsars_syntax::SyntaxAnchor,
+    origin: ::pulsars_hir::Origin,
+    diagnostics: &mut ::std::vec::Vec<::pulsars_hir::Diagnostic>,
+) -> ::pulsars_hir::Lowered<Value> {
+    if let ::std::option::Option::Some(__pulsars_candidate_0) = <syntax::Object as ::pulsars_syntax::AstNode>::cast(
+        <syntax::Value as ::pulsars_syntax::AstNode>::editor(source),
+        <syntax::Value as ::pulsars_syntax::AstNode>::handle(source),
+    ) {
+        match __pulsars_lower_object(
+            &__pulsars_candidate_0,
+            anchor.clone(),
+            origin.clone(),
+            diagnostics,
+        ) {
+            ::std::result::Result::Ok(lowered) => {
+                return {
+                    let (value, origins) = lowered.into_parts();
+                    ::pulsars_hir::Lowered::new(Value::object(value), origins)
+                };
+            }
+            ::std::result::Result::Err(failure) => {
+                return {
+                    let recovered_failure = failure;
+                    diagnostics.push(recovered_failure.into_diagnostic());
+                    let recovery_origin = ::pulsars_hir::Origin::synthetic(
+                            [anchor.clone()],
+                            ::pulsars_hir::SyntheticReason::Recovered,
+                        )
+                        .expect("generated recovery has its failed input anchor");
+                    {
+                        let lowered = __pulsars_lower_unknown_value(
+                            source,
+                            anchor.clone(),
+                            recovery_origin,
+                            diagnostics,
+                        );
+                        {
+                            let (value, origins) = lowered.into_parts();
+                            ::pulsars_hir::Lowered::new(
+                                Value::unknown_value(value),
+                                origins,
+                            )
+                        }
+                    }
+                };
+            }
+        }
+    }
+    {
+        let lowered = {
+            let fallback_origin = ::pulsars_hir::Origin::synthetic(
+                    [anchor.clone()],
+                    ::pulsars_hir::SyntheticReason::Generated,
+                )
+                .expect("generated fallback has its input anchor");
+            __pulsars_lower_unknown_value(
+                source,
+                anchor.clone(),
+                fallback_origin,
+                diagnostics,
+            )
+        };
+        {
+            let (value, origins) = lowered.into_parts();
+            ::pulsars_hir::Lowered::new(Value::unknown_value(value), origins)
+        }
+    }
+}
+/// Lowers one generated syntax root into semantic HIR, provenance, and
+/// recovered structural diagnostics.
+#[must_use]
+pub fn lower(
+    source: &syntax::Object,
+) -> (::pulsars_hir::Lowered<HirRoot>, ::pulsars_hir::Diagnostics) {
+    let anchor = ::pulsars_syntax::SyntaxAnchor::root();
+    let origin = ::pulsars_hir::Origin::direct(anchor.clone());
+    let mut diagnostics = ::std::vec::Vec::new();
+    let lowered = __pulsars_lower_document(source, anchor, origin, &mut diagnostics);
+    let diagnostics = ::pulsars_hir::Diagnostics::from_entries(
+        HIR_SCHEMA,
+        syntax::SYNTAX_SCHEMA_FINGERPRINT,
+        diagnostics,
+    );
+    (lowered, diagnostics)
+}

@@ -1,30 +1,30 @@
-error[E0277]: the trait bound `pulsars_hir::Missing: pulsars_hir::RequiredField<Value>` is not satisfied
- --> tests/ui/hir_values/fail/missing_required_field.rs:8:10
-  |
-8 |     let _ = Member::build(|member| member.key("answer"));
-  |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ the trait `pulsars_hir::RequiredField<Value>` is not implemented for `pulsars_hir::Missing`
-  |
+error[E0277]: the trait bound `pulsars_hir::Missing: pulsars_hir::RequiredField<hir::Value>` is not satisfied
+  --> tests/ui/hir_values/fail/missing_required_field.rs:10:10
+   |
+10 |     let _ = Member::build(|member| member.key("answer"));
+   |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ the trait `pulsars_hir::RequiredField<hir::Value>` is not implemented for `pulsars_hir::Missing`
+   |
 help: the trait `CompleteMemberBuilder` is implemented for `MemberBuilder<KeyState, ValueState>`
- --> tests/ui/hir_values/fail/../../../generated/json_hir.rs
-  |
-  | / impl<KeyState, ValueState> CompleteMemberBuilder for MemberBuilder<KeyState, ValueState>
-  | | where
-  | |     KeyState: ::pulsars_hir::RequiredField<::pulsars_hir::Text>,
-  | |     ValueState: ::pulsars_hir::RequiredField<Value>,
-  | |____________________________________________________^
+  --> tests/ui/hir_values/fail/../../../generated/json_hir.rs
+   |
+   | / impl<KeyState, ValueState> CompleteMemberBuilder for MemberBuilder<KeyState, ValueState>
+   | | where
+   | |     KeyState: ::pulsars_hir::RequiredField<::pulsars_hir::Text>,
+   | |     ValueState: ::pulsars_hir::RequiredField<Value>,
+   | |____________________________________________________^
 note: required for `MemberBuilder<pulsars_hir::Present<Text>>` to implement `CompleteMemberBuilder`
- --> tests/ui/hir_values/fail/../../../generated/json_hir.rs
-  |
-  | impl<KeyState, ValueState> CompleteMemberBuilder for MemberBuilder<KeyState, ValueState>
-  |                            ^^^^^^^^^^^^^^^^^^^^^     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  --> tests/ui/hir_values/fail/../../../generated/json_hir.rs
+   |
+   | impl<KeyState, ValueState> CompleteMemberBuilder for MemberBuilder<KeyState, ValueState>
+   |                            ^^^^^^^^^^^^^^^^^^^^^     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 ...
-  |     ValueState: ::pulsars_hir::RequiredField<Value>,
-  |                 ----------------------------------- unsatisfied trait bound introduced here
-note: required by a bound in `Member::build`
- --> tests/ui/hir_values/fail/../../../generated/json_hir.rs
-  |
-  |     pub fn build<Complete>(configure: impl FnOnce(MemberBuilder) -> Complete) -> Self
-  |            ----- required by a bound in this associated function
-  |     where
-  |         Complete: CompleteMemberBuilder,
-  |                   ^^^^^^^^^^^^^^^^^^^^^ required by this bound in `Member::build`
+   |     ValueState: ::pulsars_hir::RequiredField<Value>,
+   |                 ----------------------------------- unsatisfied trait bound introduced here
+note: required by a bound in `hir::Member::build`
+  --> tests/ui/hir_values/fail/../../../generated/json_hir.rs
+   |
+   |     pub fn build<Complete>(configure: impl FnOnce(MemberBuilder) -> Complete) -> Self
+   |            ----- required by a bound in this associated function
+   |     where
+   |         Complete: CompleteMemberBuilder,
+   |                   ^^^^^^^^^^^^^^^^^^^^^ required by this bound in `Member::build`

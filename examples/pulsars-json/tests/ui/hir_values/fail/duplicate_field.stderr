@@ -1,15 +1,19 @@
 error[E0599]: no method named `key` found for struct `MemberBuilder<pulsars_hir::Present<Text>>` in the current scope
- --> tests/ui/hir_values/fail/duplicate_field.rs:8:53
-  |
-8 |       let _ = Member::build(|member| member.key("first").key("second"));
-  |                                      ------              ^^^ private field, not a method
-  |                                      |
-  |                                      method `key` is available on `MemberBuilder`
-  |
- ::: tests/ui/hir_values/fail/../../../generated/json_hir.rs
-  |
-  | / pub struct MemberBuilder<
-  | |     KeyState = ::pulsars_hir::Missing,
-  | |     ValueState = ::pulsars_hir::Missing,
-  | | > {
-  | |_- method `key` not found for this struct
+  --> tests/ui/hir_values/fail/duplicate_field.rs:10:53
+   |
+10 |       let _ = Member::build(|member| member.key("first").key("second"));
+   |                                      ------              ^^^ private field, not a method
+   |                                      |
+   |                                      method `key` is available on `MemberBuilder`
+   |
+  ::: tests/ui/hir_values/fail/../../../generated/json_hir.rs
+   |
+   | / pub struct MemberBuilder<
+   | |     KeyState = ::pulsars_hir::Missing,
+   | |     ValueState = ::pulsars_hir::Missing,
+   | | > {
+   | |_- method `key` not found for this struct
+   |
+   = help: items from traits can only be used if the trait is implemented and in scope
+   = note: the following trait defines an item `key`, perhaps you need to implement it:
+           candidate #1: `MemberRoles`

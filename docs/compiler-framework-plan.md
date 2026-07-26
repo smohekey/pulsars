@@ -3,8 +3,8 @@
 ## Design and implementation plan
 
 **Status:** accepted design through Stage 4b. The conventional HIR data-generation slice and
-Stages 4b.1-4b.3 are implemented in the current branch; direct generated execution remains the
-next reviewable implementation slice below.
+Stages 4b.1-4b.4 are implemented in the current branch; structural matching and named actions
+remain the next reviewable stage below.
 
 **Scope:** reusable lowering, generated HIR, and incremental compiler infrastructure for
 Pulsars-generated languages.
@@ -1058,6 +1058,8 @@ Evidence:
 
 #### Stage 4b.4: direct generated execution
 
+**Implemented in the current branch.**
+
 - generate one private, query-neutral Rust function per target;
 - emit direct role projection, cardinality handling, product construction, and provenance joins;
 - dispatch initial category members by generated AST type/cast, with explicit commitment;
@@ -1067,6 +1069,22 @@ Evidence:
 
 Generated code resolves AST names through the `syntax` alias supplied by its `include!` context.
 Incremental wrappers belong to Stage 6.
+
+Evidence:
+
+- resolved targets and role selections retain exact generated Rust identifiers as code-generation
+  metadata without adding them to semantic schema identity;
+- generated targets call one another directly and project roles through generated `RoleSource`
+  implementations, with no interpreter, dynamic registry, or runtime target lookup;
+- total, no-match-only, failure-only, and combined target results receive distinct private return
+  shapes, so the public total root needs no panic arm or implicit fallback;
+- generated product construction prefixes dependent failures and joins shared provenance
+  subtrees under generated field paths;
+- generated category execution distinguishes cast miss, committed failure, fallback, and recovery,
+  and records only recovered failures in the diagnostics artifact; and
+- the checked-in JSON fixture compiles the emitted lowerer and tests clean recursive lowering,
+  direct origins, synthetic fallback without a diagnostic, malformed-input recovery, prefixed
+  failure paths, structured diagnostics, and synthetic recovered origins.
 
 Review gate:
 
@@ -1222,5 +1240,5 @@ The following should not be inferred from the prototype or silently settled duri
 - durable cache format and compaction; and
 - whether the Gitana adapter is retained.
 
-The next concrete implementation step is Stage 4b.4. Completing Stage 4b.3 does not by itself
-authorize direct generated execution.
+The next concrete implementation step is Stage 5. Stage 4b does not by itself authorize
+structural matching or named-action generation.

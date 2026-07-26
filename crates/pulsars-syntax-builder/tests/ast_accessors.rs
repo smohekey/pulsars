@@ -159,6 +159,9 @@ fn role_ids_are_canonical_and_codegen_records_exact_rust_names() {
 	assert!(alpha < zeta, "role enum is emitted in canonical order");
 	assert!(ast.contains("const RUST_NAME: &'static str = \"Document\""));
 	assert!(ast.contains("const RUST_NAME: &'static str = \"DocumentAlpha\""));
+	assert!(
+		ast.contains("pub const SYNTAX_SCHEMA_FINGERPRINT: ::pulsars_syntax::SyntaxSchemaFingerprint")
+	);
 	assert!(ast.contains("pub fn source_locations<SourceId>"));
 }
 
