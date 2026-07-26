@@ -4,7 +4,10 @@ use proc_macro2::{Ident, TokenStream};
 use quote::{format_ident, quote};
 use sha2::{Digest, Sha256};
 
-use crate::{Cardinality, Field, FieldValue, Hir, HirGenerateError, TargetDefinition, TargetId};
+use crate::{
+	Cardinality, FailurePolicy, Field, FieldValue, Hir, HirGenerateError, NoMatchPolicy,
+	TargetDefinition, TargetId,
+};
 
 const SCHEMA_DOMAIN: &[u8] = b"pulsars-hir/schema/v1";
 
@@ -39,10 +42,10 @@ impl Hir {
 		let field_name_arms = names.field_order.iter().map(|key| {
 			let variant = &names.fields[key];
 			let field = &self.targets()[key.target.0].definition;
-			let TargetDefinition::Product(fields) = field else {
+			let TargetDefinition::Product(product) = field else {
 				unreachable!("field key owner must be a product");
 			};
-			let name = &fields[key.field].name;
+			let name = &product.fields[key.field].name;
 			quote! { Self::#variant => #name }
 		});
 		let field_owner_arms = names.field_order.iter().map(|key| {
@@ -54,9 +57,11 @@ impl Hir {
 		let generated_types = names.target_order.iter().map(|id| {
 			let target = &self.targets()[id.0];
 			match &target.definition {
-				TargetDefinition::Product(fields) => generate_product(&names, *id, fields),
-				TargetDefinition::Category(members) => {
-					generate_category(&names, *id, members, recursive_roots.contains(id))
+				TargetDefinition::Unit => generate_unit(&names, *id),
+				TargetDefinition::Product(product) => generate_product(&names, *id, &product.fields),
+				TargetDefinition::Category(category) => {
+					let variants = category.variant_targets();
+					generate_category(&names, *id, &variants, recursive_roots.contains(id))
 				}
 			}
 		});
@@ -194,13 +199,13 @@ impl GeneratedNames {
 		}
 		for id in &target_order {
 			let target = &hir.targets()[id.0];
-			let TargetDefinition::Category(members) = &target.definition else {
+			let TargetDefinition::Category(category) = &target.definition else {
 				continue;
 			};
 			let mut constructors = HashMap::<String, String>::new();
-			for member in members {
+			for member in category.variant_targets() {
 				let member_name = &hir.targets()[member.0].name;
-				let constructor = targets[member].constructor_ident.to_string();
+				let constructor = targets[&member].constructor_ident.to_string();
 				if let Some(first) = constructors.insert(constructor.clone(), member_name.clone()) {
 					return Err(HirGenerateError::RustIdentifierConflict {
 						first: format!("{}.{}", target.name, first),
@@ -213,29 +218,29 @@ impl GeneratedNames {
 
 		let mut field_order = Vec::new();
 		for id in &target_order {
-			let TargetDefinition::Product(target_fields) = &hir.targets()[id.0].definition else {
+			let TargetDefinition::Product(product) = &hir.targets()[id.0].definition else {
 				continue;
 			};
-			for field in 0..target_fields.len() {
+			for field in 0..product.fields.len() {
 				field_order.push(FieldKey { target: *id, field });
 			}
 		}
 		field_order.sort_by(|left, right| {
 			let left_target = &hir.targets()[left.target.0];
 			let right_target = &hir.targets()[right.target.0];
-			let TargetDefinition::Product(left_fields) = &left_target.definition else {
+			let TargetDefinition::Product(left_product) = &left_target.definition else {
 				unreachable!();
 			};
-			let TargetDefinition::Product(right_fields) = &right_target.definition else {
+			let TargetDefinition::Product(right_product) = &right_target.definition else {
 				unreachable!();
 			};
 			(
 				left_target.name.as_str(),
-				left_fields[left.field].name.as_str(),
+				left_product.fields[left.field].name.as_str(),
 			)
 				.cmp(&(
 					right_target.name.as_str(),
-					right_fields[right.field].name.as_str(),
+					right_product.fields[right.field].name.as_str(),
 				))
 		});
 
@@ -244,10 +249,10 @@ impl GeneratedNames {
 		let mut field_methods = HashMap::<(TargetId, String), String>::new();
 		for key in &field_order {
 			let target = &hir.targets()[key.target.0];
-			let TargetDefinition::Product(target_fields) = &target.definition else {
+			let TargetDefinition::Product(product) = &target.definition else {
 				unreachable!();
 			};
-			let field = &target_fields[key.field];
+			let field = &product.fields[key.field];
 			let qualified_name = format!("{}.{}", target.name, field.name);
 			let method_name = value_identifier(&field.name);
 			if rust_ident(&method_name).is_none() {
@@ -288,6 +293,36 @@ impl GeneratedNames {
 			fields,
 			field_order,
 		})
+	}
+}
+
+fn generate_unit(names: &GeneratedNames, id: TargetId) -> TokenStream {
+	let type_ident = &names.targets[&id].type_ident;
+	let target_variant = type_ident;
+
+	quote! {
+		#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+		pub struct #type_ident;
+
+		impl #type_ident {
+			#[must_use]
+			pub const fn new() -> Self {
+				Self
+			}
+
+			#[must_use]
+			pub fn content_id(&self) -> ::pulsars_hir::ContentId {
+				<Self as ::pulsars_hir::SemanticValue>::content_id(self, HIR_SCHEMA)
+			}
+		}
+
+		impl ::pulsars_hir::SemanticValue for #type_ident {
+			fn encode_semantic(&self, encoder: &mut ::pulsars_hir::SemanticEncoder) {
+				encoder.u8(1);
+				encoder.u32(HirTarget::#target_variant as u32);
+				encoder.u64(0);
+			}
+		}
 	}
 }
 
@@ -813,14 +848,16 @@ fn recursive_category_roots(hir: &Hir) -> Result<HashSet<TargetId>, HirGenerateE
 		.targets()
 		.iter()
 		.map(|target| match &target.definition {
-			TargetDefinition::Product(fields) => fields
+			TargetDefinition::Unit => Vec::new(),
+			TargetDefinition::Product(product) => product
+				.fields
 				.iter()
 				.filter_map(|field| match field.value {
 					FieldValue::Target { target, .. } => Some(target),
 					FieldValue::Text { .. } => None,
 				})
 				.collect::<Vec<_>>(),
-			TargetDefinition::Category(members) => members.clone(),
+			TargetDefinition::Category(category) => category.variant_targets(),
 		})
 		.collect::<Vec<_>>();
 	let components = strongly_connected_components(&edges);
@@ -959,10 +996,14 @@ fn schema_fingerprint(hir: &Hir) -> [u8; 32] {
 		encoder.text(target.input_type.language);
 		encoder.text(target.input_type.name);
 		match &target.definition {
-			TargetDefinition::Product(fields) => {
+			TargetDefinition::Unit => {
+				encoder.u8(3);
+			}
+			TargetDefinition::Product(product) => {
 				encoder.u8(1);
-				encoder.u64(fields.len() as u64);
-				for field in fields {
+				encoder.u8(u8::from(product.propagate_failure));
+				encoder.u64(product.fields.len() as u64);
+				for field in &product.fields {
 					encoder.text(&field.name);
 					encoder.u8(match field.cardinality {
 						Cardinality::One => 1,
@@ -982,11 +1023,27 @@ fn schema_fingerprint(hir: &Hir) -> [u8; 32] {
 					}
 				}
 			}
-			TargetDefinition::Category(members) => {
+			TargetDefinition::Category(category) => {
 				encoder.u8(2);
-				encoder.u64(members.len() as u64);
-				for member in members {
+				encoder.u64(category.members.len() as u64);
+				for member in &category.members {
 					encoder.text(&hir.targets()[member.0].name);
+				}
+				match category.no_match {
+					NoMatchPolicy::Unspecified => encoder.u8(0),
+					NoMatchPolicy::Propagate => encoder.u8(1),
+					NoMatchPolicy::Otherwise(target) => {
+						encoder.u8(2);
+						encoder.text(&hir.targets()[target.0].name);
+					}
+				}
+				match category.failure {
+					FailurePolicy::Unspecified => encoder.u8(0),
+					FailurePolicy::Propagate => encoder.u8(1),
+					FailurePolicy::RecoverWith(target) => {
+						encoder.u8(2);
+						encoder.text(&hir.targets()[target.0].name);
+					}
 				}
 			}
 		}

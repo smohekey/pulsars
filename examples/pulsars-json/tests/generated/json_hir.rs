@@ -4,19 +4,22 @@
 pub const HIR_NAME: &str = "json-fixture";
 /// Canonical fingerprint of the complete resolved HIR schema.
 pub const HIR_SCHEMA: ::pulsars_hir::SchemaFingerprint = ::pulsars_hir::SchemaFingerprint::new([
-    166u8, 122u8, 27u8, 136u8, 189u8, 82u8, 86u8, 200u8, 255u8, 109u8, 4u8, 54u8, 173u8,
-    206u8, 99u8, 157u8, 252u8, 71u8, 81u8, 16u8, 85u8, 109u8, 101u8, 95u8, 87u8, 33u8,
-    53u8, 75u8, 243u8, 137u8, 44u8, 173u8,
+    159u8, 69u8, 200u8, 224u8, 27u8, 7u8, 228u8, 193u8, 171u8, 151u8, 165u8, 209u8, 18u8,
+    139u8, 91u8, 140u8, 89u8, 14u8, 174u8, 48u8, 147u8, 54u8, 90u8, 154u8, 12u8, 200u8,
+    90u8, 184u8, 45u8, 180u8, 208u8, 223u8,
 ]);
 /// Root value type generated for this HIR.
-pub type HirRoot = Object;
+pub type HirRoot = Document;
 /// Canonical schema-scoped identity of a generated HIR target.
 #[repr(u32)]
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum HirTarget {
-    Member = 0u32,
-    Object = 1u32,
-    Value = 2u32,
+    Document = 0u32,
+    ErrorDocument = 1u32,
+    Member = 2u32,
+    Object = 3u32,
+    UnknownValue = 4u32,
+    Value = 5u32,
 }
 impl HirTarget {
     /// Erases this generated target for language-agnostic runtime artifacts.
@@ -28,8 +31,11 @@ impl HirTarget {
     #[must_use]
     pub const fn name(self) -> &'static str {
         match self {
+            Self::Document => "document",
+            Self::ErrorDocument => "error-document",
             Self::Member => "member",
             Self::Object => "object",
+            Self::UnknownValue => "unknown-value",
             Self::Value => "value",
         }
     }
@@ -65,6 +71,60 @@ impl HirField {
             Self::MemberValue => HirTarget::Member,
             Self::ObjectMembers => HirTarget::Object,
         }
+    }
+}
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Document {
+    Object(Object),
+    ErrorDocument(ErrorDocument),
+}
+impl Document {
+    #[must_use]
+    pub fn object(value: Object) -> Self {
+        Self::Object(value)
+    }
+    #[must_use]
+    pub fn error_document(value: ErrorDocument) -> Self {
+        Self::ErrorDocument(value)
+    }
+    #[must_use]
+    pub fn content_id(&self) -> ::pulsars_hir::ContentId {
+        <Self as ::pulsars_hir::SemanticValue>::content_id(self, HIR_SCHEMA)
+    }
+}
+impl ::pulsars_hir::SemanticValue for Document {
+    fn encode_semantic(&self, encoder: &mut ::pulsars_hir::SemanticEncoder) {
+        encoder.u8(2);
+        encoder.u32(HirTarget::Document as u32);
+        match self {
+            Self::Object(value) => {
+                encoder.u32(HirTarget::Object as u32);
+                ::pulsars_hir::SemanticValue::encode_semantic(value, encoder);
+            }
+            Self::ErrorDocument(value) => {
+                encoder.u32(HirTarget::ErrorDocument as u32);
+                ::pulsars_hir::SemanticValue::encode_semantic(value, encoder);
+            }
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ErrorDocument;
+impl ErrorDocument {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self
+    }
+    #[must_use]
+    pub fn content_id(&self) -> ::pulsars_hir::ContentId {
+        <Self as ::pulsars_hir::SemanticValue>::content_id(self, HIR_SCHEMA)
+    }
+}
+impl ::pulsars_hir::SemanticValue for ErrorDocument {
+    fn encode_semantic(&self, encoder: &mut ::pulsars_hir::SemanticEncoder) {
+        encoder.u8(1);
+        encoder.u32(HirTarget::ErrorDocument as u32);
+        encoder.u64(0);
     }
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -251,16 +311,40 @@ impl ::pulsars_hir::SemanticValue for Object {
         }
     }
 }
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct UnknownValue;
+impl UnknownValue {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self
+    }
+    #[must_use]
+    pub fn content_id(&self) -> ::pulsars_hir::ContentId {
+        <Self as ::pulsars_hir::SemanticValue>::content_id(self, HIR_SCHEMA)
+    }
+}
+impl ::pulsars_hir::SemanticValue for UnknownValue {
+    fn encode_semantic(&self, encoder: &mut ::pulsars_hir::SemanticEncoder) {
+        encoder.u8(1);
+        encoder.u32(HirTarget::UnknownValue as u32);
+        encoder.u64(0);
+    }
+}
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Value(::std::sync::Arc<ValueVariant>);
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ValueVariant {
     Object(Object),
+    UnknownValue(UnknownValue),
 }
 impl Value {
     #[must_use]
     pub fn object(value: Object) -> Self {
         Self(::std::sync::Arc::new(ValueVariant::Object(value)))
+    }
+    #[must_use]
+    pub fn unknown_value(value: UnknownValue) -> Self {
+        Self(::std::sync::Arc::new(ValueVariant::UnknownValue(value)))
     }
     #[must_use]
     pub fn variant(&self) -> &ValueVariant {
@@ -278,6 +362,10 @@ impl ::pulsars_hir::SemanticValue for Value {
         match self.variant() {
             ValueVariant::Object(value) => {
                 encoder.u32(HirTarget::Object as u32);
+                ::pulsars_hir::SemanticValue::encode_semantic(value, encoder);
+            }
+            ValueVariant::UnknownValue(value) => {
+                encoder.u32(HirTarget::UnknownValue as u32);
                 ::pulsars_hir::SemanticValue::encode_semantic(value, encoder);
             }
         }

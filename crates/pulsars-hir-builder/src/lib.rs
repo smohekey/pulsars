@@ -85,7 +85,13 @@ pub fn named(name: impl Into<String>, value: Value) -> Fields {
 			name: name.into(),
 			value,
 		}],
+		propagate_failure: false,
 	}
+}
+
+/// Defines a zero-field product.
+pub const fn unit() -> Unit {
+	Unit
 }
 
 /// Defines an ordered category from independently named member targets.
@@ -96,6 +102,8 @@ pub fn category(members: impl LoweringMembers) -> Category {
 			.into_iter()
 			.map(|member| member.reference())
 			.collect(),
+		no_match: PolicySlot::Unspecified,
+		failure: PolicySlot::Unspecified,
 	}
 }
 
@@ -293,6 +301,7 @@ enum ValueKind {
 #[must_use]
 pub struct Fields {
 	fields: Vec<FieldExpression>,
+	propagate_failure: bool,
 }
 
 impl Fields {
@@ -302,6 +311,13 @@ impl Fields {
 			name: name.into(),
 			value,
 		});
+		self
+	}
+
+	/// Declares that committed construction failures escape to the enclosing
+	/// category recovery policy.
+	pub fn propagate_failure(mut self) -> Self {
+		self.propagate_failure = true;
 		self
 	}
 }
@@ -315,6 +331,64 @@ struct FieldExpression {
 #[must_use]
 pub struct Category {
 	members: Vec<LoweringRef>,
+	no_match: PolicySlot<NoMatchExpression>,
+	failure: PolicySlot<FailureExpression>,
+}
+
+impl Category {
+	/// Uses `target` only after every ordinary member returns `NoMatch`.
+	pub fn otherwise(mut self, target: Lowering) -> Self {
+		self
+			.no_match
+			.set(NoMatchExpression::Otherwise(target.reference()));
+		self
+	}
+
+	/// Declares that `NoMatch` escapes to the enclosing category.
+	pub fn propagate_no_match(mut self) -> Self {
+		self.no_match.set(NoMatchExpression::Propagate);
+		self
+	}
+
+	/// Uses `target` after committed construction fails.
+	pub fn recover_with(mut self, target: Lowering) -> Self {
+		self
+			.failure
+			.set(FailureExpression::RecoverWith(target.reference()));
+		self
+	}
+
+	/// Declares that committed construction failure escapes to the enclosing
+	/// category.
+	pub fn propagate_failure(mut self) -> Self {
+		self.failure.set(FailureExpression::Propagate);
+		self
+	}
+}
+
+enum PolicySlot<T> {
+	Unspecified,
+	Set(T),
+	Duplicate,
+}
+
+impl<T> PolicySlot<T> {
+	fn set(&mut self, value: T) {
+		*self = match self {
+			Self::Unspecified => Self::Set(value),
+			Self::Set(_) | Self::Duplicate => Self::Duplicate,
+		};
+	}
+}
+
+enum NoMatchExpression {
+	Propagate,
+	Otherwise(LoweringRef),
+}
+
+enum FailureExpression {
+	Propagate,
+	RecoverWith(LoweringRef),
 }
 
 /// Tuple conversion used by [`category`].
@@ -344,13 +418,30 @@ pub trait IntoLoweringBody: private::Sealed {
 
 impl IntoLoweringBody for Fields {
 	fn into_lowering_body(self) -> LoweringBody {
-		LoweringBody(BodyKind::Product(self.fields))
+		LoweringBody(BodyKind::Product {
+			fields: self.fields,
+			propagate_failure: self.propagate_failure,
+		})
 	}
 }
 
 impl IntoLoweringBody for Category {
 	fn into_lowering_body(self) -> LoweringBody {
-		LoweringBody(BodyKind::Category(self.members))
+		LoweringBody(BodyKind::Category {
+			members: self.members,
+			no_match: self.no_match,
+			failure: self.failure,
+		})
+	}
+}
+
+/// A zero-field product body returned by [`unit`].
+#[must_use]
+pub struct Unit;
+
+impl IntoLoweringBody for Unit {
+	fn into_lowering_body(self) -> LoweringBody {
+		LoweringBody(BodyKind::Unit)
 	}
 }
 
@@ -359,6 +450,7 @@ mod private {
 
 	impl Sealed for super::Fields {}
 	impl Sealed for super::Category {}
+	impl Sealed for super::Unit {}
 }
 
 /// Opaque lowering body used by the sealed [`IntoLoweringBody`] protocol.
@@ -366,8 +458,16 @@ mod private {
 pub struct LoweringBody(BodyKind);
 
 enum BodyKind {
-	Product(Vec<FieldExpression>),
-	Category(Vec<LoweringRef>),
+	Unit,
+	Product {
+		fields: Vec<FieldExpression>,
+		propagate_failure: bool,
+	},
+	Category {
+		members: Vec<LoweringRef>,
+		no_match: PolicySlot<NoMatchExpression>,
+		failure: PolicySlot<FailureExpression>,
+	},
 }
 
 struct PlanContext {
@@ -473,10 +573,23 @@ impl PlanContext {
 			targets.push(resolve_target(target, &ids)?);
 		}
 
+		validate_policy_cycles(&targets)?;
+		let outcomes = analyze_outcomes(&targets);
+		validate_outcome_policies(&targets, &outcomes)?;
+		let root_outcomes = outcomes[0];
+		if !root_outcomes.is_total() {
+			return Err(HirError::NonTotalRoot {
+				target: targets[0].name.clone(),
+				may_no_match: root_outcomes.may_no_match,
+				may_fail: root_outcomes.may_fail,
+			});
+		}
+
 		Ok(Hir {
 			name,
 			root: TargetId(0),
 			targets,
+			outcomes,
 		})
 	}
 }
@@ -484,14 +597,28 @@ impl PlanContext {
 impl BodyKind {
 	fn references(&self) -> Vec<LoweringRef> {
 		match self {
-			Self::Product(fields) => fields
+			Self::Unit => Vec::new(),
+			Self::Product { fields, .. } => fields
 				.iter()
 				.filter_map(|field| match &field.value.0 {
 					ValueKind::Target { target, .. } => Some(target.clone()),
 					ValueKind::Text { .. } => None,
 				})
 				.collect(),
-			Self::Category(members) => members.clone(),
+			Self::Category {
+				members,
+				no_match,
+				failure,
+			} => {
+				let mut references = members.clone();
+				if let PolicySlot::Set(NoMatchExpression::Otherwise(target)) = no_match {
+					references.push(target.clone());
+				}
+				if let PolicySlot::Set(FailureExpression::RecoverWith(target)) = failure {
+					references.push(target.clone());
+				}
+				references
+			}
 		}
 	}
 }
@@ -510,7 +637,11 @@ fn resolve_target(
 	})?;
 
 	let definition = match body {
-		BodyKind::Product(fields) => {
+		BodyKind::Unit => TargetDefinition::Unit,
+		BodyKind::Product {
+			fields,
+			propagate_failure,
+		} => {
 			let mut names = HashSet::new();
 			let mut resolved = Vec::with_capacity(fields.len());
 
@@ -564,9 +695,16 @@ fn resolve_target(
 				});
 			}
 
-			TargetDefinition::Product(resolved)
+			TargetDefinition::Product(Product {
+				fields: resolved,
+				propagate_failure: *propagate_failure,
+			})
 		}
-		BodyKind::Category(members) => {
+		BodyKind::Category {
+			members,
+			no_match,
+			failure,
+		} => {
 			let mut seen = HashSet::new();
 			let mut resolved = Vec::with_capacity(members.len());
 
@@ -582,7 +720,13 @@ fn resolve_target(
 				resolved.push(id);
 			}
 
-			TargetDefinition::Category(resolved)
+			let no_match = resolve_no_match_policy(target, no_match, ids)?;
+			let failure = resolve_failure_policy(target, failure, ids)?;
+			TargetDefinition::Category(CategoryDefinition {
+				members: resolved,
+				no_match,
+				failure,
+			})
 		}
 	};
 
@@ -593,12 +737,243 @@ fn resolve_target(
 	})
 }
 
+fn resolve_no_match_policy(
+	target: &Lowering,
+	policy: &PolicySlot<NoMatchExpression>,
+	ids: &HashMap<*const LoweringData, TargetId>,
+) -> Result<NoMatchPolicy, HirError> {
+	match policy {
+		PolicySlot::Unspecified => Ok(NoMatchPolicy::Unspecified),
+		PolicySlot::Duplicate => Err(HirError::DuplicateOutcomePolicy {
+			target: target.name().to_owned(),
+			outcome: Outcome::NoMatch,
+		}),
+		PolicySlot::Set(NoMatchExpression::Propagate) => Ok(NoMatchPolicy::Propagate),
+		PolicySlot::Set(NoMatchExpression::Otherwise(fallback)) => Ok(NoMatchPolicy::Otherwise(
+			resolve_policy_target(target, fallback, Outcome::NoMatch, ids)?,
+		)),
+	}
+}
+
+fn resolve_failure_policy(
+	target: &Lowering,
+	policy: &PolicySlot<FailureExpression>,
+	ids: &HashMap<*const LoweringData, TargetId>,
+) -> Result<FailurePolicy, HirError> {
+	match policy {
+		PolicySlot::Unspecified => Ok(FailurePolicy::Unspecified),
+		PolicySlot::Duplicate => Err(HirError::DuplicateOutcomePolicy {
+			target: target.name().to_owned(),
+			outcome: Outcome::Failed,
+		}),
+		PolicySlot::Set(FailureExpression::Propagate) => Ok(FailurePolicy::Propagate),
+		PolicySlot::Set(FailureExpression::RecoverWith(recovery)) => Ok(FailurePolicy::RecoverWith(
+			resolve_policy_target(target, recovery, Outcome::Failed, ids)?,
+		)),
+	}
+}
+
+fn resolve_policy_target(
+	target: &Lowering,
+	policy_target: &LoweringRef,
+	outcome: Outcome,
+	ids: &HashMap<*const LoweringData, TargetId>,
+) -> Result<TargetId, HirError> {
+	let policy_target = policy_target.upgrade()?;
+	if target.input_type() != policy_target.input_type() {
+		return Err(HirError::IncompatiblePolicyInput {
+			target: target.name().to_owned(),
+			outcome,
+			policy_target: policy_target.name().to_owned(),
+			expected: target.input_type(),
+			actual: policy_target.input_type(),
+		});
+	}
+	Ok(ids[&pointer_key(&policy_target)])
+}
+
+fn analyze_outcomes(targets: &[Target]) -> Vec<OutcomeSummary> {
+	let mut outcomes = vec![OutcomeSummary::default(); targets.len()];
+	loop {
+		let mut changed = false;
+		for (index, target) in targets.iter().enumerate() {
+			let next = match &target.definition {
+				TargetDefinition::Unit => OutcomeSummary::default(),
+				TargetDefinition::Product(product) => OutcomeSummary {
+					may_no_match: false,
+					may_fail: product_may_fail(product, &outcomes),
+				},
+				TargetDefinition::Category(category) => {
+					category_outcomes(target, category, targets, &outcomes)
+				}
+			};
+			if outcomes[index] != next {
+				outcomes[index] = next;
+				changed = true;
+			}
+		}
+		if !changed {
+			return outcomes;
+		}
+	}
+}
+
+fn product_may_fail(product: &Product, outcomes: &[OutcomeSummary]) -> bool {
+	product.fields.iter().any(|field| {
+		field.cardinality == Cardinality::One
+			|| match field.value {
+				FieldValue::Target { target, .. } => {
+					let target = outcomes[target.0];
+					target.may_no_match || target.may_fail
+				}
+				FieldValue::Text { .. } => false,
+			}
+	})
+}
+
+fn category_outcomes(
+	target: &Target,
+	category: &CategoryDefinition,
+	targets: &[Target],
+	outcomes: &[OutcomeSummary],
+) -> OutcomeSummary {
+	let ordinary_may_no_match = category.members.iter().all(|member| {
+		targets[member.0].input_type != target.input_type || outcomes[member.0].may_no_match
+	});
+	let (may_no_match, fallback_may_fail) = if ordinary_may_no_match {
+		match category.no_match {
+			NoMatchPolicy::Unspecified | NoMatchPolicy::Propagate => (true, false),
+			NoMatchPolicy::Otherwise(target) => {
+				let fallback = outcomes[target.0];
+				(fallback.may_no_match, fallback.may_fail)
+			}
+		}
+	} else {
+		(false, false)
+	};
+	let committed_may_fail = fallback_may_fail
+		|| category
+			.members
+			.iter()
+			.any(|member| outcomes[member.0].may_fail);
+	let may_fail = if committed_may_fail {
+		match category.failure {
+			FailurePolicy::Unspecified | FailurePolicy::Propagate => true,
+			FailurePolicy::RecoverWith(target) => {
+				let recovery = outcomes[target.0];
+				recovery.may_no_match || recovery.may_fail
+			}
+		}
+	} else {
+		false
+	};
+
+	OutcomeSummary {
+		may_no_match,
+		may_fail,
+	}
+}
+
+fn validate_outcome_policies(
+	targets: &[Target],
+	outcomes: &[OutcomeSummary],
+) -> Result<(), HirError> {
+	for target in targets {
+		match &target.definition {
+			TargetDefinition::Unit => {}
+			TargetDefinition::Product(product) => {
+				if product_may_fail(product, outcomes) && !product.propagate_failure {
+					return Err(HirError::MissingOutcomePolicy {
+						target: target.name.clone(),
+						outcome: Outcome::Failed,
+					});
+				}
+			}
+			TargetDefinition::Category(category) => {
+				let ordinary_may_no_match = category.members.iter().all(|member| {
+					targets[member.0].input_type != target.input_type || outcomes[member.0].may_no_match
+				});
+				if ordinary_may_no_match && category.no_match == NoMatchPolicy::Unspecified {
+					return Err(HirError::MissingOutcomePolicy {
+						target: target.name.clone(),
+						outcome: Outcome::NoMatch,
+					});
+				}
+				let fallback_may_fail = if ordinary_may_no_match {
+					match category.no_match {
+						NoMatchPolicy::Otherwise(target) => outcomes[target.0].may_fail,
+						NoMatchPolicy::Unspecified | NoMatchPolicy::Propagate => false,
+					}
+				} else {
+					false
+				};
+				let committed_may_fail = fallback_may_fail
+					|| category
+						.members
+						.iter()
+						.any(|member| outcomes[member.0].may_fail);
+				if committed_may_fail && category.failure == FailurePolicy::Unspecified {
+					return Err(HirError::MissingOutcomePolicy {
+						target: target.name.clone(),
+						outcome: Outcome::Failed,
+					});
+				}
+			}
+		}
+	}
+	Ok(())
+}
+
+fn validate_policy_cycles(targets: &[Target]) -> Result<(), HirError> {
+	fn visit(
+		id: TargetId,
+		targets: &[Target],
+		states: &mut [u8],
+		stack: &mut Vec<TargetId>,
+	) -> Option<Vec<String>> {
+		if states[id.0] == 1 {
+			let start = stack.iter().position(|candidate| *candidate == id).unwrap();
+			return Some(
+				stack[start..]
+					.iter()
+					.map(|target| targets[target.0].name.clone())
+					.collect(),
+			);
+		}
+		if states[id.0] == 2 {
+			return None;
+		}
+
+		states[id.0] = 1;
+		stack.push(id);
+		if let TargetDefinition::Category(category) = &targets[id.0].definition {
+			for target in category.policy_targets() {
+				if let Some(cycle) = visit(target, targets, states, stack) {
+					return Some(cycle);
+				}
+			}
+		}
+		stack.pop();
+		states[id.0] = 2;
+		None
+	}
+
+	let mut states = vec![0; targets.len()];
+	for index in 0..targets.len() {
+		if let Some(targets) = visit(TargetId(index), targets, &mut states, &mut Vec::new()) {
+			return Err(HirError::CyclicOutcomePolicies { targets });
+		}
+	}
+	Ok(())
+}
+
 /// A complete, root-reachable build-time HIR and lowering graph.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Hir {
 	name: String,
 	root: TargetId,
 	targets: Vec<Target>,
+	outcomes: Vec<OutcomeSummary>,
 }
 
 impl Hir {
@@ -618,6 +993,18 @@ impl Hir {
 	#[must_use]
 	pub fn targets(&self) -> &[Target] {
 		&self.targets
+	}
+
+	/// Escaping outcomes computed for one resolved target.
+	#[must_use]
+	pub fn outcomes(&self, target: TargetId) -> OutcomeSummary {
+		self.outcomes[target.0]
+	}
+
+	/// Escaping outcomes computed for the selected root.
+	#[must_use]
+	pub fn root_outcomes(&self) -> OutcomeSummary {
+		self.outcomes(self.root)
 	}
 
 	/// Looks up a reachable target by its language-defined name.
@@ -646,8 +1033,9 @@ impl fmt::Display for Hir {
 				target.name, target.input_type.language, target.input_type.name
 			)?;
 			match &target.definition {
-				TargetDefinition::Product(fields) => {
-					for field in fields {
+				TargetDefinition::Unit => writeln!(formatter, "  unit")?,
+				TargetDefinition::Product(product) => {
+					for field in &product.fields {
 						match &field.value {
 							FieldValue::Target { role, target } => writeln!(
 								formatter,
@@ -661,13 +1049,38 @@ impl fmt::Display for Hir {
 							)?,
 						}
 					}
+					if product.propagate_failure {
+						writeln!(formatter, "  on Failed: propagate")?;
+					}
 				}
-				TargetDefinition::Category(members) => {
+				TargetDefinition::Category(category) => {
 					write!(formatter, "  category:")?;
-					for member in members {
+					for member in &category.members {
 						write!(formatter, " {}", self.targets[member.0].name)?;
 					}
 					writeln!(formatter)?;
+					match category.no_match {
+						NoMatchPolicy::Unspecified => {}
+						NoMatchPolicy::Propagate => {
+							writeln!(formatter, "  on NoMatch: propagate")?;
+						}
+						NoMatchPolicy::Otherwise(target) => writeln!(
+							formatter,
+							"  on NoMatch: otherwise {}",
+							self.targets[target.0].name
+						)?,
+					}
+					match category.failure {
+						FailurePolicy::Unspecified => {}
+						FailurePolicy::Propagate => {
+							writeln!(formatter, "  on Failed: propagate")?;
+						}
+						FailurePolicy::RecoverWith(target) => writeln!(
+							formatter,
+							"  on Failed: recover with {}",
+							self.targets[target.0].name
+						)?,
+					}
 				}
 			}
 		}
@@ -693,10 +1106,116 @@ pub struct Target {
 /// Resolved shape of a target.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TargetDefinition {
+	/// A generated zero-field product.
+	Unit,
 	/// A generated product with ordered fields.
-	Product(Vec<Field>),
-	/// An ordered generated sum of independently defined targets.
-	Category(Vec<TargetId>),
+	Product(Product),
+	/// An ordered generated sum with explicit outcome policies.
+	Category(CategoryDefinition),
+}
+
+/// Resolved generated product and its escaping-failure declaration.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Product {
+	/// Ordered generated fields.
+	pub fields: Vec<Field>,
+	/// Whether committed failure may escape to an enclosing category.
+	pub propagate_failure: bool,
+}
+
+/// Resolved generated category, preserving ordinary matching order separately
+/// from fallback and recovery targets.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CategoryDefinition {
+	/// Ordinary members in authored matching order.
+	pub members: Vec<TargetId>,
+	/// Behavior after every ordinary member returns `NoMatch`.
+	pub no_match: NoMatchPolicy,
+	/// Behavior after committed construction fails.
+	pub failure: FailurePolicy,
+}
+
+impl CategoryDefinition {
+	fn policy_targets(&self) -> impl Iterator<Item = TargetId> {
+		let no_match = match self.no_match {
+			NoMatchPolicy::Otherwise(target) => Some(target),
+			NoMatchPolicy::Unspecified | NoMatchPolicy::Propagate => None,
+		};
+		let failure = match self.failure {
+			FailurePolicy::RecoverWith(target) => Some(target),
+			FailurePolicy::Unspecified | FailurePolicy::Propagate => None,
+		};
+		no_match.into_iter().chain(failure)
+	}
+
+	fn variant_targets(&self) -> Vec<TargetId> {
+		let mut variants = self.members.clone();
+		for target in self.policy_targets() {
+			if !variants.contains(&target) {
+				variants.push(target);
+			}
+		}
+		variants
+	}
+}
+
+/// Resolved behavior when every ordinary category member returns `NoMatch`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoMatchPolicy {
+	/// No behavior was declared. Validation accepts this only when the outcome
+	/// cannot occur.
+	Unspecified,
+	/// Propagate `NoMatch` to the enclosing category.
+	Propagate,
+	/// Invoke a named fallback target on the category's original syntax input.
+	Otherwise(TargetId),
+}
+
+/// Resolved behavior after committed construction failure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FailurePolicy {
+	/// No behavior was declared. Validation accepts this only when the outcome
+	/// cannot occur.
+	Unspecified,
+	/// Propagate failure to the enclosing category.
+	Propagate,
+	/// Invoke a named recovery target on the category's original syntax input.
+	RecoverWith(TargetId),
+}
+
+/// A lowering outcome that can escape one target.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome {
+	/// The target did not commit to its syntax input.
+	NoMatch,
+	/// The target committed but construction failed.
+	Failed,
+}
+
+impl fmt::Display for Outcome {
+	fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+		match self {
+			Self::NoMatch => formatter.write_str("NoMatch"),
+			Self::Failed => formatter.write_str("Failed"),
+		}
+	}
+}
+
+/// Fixed-point summary of outcomes that can escape one target.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OutcomeSummary {
+	/// Whether this target can return `NoMatch`.
+	pub may_no_match: bool,
+	/// Whether committed failure can escape this target.
+	pub may_fail: bool,
+}
+
+impl OutcomeSummary {
+	/// Whether neither lowering outcome can escape.
+	#[must_use]
+	pub const fn is_total(self) -> bool {
+		!self.may_no_match && !self.may_fail
+	}
 }
 
 /// One resolved product field.
@@ -793,6 +1312,56 @@ pub enum HirError {
 		target: String,
 		/// Repeated member target.
 		member: String,
+	},
+	/// A category declared two handlers for one outcome.
+	#[error("lowering category `{target}` declares more than one {outcome} policy")]
+	DuplicateOutcomePolicy {
+		/// Category target.
+		target: String,
+		/// Duplicated outcome.
+		outcome: Outcome,
+	},
+	/// A potentially escaping outcome has no explicit behavior.
+	#[error("lowering target `{target}` can return {outcome} but declares no policy")]
+	MissingOutcomePolicy {
+		/// Target requiring an outcome policy.
+		target: String,
+		/// Potentially escaping outcome.
+		outcome: Outcome,
+	},
+	/// A category policy target does not accept the category's original input.
+	#[error(
+		"lowering category `{target}` handles {outcome} with `{policy_target}`, which accepts {actual:?} instead of {expected:?}"
+	)]
+	IncompatiblePolicyInput {
+		/// Category target.
+		target: String,
+		/// Outcome handled by the policy.
+		outcome: Outcome,
+		/// Incompatible policy target.
+		policy_target: String,
+		/// Category input type.
+		expected: AstTypeId,
+		/// Policy-target input type.
+		actual: AstTypeId,
+	},
+	/// Outcome policies recursively invoke one another without consuming syntax.
+	#[error("cyclic lowering outcome policies do not terminate: {targets:?}")]
+	CyclicOutcomePolicies {
+		/// Targets in the policy cycle.
+		targets: Vec<String>,
+	},
+	/// The selected public root can still return a private control-flow outcome.
+	#[error(
+		"root lowering target `{target}` is not total (may_no_match={may_no_match}, may_fail={may_fail})"
+	)]
+	NonTotalRoot {
+		/// Selected root target.
+		target: String,
+		/// Whether `NoMatch` can escape.
+		may_no_match: bool,
+		/// Whether committed failure can escape.
+		may_fail: bool,
 	},
 }
 

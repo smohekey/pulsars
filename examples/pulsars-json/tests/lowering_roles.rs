@@ -1,23 +1,45 @@
 use pulsars_hir_builder::{
-	category, lowering, named, Cardinality, FieldValue, Input, Lowering, LoweringPlan,
+	category, lowering, named, unit, Cardinality, FieldValue, Input, Lowering, LoweringPlan,
 	TargetDefinition,
 };
 use pulsars_json::ast::{self, MemberRoles, ObjectRoles, Value};
 
+fn document() -> Lowering {
+	lowering("document", |_object: Input<ast::Object>| {
+		category((object(),))
+			.otherwise(error_document())
+			.recover_with(error_document())
+	})
+}
+
+fn error_document() -> Lowering {
+	lowering("error-document", |_object: Input<ast::Object>| unit())
+}
+
 fn object() -> Lowering {
 	lowering("object", |object: Input<ast::Object>| {
-		named("members", object.members().lower_with(member()))
+		named("members", object.members().lower_with(member())).propagate_failure()
 	})
 }
 
 fn member() -> Lowering {
 	lowering("member", |member: Input<ast::Member>| {
-		named("key", member.key().text()).named("value", member.value().lower_with(value()))
+		named("key", member.key().text())
+			.named("value", member.value().lower_with(value()))
+			.propagate_failure()
 	})
 }
 
 fn value() -> Lowering {
-	lowering("value", |_value: Input<ast::Value>| category((object(),)))
+	lowering("value", |_value: Input<ast::Value>| {
+		category((object(),))
+			.otherwise(unknown_value())
+			.recover_with(unknown_value())
+	})
+}
+
+fn unknown_value() -> Lowering {
+	lowering("unknown-value", |_value: Input<ast::Value>| unit())
 }
 
 #[test]
@@ -27,20 +49,28 @@ fn generated_roles_project_runtime_nodes_and_symbolic_inputs() {
 	};
 	assert_eq!(ObjectRoles::members(&parsed).count(), 1);
 
-	let hir = LoweringPlan::build((), |hir| hir.name("json-fixture").root(object())).unwrap();
+	let hir = LoweringPlan::build((), |hir| hir.name("json-fixture").root(document())).unwrap();
 	assert_eq!(
 		hir
 			.targets()
 			.iter()
 			.map(|target| target.name.as_str())
 			.collect::<Vec<_>>(),
-		["object", "member", "value"]
+		[
+			"document",
+			"object",
+			"error-document",
+			"member",
+			"value",
+			"unknown-value",
+		]
 	);
 
 	let (_, object) = hir.target("object").unwrap();
-	let TargetDefinition::Product(fields) = &object.definition else {
+	let TargetDefinition::Product(product) = &object.definition else {
 		panic!("object should be a product");
 	};
+	let fields = &product.fields;
 	assert_eq!(fields[0].name, "members");
 	assert_eq!(fields[0].cardinality, Cardinality::Many);
 	assert!(matches!(
@@ -50,9 +80,10 @@ fn generated_roles_project_runtime_nodes_and_symbolic_inputs() {
 	));
 
 	let (_, member) = hir.target("member").unwrap();
-	let TargetDefinition::Product(fields) = &member.definition else {
+	let TargetDefinition::Product(product) = &member.definition else {
 		panic!("member should be a product");
 	};
+	let fields = &product.fields;
 	assert_eq!(
 		fields
 			.iter()

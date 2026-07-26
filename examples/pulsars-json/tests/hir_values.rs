@@ -2,7 +2,10 @@ mod hir {
 	include!("generated/json_hir.rs");
 }
 
-use hir::{HirField, HirTarget, Member, Object, Value, ValueVariant, HIR_NAME, HIR_SCHEMA};
+use hir::{
+	Document, ErrorDocument, HirField, HirTarget, Member, Object, UnknownValue, Value, ValueVariant,
+	HIR_NAME, HIR_SCHEMA,
+};
 use pulsars_hir::{HirStep, Origin, Origins};
 use pulsars_json::{
 	ast::{self, SyntaxRole},
@@ -20,20 +23,44 @@ fn object_with_key(key: &str) -> Object {
 #[test]
 fn generated_values_have_the_intended_public_api() {
 	let object = object_with_key("answer");
-	let _: &hir::HirRoot = &object;
+	let root = Document::object(object.clone());
+	let _: &hir::HirRoot = &root;
 
 	assert_eq!(HIR_NAME, "json-fixture");
 	assert_ne!(HIR_SCHEMA.as_bytes(), &[0; 32]);
 	assert_eq!(HirTarget::Object.name(), "object");
-	assert_eq!(HirTarget::Object.id(), pulsars_hir::HirTargetId::new(1));
+	assert_eq!(HirTarget::Object.id(), pulsars_hir::HirTargetId::new(3));
 	assert_eq!(HirField::MemberValue.name(), "value");
 	assert_eq!(HirField::MemberValue.id(), pulsars_hir::HirFieldId::new(1));
 	assert_eq!(HirField::MemberValue.owner(), HirTarget::Member);
+	let error_document = ErrorDocument::new();
+	assert_eq!(
+		Document::error_document(error_document),
+		Document::ErrorDocument(ErrorDocument)
+	);
+	assert_ne!(
+		root.content_id(),
+		Document::error_document(error_document).content_id()
+	);
+	assert_eq!(
+		error_document.content_id(),
+		ErrorDocument::new().content_id()
+	);
+	let unknown = Value::unknown_value(UnknownValue::new());
+	assert!(matches!(
+		unknown.variant(),
+		ValueVariant::UnknownValue(value)
+			if value.content_id() == UnknownValue::new().content_id()
+	));
 
 	let member = &object.members()[0];
 	assert_eq!(member.key(), "answer");
 	match member.value().variant() {
 		ValueVariant::Object(nested) => assert!(nested.members().is_empty()),
+		ValueVariant::UnknownValue(value) => {
+			assert_eq!(value, &UnknownValue::new());
+			panic!("explicitly constructed object became an unknown value");
+		}
 	}
 }
 

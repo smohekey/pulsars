@@ -1,7 +1,8 @@
 use pulsars_hir_builder::{
-	category, lowering, named, with_config, AstNode, AstRole, AstTypeId, Cardinality, FieldValue,
-	HirError, HirGenerateError, Input, Lowering, LoweringPlan, Many, NodeRoleTarget, One, Optional,
-	RoleSource, TargetDefinition, TokenRoleTarget, Tokens,
+	category, lowering, named, unit, with_config, AstNode, AstRole, AstTypeId, Cardinality,
+	FailurePolicy, FieldValue, HirError, HirGenerateError, Input, Lowering, LoweringPlan, Many,
+	NoMatchPolicy, NodeRoleTarget, One, Optional, Outcome, RoleSource, TargetDefinition,
+	TokenRoleTarget, Tokens,
 };
 use pulsars_syntax::Handle;
 
@@ -246,34 +247,52 @@ fn program() -> Lowering {
 fn command() -> Lowering {
 	lowering("command", |_command: Input<ast::Command>| {
 		category((let_command(), application()))
+			.otherwise(unknown_command())
+			.recover_with(unknown_command())
 	})
+}
+
+fn unknown_command() -> Lowering {
+	lowering("unknown-command", |_command: Input<ast::Command>| unit())
 }
 
 fn let_command() -> Lowering {
 	lowering("let-command", |command: Input<ast::LetCommand>| {
 		named("name", command.name().lower_with(name()))
 			.named("values", command.values().lower_with(expression()))
+			.propagate_failure()
 	})
 }
 
 fn application() -> Lowering {
 	lowering("application", |application: Input<ast::Application>| {
-		named("callee", application.callee().lower_with(expression())).named(
-			"arguments",
-			application.arguments().lower_with(expression()),
-		)
+		named("callee", application.callee().lower_with(expression()))
+			.named(
+				"arguments",
+				application.arguments().lower_with(expression()),
+			)
+			.propagate_failure()
 	})
 }
 
 fn expression() -> Lowering {
 	lowering("expression", |_expression: Input<ast::Expression>| {
 		category((name(), application()))
+			.otherwise(unknown_expression())
+			.recover_with(unknown_expression())
 	})
+}
+
+fn unknown_expression() -> Lowering {
+	lowering(
+		"unknown-expression",
+		|_expression: Input<ast::Expression>| unit(),
+	)
 }
 
 fn name() -> Lowering {
 	lowering("name", |name: Input<ast::Word>| {
-		named("text", name.value().text())
+		named("text", name.value().text()).propagate_failure()
 	})
 }
 
@@ -304,15 +323,18 @@ fn builds_a_recursive_root_reachable_plan() {
 			"command",
 			"let-command",
 			"application",
+			"unknown-command",
 			"name",
 			"expression",
+			"unknown-expression",
 		]
 	);
 
 	let (_, program) = hir.target("program").unwrap();
-	let TargetDefinition::Product(fields) = &program.definition else {
+	let TargetDefinition::Product(product) = &program.definition else {
 		panic!("program should be a product");
 	};
+	let fields = &product.fields;
 	assert_eq!(fields.len(), 1);
 	assert_eq!(fields[0].name, "commands");
 	assert_eq!(fields[0].cardinality, Cardinality::Many);
@@ -323,21 +345,33 @@ fn builds_a_recursive_root_reachable_plan() {
 	));
 
 	let (_, command) = hir.target("command").unwrap();
-	let TargetDefinition::Category(members) = &command.definition else {
+	let TargetDefinition::Category(category) = &command.definition else {
 		panic!("command should be a category");
 	};
 	assert_eq!(
-		members
+		category
+			.members
 			.iter()
 			.map(|member| hir.targets()[member.0].name.as_str())
 			.collect::<Vec<_>>(),
 		["let-command", "application"]
 	);
+	assert!(matches!(
+		category.no_match,
+		NoMatchPolicy::Otherwise(target)
+			if hir.targets()[target.0].name == "unknown-command"
+	));
+	assert!(matches!(
+		category.failure,
+		FailurePolicy::RecoverWith(target)
+			if hir.targets()[target.0].name == "unknown-command"
+	));
 
 	let (_, application) = hir.target("application").unwrap();
-	let TargetDefinition::Product(fields) = &application.definition else {
+	let TargetDefinition::Product(product) = &application.definition else {
 		panic!("application should be a product");
 	};
+	let fields = &product.fields;
 	assert_eq!(
 		fields
 			.iter()
@@ -369,16 +403,27 @@ fn renders_an_inspectable_deterministic_graph() {
 			"  commands: many command <- commands\n",
 			"target command <- fixture::command\n",
 			"  category: let-command application\n",
+			"  on NoMatch: otherwise unknown-command\n",
+			"  on Failed: recover with unknown-command\n",
 			"target let-command <- fixture::let-command\n",
 			"  name: one name <- name\n",
 			"  values: many expression <- values\n",
+			"  on Failed: propagate\n",
 			"target application <- fixture::application\n",
 			"  callee: one expression <- callee\n",
 			"  arguments: many expression <- arguments\n",
+			"  on Failed: propagate\n",
+			"target unknown-command <- fixture::command\n",
+			"  unit\n",
 			"target name <- fixture::word\n",
 			"  text: one text <- value\n",
+			"  on Failed: propagate\n",
 			"target expression <- fixture::expression\n",
 			"  category: name application\n",
+			"  on NoMatch: otherwise unknown-expression\n",
+			"  on Failed: recover with unknown-expression\n",
+			"target unknown-expression <- fixture::expression\n",
+			"  unit\n",
 		)
 	);
 }
@@ -390,9 +435,10 @@ fn reads_plan_configuration_without_putting_it_in_the_authoring_api() {
 	}
 
 	let hir = LoweringPlan::build(Config { name: "configured" }, |hir| {
+		let configured = lowering("configured", |_word: Input<ast::Word>| unit());
 		hir
 			.name(with_config::<Config, _>(|config| config.name))
-			.root(name())
+			.root(configured)
 	})
 	.unwrap();
 
@@ -413,9 +459,10 @@ fn preserves_optional_node_and_many_token_cardinality() {
 
 	let hir = LoweringPlan::build((), |hir| hir.name("fixture").root(cardinalities())).unwrap();
 	let (_, target) = hir.target("cardinalities").unwrap();
-	let TargetDefinition::Product(fields) = &target.definition else {
+	let TargetDefinition::Product(product) = &target.definition else {
 		panic!("cardinalities should be a product");
 	};
+	let fields = &product.fields;
 
 	assert_eq!(
 		fields
@@ -441,6 +488,186 @@ fn preserves_optional_node_and_many_token_cardinality() {
 	assert!(source.contains("pub fn optional_command(&self) -> ::std::option::Option<&Command>"));
 	assert!(source.contains("words: ::std::sync::Arc<[::pulsars_hir::Text]>"));
 	assert!(source.contains("pub fn words(&self) -> &[::pulsars_hir::Text]"));
+}
+
+#[test]
+fn unit_is_a_total_zero_field_product() {
+	fn noop() -> Lowering {
+		lowering("noop", |_word: Input<ast::Word>| unit())
+	}
+
+	let hir = LoweringPlan::build((), |hir| hir.name("fixture").root(noop())).unwrap();
+	assert!(matches!(
+		hir.target("noop").unwrap().1.definition,
+		TargetDefinition::Unit
+	));
+	assert!(hir.root_outcomes().is_total());
+
+	let source = hir.generate().unwrap();
+	assert!(source.contains("pub struct Noop;"));
+	assert!(source.contains("pub const fn new() -> Self"));
+}
+
+#[test]
+fn requires_explicit_failure_propagation_from_a_fallible_product() {
+	fn fallible() -> Lowering {
+		lowering("fallible", |word: Input<ast::Word>| {
+			named("text", word.value().text())
+		})
+	}
+
+	assert_eq!(
+		LoweringPlan::build((), |hir| hir.name("fixture").root(fallible())).unwrap_err(),
+		HirError::MissingOutcomePolicy {
+			target: "fallible".into(),
+			outcome: Outcome::Failed,
+		}
+	);
+}
+
+#[test]
+fn rejects_an_outcome_that_can_escape_the_public_root() {
+	fn leaf() -> Lowering {
+		lowering("leaf", |_command: Input<ast::LetCommand>| unit())
+	}
+
+	fn root() -> Lowering {
+		lowering("root", |_command: Input<ast::Command>| {
+			category((leaf(),)).propagate_no_match()
+		})
+	}
+
+	assert_eq!(
+		LoweringPlan::build((), |hir| hir.name("fixture").root(root())).unwrap_err(),
+		HirError::NonTotalRoot {
+			target: "root".into(),
+			may_no_match: true,
+			may_fail: false,
+		}
+	);
+}
+
+#[test]
+fn a_total_same_input_member_proves_category_no_match_cannot_escape() {
+	fn leaf() -> Lowering {
+		lowering("same-input-leaf", |_command: Input<ast::Command>| unit())
+	}
+
+	fn root() -> Lowering {
+		lowering("same-input-root", |_command: Input<ast::Command>| {
+			category((leaf(),))
+		})
+	}
+
+	let hir = LoweringPlan::build((), |hir| hir.name("fixture").root(root())).unwrap();
+	assert!(hir.root_outcomes().is_total());
+	let TargetDefinition::Category(category) = &hir.target("same-input-root").unwrap().1.definition
+	else {
+		panic!("root should be a category");
+	};
+	assert_eq!(category.no_match, NoMatchPolicy::Unspecified);
+}
+
+#[test]
+fn validates_category_policy_declarations_and_inputs() {
+	fn leaf() -> Lowering {
+		lowering("leaf", |_command: Input<ast::LetCommand>| unit())
+	}
+
+	fn missing() -> Lowering {
+		lowering("missing", |_command: Input<ast::Command>| {
+			category((leaf(),))
+		})
+	}
+
+	assert_eq!(
+		LoweringPlan::build((), |hir| hir.name("fixture").root(missing())).unwrap_err(),
+		HirError::MissingOutcomePolicy {
+			target: "missing".into(),
+			outcome: Outcome::NoMatch,
+		}
+	);
+
+	fn fallible() -> Lowering {
+		lowering("fallible-member", |command: Input<ast::Command>| {
+			named("value", command.value().text()).propagate_failure()
+		})
+	}
+
+	fn missing_recovery() -> Lowering {
+		lowering("missing-recovery", |_command: Input<ast::Command>| {
+			category((fallible(),))
+		})
+	}
+
+	assert_eq!(
+		LoweringPlan::build((), |hir| hir.name("fixture").root(missing_recovery())).unwrap_err(),
+		HirError::MissingOutcomePolicy {
+			target: "missing-recovery".into(),
+			outcome: Outcome::Failed,
+		}
+	);
+
+	fn wrong_input() -> Lowering {
+		lowering("wrong-input", |_word: Input<ast::Word>| unit())
+	}
+
+	fn incompatible() -> Lowering {
+		lowering("incompatible", |_command: Input<ast::Command>| {
+			category((leaf(),)).otherwise(wrong_input())
+		})
+	}
+
+	assert_eq!(
+		LoweringPlan::build((), |hir| hir.name("fixture").root(incompatible())).unwrap_err(),
+		HirError::IncompatiblePolicyInput {
+			target: "incompatible".into(),
+			outcome: Outcome::NoMatch,
+			policy_target: "wrong-input".into(),
+			expected: ast::Command::AST_TYPE,
+			actual: ast::Word::AST_TYPE,
+		}
+	);
+
+	fn duplicate() -> Lowering {
+		lowering("duplicate-policy", |_command: Input<ast::Command>| {
+			category((leaf(),)).propagate_no_match().otherwise(leaf())
+		})
+	}
+
+	assert_eq!(
+		LoweringPlan::build((), |hir| hir.name("fixture").root(duplicate())).unwrap_err(),
+		HirError::DuplicateOutcomePolicy {
+			target: "duplicate-policy".into(),
+			outcome: Outcome::NoMatch,
+		}
+	);
+}
+
+#[test]
+fn rejects_policy_cycles_that_do_not_consume_syntax() {
+	fn leaf() -> Lowering {
+		lowering("cycle-leaf", |_command: Input<ast::Command>| unit())
+	}
+
+	fn first() -> Lowering {
+		lowering("first", |_command: Input<ast::Command>| {
+			category((leaf(),)).otherwise(second())
+		})
+	}
+
+	fn second() -> Lowering {
+		lowering("second", |_command: Input<ast::Command>| {
+			category((leaf(),)).otherwise(first())
+		})
+	}
+
+	assert_eq!(
+		LoweringPlan::build((), |hir| hir.name("fixture").root(first())).unwrap_err(),
+		HirError::CyclicOutcomePolicies {
+			targets: vec!["first".into(), "second".into()],
+		}
+	);
 }
 
 #[test]
@@ -581,10 +808,23 @@ fn rejects_a_recursive_family_without_one_category_root() {
 				"recursive",
 				program.recursive().lower_with(recursive_product()),
 			)
+			.propagate_failure()
 		})
 	}
 
-	let hir = LoweringPlan::build((), |hir| hir.name("fixture").root(recursive_product())).unwrap();
+	fn error_program() -> Lowering {
+		lowering("error-program", |_program: Input<ast::Program>| unit())
+	}
+
+	fn root() -> Lowering {
+		lowering("root", |_program: Input<ast::Program>| {
+			category((recursive_product(),))
+				.otherwise(error_program())
+				.recover_with(error_program())
+		})
+	}
+
+	let hir = LoweringPlan::build((), |hir| hir.name("fixture").root(root())).unwrap();
 
 	assert_eq!(
 		hir.generate().unwrap_err(),
@@ -599,11 +839,26 @@ fn rejects_a_recursive_family_without_one_category_root() {
 fn reports_names_that_cannot_generate_rust_identifiers() {
 	fn invalid_target() -> Lowering {
 		lowering("123", |word: Input<ast::Word>| {
-			named("text", word.value().text())
+			named("text", word.value().text()).propagate_failure()
 		})
 	}
 
-	let hir = LoweringPlan::build((), |hir| hir.name("fixture").root(invalid_target())).unwrap();
+	fn error_word() -> Lowering {
+		lowering("error-word", |_word: Input<ast::Word>| unit())
+	}
+
+	fn root_with_invalid_target() -> Lowering {
+		lowering("root", |_word: Input<ast::Word>| {
+			category((invalid_target(),))
+				.otherwise(error_word())
+				.recover_with(error_word())
+		})
+	}
+
+	let hir = LoweringPlan::build((), |hir| {
+		hir.name("fixture").root(root_with_invalid_target())
+	})
+	.unwrap();
 	assert_eq!(
 		hir.generate().unwrap_err(),
 		HirGenerateError::InvalidRustIdentifier { name: "123".into() }
@@ -611,11 +866,22 @@ fn reports_names_that_cannot_generate_rust_identifiers() {
 
 	fn invalid_field() -> Lowering {
 		lowering("name", |word: Input<ast::Word>| {
-			named("!!!", word.value().text())
+			named("!!!", word.value().text()).propagate_failure()
 		})
 	}
 
-	let hir = LoweringPlan::build((), |hir| hir.name("fixture").root(invalid_field())).unwrap();
+	fn root_with_invalid_field() -> Lowering {
+		lowering("root", |_word: Input<ast::Word>| {
+			category((invalid_field(),))
+				.otherwise(error_word())
+				.recover_with(error_word())
+		})
+	}
+
+	let hir = LoweringPlan::build((), |hir| {
+		hir.name("fixture").root(root_with_invalid_field())
+	})
+	.unwrap();
 	assert_eq!(
 		hir.generate().unwrap_err(),
 		HirGenerateError::InvalidRustIdentifier {

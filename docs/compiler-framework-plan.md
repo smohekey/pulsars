@@ -3,8 +3,8 @@
 ## Design and implementation plan
 
 **Status:** accepted design through Stage 4b. The conventional HIR data-generation slice and
-Stages 4b.1-4b.2 of the provenance foundation are implemented in the current branch; the
-remaining direct-lowering work is split into the reviewable implementation slices below.
+Stages 4b.1-4b.3 are implemented in the current branch; direct generated execution remains the
+next reviewable implementation slice below.
 
 **Scope:** reusable lowering, generated HIR, and incremental compiler infrastructure for
 Pulsars-generated languages.
@@ -1033,6 +1033,8 @@ Evidence:
 
 #### Stage 4b.3: outcome policies and totality
 
+**Implemented in the current branch.**
+
 - add the `unit()` target body;
 - add target-level `propagate_failure()`;
 - add category `otherwise`, `recover_with`, `propagate_no_match`, and
@@ -1040,6 +1042,19 @@ Evidence:
 - represent normal members separately from fallback and recovery targets in the resolved plan;
 - validate policy-target input compatibility and generated category membership; and
 - compute recursive `NoMatch`/`Failed` escape summaries to prove or reject root totality.
+
+Evidence:
+
+- generated zero-field products are public unit structs with `new()` and semantic content
+  identity;
+- resolved categories retain ordinary authored member order separately from fallback and recovery
+  targets, while generated category variants include each distinct policy target;
+- plan tests cover missing and duplicate declarations, incompatible policy input, explicit
+  propagation, total same-input members, non-total roots, and non-terminating policy cycles;
+- recursive fixed-point summaries promote dependent `NoMatch` to product failure and account for
+  required, optional, and repeated construction; and
+- the JSON fixture uses distinct ordinary, fallback, and recovery paths while preserving
+  conventional generated HIR values.
 
 #### Stage 4b.4: direct generated execution
 
@@ -1207,5 +1222,5 @@ The following should not be inferred from the prototype or silently settled duri
 - durable cache format and compaction; and
 - whether the Gitana adapter is retained.
 
-The next concrete implementation step is Stage 4b.3. Completing Stage 4b.2 does not by itself
-authorize the outcome-policy or direct-lowering slices that follow.
+The next concrete implementation step is Stage 4b.4. Completing Stage 4b.3 does not by itself
+authorize direct generated execution.
