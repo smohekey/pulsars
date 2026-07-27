@@ -997,13 +997,32 @@ created. They are not generated in `build.rs`, and the definition set does not c
 revision to the next. A producer is an async function with one `Query<D>` parameter and a
 `Product<O>` result. `D` describes the item shape of that producer's input population: it may be
 one artifact kind or, where a producer consumes a typed relation, a tuple of artifact kinds. `O`
-declares one output kind or a tuple of output kinds.
+describes the shape of one output row: it may be one artifact kind or a tuple of output kinds.
 
 `Query<D>` is a scoped set of immutable artifact entities, including when the common case happens
 to contain exactly one entity. Unlike a Bevy system query over one uniform world population, each
 producer receives the population induced for that producer by the current pull request and the
 upstream producer relationships. It does not see unrelated entities of the same kind. The exact
 entities consumed from that population form the invocation memo's dependency edges.
+
+`Product<O>` is likewise a scoped zero-to-many population. The producer determines the cardinality
+transformation: it may map one output row from each input row, filter rows, fan one row out into
+many, or reduce many input rows to one output row. For example, parsing commonly maps `N` source
+entities to `N` AST/diagnostic rows, while linking reduces `N` object-code entities to one
+executable:
+
+```rust
+async fn parse(
+    query: Query<Source>,
+) -> Product<(Ast, ParseDiagnostics)>;
+
+async fn link(
+    query: Query<ObjectCode>,
+) -> Product<Executable>;
+```
+
+The artifact kinds and producer edges are static; the number of input and product rows is
+revision-dependent.
 
 The registered producer signatures compose into a static type graph:
 
