@@ -956,11 +956,22 @@ not a second kind of stored value or dependency edge.
 Incremental identity and persistence are separate typed capabilities. Every artifact value
 provides the content identity used to address its entity and for output cutoff. A value opts into
 persistence separately by providing a deterministic codec which can reconstruct it from stored
-bytes. The exact trait names remain a public-API decision, but the conceptual split is:
+bytes. `ValueIdentity` is the shared identity contract for artifact values, resolved entity
+handles, inline scalars, and composite values:
 
 ```rust
+trait ValueIdentity {
+    fn value_id(&self) -> ValueId;
+}
+
 trait Artifact: Clone + Send + Sync + 'static {
     fn content_id(&self) -> ContentId;
+}
+
+impl<T: Artifact> ValueIdentity for T {
+    fn value_id(&self) -> ValueId {
+        ValueId::artifact::<T>(self.content_id())
+    }
 }
 
 trait PersistableArtifact: Artifact {
@@ -968,6 +979,13 @@ trait PersistableArtifact: Artifact {
     fn decode(bytes: &[u8]) -> Result<Self, DecodeError>;
 }
 ```
+
+`ValueId` is a typed, domain-separated deterministic identity suitable for equality, hashing, and
+canonical ordering. An artifact value derives it from its typed `ContentId`; an `Entity<T>` derives
+the same identity from the handle without loading `T`. Inline scalar implementations encode their
+canonical value, `Option<T>` distinguishes `None` from a tagged child identity, tuples combine
+their member identities in field order, and collections apply their declared sequence or set
+semantics. Equal `ValueId`s mean equal incremental values.
 
 `Clone` is the value-access contract: the engine owns cached immutable artifact values and returns
 `T` directly when an entity is loaded. Artifact authors make that clone appropriately cheap,
@@ -983,17 +1001,18 @@ struct Entity<T> {
 }
 ```
 
-`Entity<T>` contains no `T` and is cheap to copy or clone. Resolution memos, root bindings,
-invocation arguments, and durable references between artifacts store these handles. The active
-compiler context owns hydration and the in-memory value cache.
+`Entity<T>` contains no `T`, implements `ValueIdentity` from its typed content address, and is cheap
+to copy or clone. Resolution memos, root bindings, invocation arguments, and durable references
+between artifacts store these handles. The active compiler context owns hydration and the in-memory
+value cache.
 
 Output shape and resolved representation are related by `OutputValue`:
 
 ```rust
-trait OutputValue: Clone + Send + Sync + 'static {
-    type Resolved: Clone + Send + Sync + 'static;
+trait OutputValue: ValueIdentity + Clone + Send + Sync + 'static {
+    type Resolved: ValueIdentity + Clone + Send + Sync + 'static;
 
-    // Incremental-identity and engine-materialization hooks are omitted here.
+    // Engine-materialization hooks are omitted here.
 }
 
 struct Output<O: OutputValue> {
@@ -1027,7 +1046,7 @@ impl OutputValue for u32 {
 
 Output shapes compose structurally. The core generates tuple implementations through its supported
 arities. `Many<T>` preserves order and multiplicity, while `Set<T>` canonicalizes by stable
-incremental identity and removes duplicate members:
+incremental identity and removes duplicate members. Both are immutable and cheaply cloned:
 
 ```rust
 #[derive(Clone)]
@@ -1049,26 +1068,31 @@ impl<T: OutputValue> OutputValue for Set<T> {
 }
 ```
 
+`Many<T>` implements `ValueIdentity` by combining member identities in their supplied order,
+including repetitions. `Set<T>::from_iter` requires `T: ValueIdentity`, sorts by `ValueId`, removes
+equal identities, and stores the resulting canonical slice; its identity depends only on that
+membership. The same construction works for raw artifact values and resolved entity handles.
+
 For example, `Output<Ast>` contains the produced `Ast`, while successful invocation returns
 `Entity<Ast>`. `Output<(Ast, bool)>` contains `(Ast, bool)` and resolves to
 `(Entity<Ast>, bool)`. `Output<Many<Ast>>` resolves to `Many<Entity<Ast>>`, and
 `Output<Set<Ast>>` resolves to a canonically ordered, duplicate-free `Set<Entity<Ast>>`.
 
-Every `OutputValue` implementation supplies the engine's recursive materialization and stable
-incremental-identity behavior. Entity-backed produced leaves are content-addressed, interned, and
-replaced by typed handles; inline leaves retain their canonical scalar identity. Materialization
-happens only after the complete resolver returns `Ok(Output<O>)`, and the engine publishes the
-resolution memo only after the entire shape materializes successfully. A resolver error therefore
-cannot expose a partial output. Persistence remains independent. A non-persistable inline result is
-valid in memory but must be recomputed after restart when no durable representation can reconstruct
-it.
+`ValueIdentity` supplies stable incremental identity, while each `OutputValue` implementation
+supplies the engine's recursive materialization behavior. Entity-backed produced leaves are
+content-addressed, interned, and replaced by typed handles; inline leaves retain their canonical
+scalar identity. Materialization happens only after the complete resolver returns `Ok(Output<O>)`,
+and the engine publishes the resolution memo only after the entire shape materializes successfully.
+A resolver error therefore cannot expose a partial output. Persistence remains independent. A
+non-persistable inline result is valid in memory but must be recomputed after restart when no
+durable representation can reconstruct it.
 
 Input shape and resolved representation are described separately by `InputValue` because inputs
 also have selection and aggregation semantics:
 
 ```rust
 trait InputValue: Clone + Send + Sync + 'static {
-    type Resolved: Clone + Send + Sync + 'static;
+    type Resolved: ValueIdentity + Clone + Send + Sync + 'static;
 }
 
 struct Input<I: InputValue> {
@@ -1155,8 +1179,8 @@ value.
 The core provides an `Artifact` derive and canonical field-hashing support for the accepted
 language-independent field families, including primitives, ordered collections, `Arc<T>`, and
 `Entity<T>`. `Arc<T>` hashes the structural value of `T`, never the allocation address;
-`Entity<T>` hashes its typed content address, never the loaded `T`. Custom fields can implement the
-same identity capability explicitly. Identity support does not imply a persistence codec:
+`Entity<T>` hashes its typed content address, never the loaded `T`. Custom fields can implement
+`ValueIdentity` explicitly. Identity support does not imply a persistence codec:
 `PersistableArtifact` remains a separate opt-in capability.
 
 The in-memory core accepts either kind. On a fresh engine, a non-persistable dependency must be
