@@ -5,7 +5,7 @@
 
 use std::fmt;
 
-use pulsars_syntax::{Language, Node, Syntax, SyntaxKind, TokenKind};
+use pulsars_syntax::{Language, NonTrivialEvent, Syntax, SyntaxKind, TokenKind};
 use sha2::{Digest, Sha256};
 
 mod diagnostics;
@@ -141,33 +141,7 @@ pub fn syntax_semantic_eq<L>(left: &Syntax<L>, right: &Syntax<L>) -> bool
 where
 	L: Language,
 {
-	if left.kind() != right.kind() {
-		return false;
-	}
-
-	let mut left = left.children().iter().filter(|node| !is_trivia(node));
-	let mut right = right.children().iter().filter(|node| !is_trivia(node));
-
-	loop {
-		match (left.next(), right.next()) {
-			(None, None) => return true,
-			(Some(left), Some(right)) if node_semantic_eq(left, right) => {}
-			_ => return false,
-		}
-	}
-}
-
-fn node_semantic_eq<L>(left: &Node<L>, right: &Node<L>) -> bool
-where
-	L: Language,
-{
-	match (left, right) {
-		(Node::Token(left), Node::Token(right)) => {
-			left.kind() == right.kind() && left.value() == right.value()
-		}
-		(Node::Syntax(left), Node::Syntax(right)) => syntax_semantic_eq(left, right),
-		(Node::Token(_), Node::Syntax(_)) | (Node::Syntax(_), Node::Token(_)) => false,
-	}
+	left.non_trivial() == right.non_trivial()
 }
 
 /// Appends a trivia-insensitive green subtree to a HIR semantic encoding.
@@ -176,39 +150,18 @@ pub fn encode_syntax_semantic<L>(syntax: &Syntax<L>, encoder: &mut SemanticEncod
 where
 	L: Language,
 {
-	encoder.u8(1);
-	encoder.bytes(syntax.kind().name().as_bytes());
-	encoder.u64(
-		syntax
-			.children()
-			.iter()
-			.filter(|node| !is_trivia(node))
-			.count() as u64,
-	);
-	for child in syntax.children().iter().filter(|node| !is_trivia(node)) {
-		encode_syntax_node(child, encoder);
-	}
-}
-
-fn encode_syntax_node<L>(node: &Node<L>, encoder: &mut SemanticEncoder)
-where
-	L: Language,
-{
-	match node {
-		Node::Token(token) => {
-			encoder.u8(0);
-			encoder.bytes(token.kind().name().as_bytes());
-			encoder.bytes(token.value().as_bytes());
+	syntax.non_trivial().walk(|event| match event {
+		NonTrivialEvent::Syntax { kind, children } => {
+			encoder.u8(1);
+			encoder.bytes(kind.name().as_bytes());
+			encoder.u64(children as u64);
 		}
-		Node::Syntax(syntax) => encode_syntax_semantic(syntax, encoder),
-	}
-}
-
-fn is_trivia<L>(node: &Node<L>) -> bool
-where
-	L: Language,
-{
-	matches!(node, Node::Token(token) if token.kind().is_trivia())
+		NonTrivialEvent::Token { kind, text } => {
+			encoder.u8(0);
+			encoder.bytes(kind.name().as_bytes());
+			encoder.bytes(text.as_bytes());
+		}
+	});
 }
 
 /// Missing required-field state used by generated contextual builders.

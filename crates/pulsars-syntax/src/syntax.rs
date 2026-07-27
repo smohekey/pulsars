@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use slice_dst::SliceWithHeader;
 
-use crate::{cache::syntax_hash, Language, Node};
+use crate::{cache::syntax_hash, Language, Node, NonTrivial};
 
 #[derive(Debug)]
 pub struct Syntax<L>(pub(crate) Arc<SliceWithHeader<SyntaxHeader<L>, Node<L>>>)
@@ -41,8 +41,10 @@ where
 	/// hash [`serialize_tree`](crate::serialize_tree) of a canonical tree with a hash of your
 	/// own choosing.
 	///
-	/// The hash covers trivia, because trivia are real children. For a cosmetic-invariant
-	/// fingerprint, hash the result of [`strip_trivia`](crate::strip_trivia).
+	/// The hash covers trivia, because trivia are real children. Use [`Self::non_trivial`] for
+	/// allocation-free comparison or traversal that skips trivia. When a materialized,
+	/// serializable canonical tree is required, hash the result of
+	/// [`strip_trivia`](crate::strip_trivia).
 	pub fn structural_hash(&self) -> u64 {
 		self.0.header.hash
 	}
@@ -53,6 +55,15 @@ where
 
 	pub fn children(&self) -> &[Node<L>] {
 		&self.0.slice
+	}
+
+	/// Returns a read-only projection that skips trivia without building another tree.
+	///
+	/// The projection retains this syntax node's existing `Arc`, so cloning it is cheap and
+	/// [`NonTrivial::syntax`] still exposes the complete lossless subtree.
+	#[must_use]
+	pub fn non_trivial(&self) -> NonTrivial<L> {
+		NonTrivial::new(self.clone())
 	}
 }
 

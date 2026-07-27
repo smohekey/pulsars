@@ -1,10 +1,12 @@
-//! Trivia stripping — projecting a lossless tree onto its canonical, cosmetic-invariant form.
+//! Trivia stripping — materializing a lossless tree's canonical, cosmetic-invariant form.
 //!
 //! Trivia (whitespace, comments) are real green children: the lexer buffers them and
 //! [`LexDriver::place_pending`](crate::builder) attaches them as ordinary [`Node::Token`]
 //! siblings, leading the significant token they precede. That is what makes the tree lossless,
 //! and it is also what makes any hash over the tree sensitive to reformatting. Stripping removes
 //! them, so two trees that differ only in whitespace and comments become the *same* tree.
+//! Consumers that only need to compare or traverse while skipping trivia can use
+//! [`Syntax::non_trivial`](crate::Syntax::non_trivial) without rebuilding the tree.
 
 use crate::{Cache, Language, Node, TokenKind};
 

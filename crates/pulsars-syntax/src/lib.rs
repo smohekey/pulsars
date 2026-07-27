@@ -15,9 +15,9 @@
 //!   only at genuine conflicts, so one engine serves LL(1) and ambiguous grammars alike.
 //!
 //! Read the tree with a [`Cursor`], edit it by stable [`Handle`] through a [`SyntaxEditor`],
-//! or drop trivia with [`strip_trivia`]. A table (de)serializes via
-//! [`ParseTable::serialize`] / [`ParseTable::deserialize`], so a compiled language can ship
-//! as bytes.
+//! inspect it without trivia through [`Syntax::non_trivial`], or materialize a trivia-free tree
+//! with [`strip_trivia`]. A table (de)serializes via [`ParseTable::serialize`] /
+//! [`ParseTable::deserialize`], so a compiled language can ship as bytes.
 //!
 //! See the `examples/` in the repository — `pulsars-json` (a tutorial) and
 //! `pulsars-arithmetic` (Pratt expressions) — for complete grammars end to end.
@@ -34,6 +34,7 @@ mod gss;
 mod language;
 mod metadata;
 mod node;
+mod non_trivial;
 mod pratt;
 mod role_source;
 mod serialize;
@@ -65,6 +66,7 @@ pub use self::{
 		SyntaxSchema, SyntaxTokenSchema,
 	},
 	node::Node,
+	non_trivial::{NonTrivial, NonTrivialEvent},
 	pratt::{LedForm, PrattAtom, PrattLed, PrattPrefix, PrattSpec},
 	role_source::{
 		AstRole, Cardinality, CardinalityMarker, Many, NodeRoleTarget, One, Optional, RoleSource,

@@ -9,7 +9,8 @@
 
 use pulsars_json::{rule_kind, table, token_id, Json};
 use pulsars_syntax::{
-	deserialize_tree, serialize_tree, strip_trivia, strip_trivia_in, Cache, Node, ParseTable, Syntax,
+	deserialize_tree, serialize_tree, strip_trivia, strip_trivia_in, Cache, Node, NonTrivialEvent,
+	ParseTable, Syntax, SyntaxKind, TokenKind,
 };
 
 fn tree(table: &ParseTable, source: &str) -> Node<Json> {
@@ -59,6 +60,70 @@ fn stripping_is_idempotent_and_non_destructive() {
 
 	// The original is untouched: it still reproduces the source byte for byte.
 	assert_eq!(tokens(&original).concat(), "{ \"a\": 1 }");
+}
+
+#[derive(Debug, Eq, PartialEq)]
+enum Projected {
+	Syntax(&'static str, usize),
+	Token(&'static str, String),
+}
+
+fn non_trivial_events(syntax: &Syntax<Json>) -> Vec<Projected> {
+	let mut events = Vec::new();
+	syntax.non_trivial().walk(|event| match event {
+		NonTrivialEvent::Syntax { kind, children } => {
+			events.push(Projected::Syntax(kind.name(), children));
+		}
+		NonTrivialEvent::Token { kind, text } => {
+			assert!(!kind.is_trivia());
+			events.push(Projected::Token(kind.name(), text.to_owned()));
+		}
+	});
+	events
+}
+
+#[test]
+fn non_trivial_is_a_lossless_tree_view_without_trivia() {
+	let table = table();
+	let spaced = tree(&table, " { \"a\" : 1 } ");
+	let compact = tree(&table, "{\"a\":1}");
+	let changed = tree(&table, "{\"a\":2}");
+
+	let Node::Syntax(spaced_syntax) = &spaced else {
+		panic!("root should be a syntax node");
+	};
+	let Node::Syntax(compact_syntax) = &compact else {
+		panic!("root should be a syntax node");
+	};
+	let Node::Syntax(changed_syntax) = &changed else {
+		panic!("root should be a syntax node");
+	};
+
+	assert_eq!(
+		spaced_syntax.non_trivial(),
+		compact_syntax.non_trivial(),
+		"formatting should not affect the projection"
+	);
+	assert_ne!(
+		spaced_syntax.non_trivial(),
+		changed_syntax.non_trivial(),
+		"significant token text should remain part of the projection"
+	);
+	assert_eq!(
+		non_trivial_events(spaced_syntax),
+		non_trivial_events(compact_syntax)
+	);
+
+	let retained = spaced_syntax.non_trivial();
+	assert!(
+		Node::from(retained.syntax().clone()).ptr_eq(&spaced),
+		"the projection should retain the original green allocation"
+	);
+	assert_eq!(
+		tokens(&Node::from(retained.syntax().clone())).concat(),
+		" { \"a\" : 1 } ",
+		"the retained syntax should remain lossless"
+	);
 }
 
 #[test]

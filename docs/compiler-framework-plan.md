@@ -207,9 +207,10 @@ pub struct Name {
 
 `Syntax<L>` is already `Arc`-backed, so the HIR leaf adds neither another sharing layer nor a deep
 copy. Its inherent `syntax()` accessor exposes the complete lossless subtree, including trivia.
-HIR equality and content encoding traverse significant structure and token text while skipping
-trivia; they do not materialize a stripped copy. Exact lossless inspection remains available
-through the retained green subtree.
+`Syntax::non_trivial()` returns an allocation-free `NonTrivial<L>` projection over that same green
+allocation. HIR equality and content encoding traverse this projection, which retains syntax
+structure and significant token text while skipping trivia; they do not materialize a stripped
+copy. Exact lossless inspection remains available through the retained green subtree.
 
 There is no framework-owned scalar registry and no built-in HIR `Text`. A language that needs to
 retain a lexical construct defines a grammar node for it and lowers that generated AST type as a
