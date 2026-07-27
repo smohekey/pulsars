@@ -992,8 +992,27 @@ apply their declared sequence or set semantics. Equal `ValueId`s mean equal incr
 
 Neither `SchemaId` nor `ValueId` contains or persists Rust's host-build `TypeId` or `type_name`.
 Generated AST and HIR artifacts can use their generated schema fingerprints as `SCHEMA_ID`.
-Handwritten artifacts obtain a stable schema identity through a derive or manual implementation;
-the exact authoring mechanism remains open.
+Handwritten artifacts use an explicit stable schema name and semantic version:
+
+```rust
+#[derive(Clone, Artifact)]
+#[artifact(schema = "example/source", version = 1)]
+struct Source {
+    text: std::sync::Arc<str>,
+}
+```
+
+The derive hashes a framework artifact-schema domain, the declared schema name and version, and an
+identity-relevant structural fingerprint. That fingerprint covers field order and types, enum
+variants and discriminants, and identity attributes. A structural change therefore changes
+`SCHEMA_ID` automatically; the author increments `version` for a semantic identity change which
+does not alter the Rust structure.
+
+The `schema` argument is mandatory. The derive does not silently incorporate `module_path!()` or
+`type_name()`, so moving or renaming a Rust type does not accidentally invalidate durable
+identities, while two intentionally distinct artifact kinds with identical structure remain
+distinct. Advanced artifact types may implement `Artifact::SCHEMA_ID` and content identity
+manually.
 
 `SchemaId` changes when the artifact's identity-affecting structure or semantics change. It is
 separate from a resolver implementation version, which changes when resolution behavior changes,
