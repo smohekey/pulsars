@@ -18,6 +18,14 @@ fn key_text(key: &ast::Key) -> String {
 	key.value().expect("every key has a string token")
 }
 
+#[test]
+fn generated_ast_values_are_send_and_sync() {
+	fn assert_send_sync<T: Send + Sync>() {}
+
+	assert_send_sync::<Editor>();
+	assert_send_sync::<Value>();
+}
+
 // ── Reading ──────────────────────────────────────────────────────────────────
 
 #[test]
@@ -122,6 +130,24 @@ fn edits_are_visible_through_every_handle_onto_the_tree() {
 		Some(r#""renamed""#)
 	);
 	assert!(document(&object).starts_with(r#"{"renamed": 1"#));
+}
+
+#[test]
+fn edits_are_visible_across_threads() {
+	let Value::Object(object) = ast::parse(r#"{"a": 1}"#) else {
+		panic!("expected an object");
+	};
+	let worker = object.clone();
+
+	std::thread::spawn(move || {
+		let first = worker.members().next().expect("a first member");
+		let key = first.key().expect("the first member has a key");
+		assert!(key.set_value(r#""threaded""#));
+	})
+	.join()
+	.expect("AST edit thread should finish");
+
+	assert_eq!(document(&object), r#"{"threaded": 1}"#);
 }
 
 #[test]

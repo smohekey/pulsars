@@ -19,6 +19,18 @@ fn generated_ast(make_root: impl Fn() -> Rule) -> String {
 }
 
 #[test]
+fn generated_ast_uses_the_thread_safe_shared_editor() {
+	fn document() -> Rule {
+		rule("document", |_me| (&word()).into())
+	}
+
+	let ast = generated_ast(document);
+	assert!(ast.contains("pub type Editor = SharedEditor<'static, super::D>;"));
+	assert!(ast.contains("let editor: Editor = SharedEditor::new(editor);"));
+	assert!(!ast.contains("Rc<RefCell"));
+}
+
+#[test]
 fn many_role_mutators_use_heuristic_singular() {
 	fn command() -> Rule {
 		rule("command", |_me| (&word()).into())

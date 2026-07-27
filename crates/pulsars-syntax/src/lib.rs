@@ -58,7 +58,7 @@ pub use self::{
 	cache::Cache,
 	cursor::Cursor,
 	driver::{parse, parse_fragment, token_ids},
-	editor::{Handle, SyntaxEditor},
+	editor::{Handle, SharedEditor, SyntaxEditor},
 	erased::ErasedNode,
 	language::Language,
 	metadata::{

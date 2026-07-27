@@ -11,6 +11,11 @@
 //!
 //! It is generic over the language, so one editor implementation serves every grammar.
 
+use std::{
+	ops::{Deref, DerefMut},
+	sync::{Arc, Mutex},
+};
+
 use crate::{parse_fragment, Cursor, Language, Node, ParseTable, Token};
 
 /// A stable handle into a [`SyntaxEditor`]'s tree. Cheap to copy; valid until the
@@ -30,6 +35,56 @@ where
 	table: &'t ParseTable,
 	token_id: fn(L::TokenKind) -> usize,
 	rule_kind: fn(usize) -> L::SyntaxKind,
+}
+
+/// Thread-safe shared ownership of one [`SyntaxEditor`].
+///
+/// Generated AST nodes clone this wrapper alongside their stable [`Handle`]. Immutable green
+/// subtrees already share through `Arc`; this lock protects the editor's current root and mutable
+/// handle table. The wrapper keeps the synchronization mechanism out of generated public types.
+pub struct SharedEditor<'t, L>
+where
+	L: Language,
+{
+	inner: Arc<Mutex<SyntaxEditor<'t, L>>>,
+}
+
+impl<'t, L> SharedEditor<'t, L>
+where
+	L: Language,
+{
+	/// Wraps an editor for sharing between generated AST nodes and threads.
+	#[must_use]
+	pub fn new(editor: SyntaxEditor<'t, L>) -> Self {
+		Self {
+			inner: Arc::new(Mutex::new(editor)),
+		}
+	}
+
+	/// Locks the editor for an operation that only reads its existing state.
+	///
+	/// This currently uses an exclusive lock because resolving some generated AST roles mints
+	/// stable handles in the editor's handle table. The return type is intentionally opaque so
+	/// the implementation can adopt a reader/writer distinction later.
+	pub fn borrow(&self) -> impl Deref<Target = SyntaxEditor<'t, L>> + '_ {
+		self.inner.lock().expect("syntax editor lock poisoned")
+	}
+
+	/// Locks the editor for an operation that may modify its tree or handle table.
+	pub fn borrow_mut(&self) -> impl DerefMut<Target = SyntaxEditor<'t, L>> + '_ {
+		self.inner.lock().expect("syntax editor lock poisoned")
+	}
+}
+
+impl<L> Clone for SharedEditor<'_, L>
+where
+	L: Language,
+{
+	fn clone(&self) -> Self {
+		Self {
+			inner: self.inner.clone(),
+		}
+	}
 }
 
 impl<'t, L> SyntaxEditor<'t, L>

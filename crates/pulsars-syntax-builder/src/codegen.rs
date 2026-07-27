@@ -707,8 +707,8 @@ impl Language {
 	/// role. Mutators delegate to the editor: `set_<role>` replaces a node in place
 	/// (Optional roles also get `clear_<role>`), and a `Many` role yields
 	/// `push_<role>` / `insert_<role>` / `remove_<role>`. Because every newtype holds
-	/// a `Handle` into one shared `Rc<RefCell<SyntaxEditor>>`, a read taken before an
-	/// edit still names the right node afterwards (path rebasing in the editor).
+	/// a `Handle` into one shared [`SharedEditor`](pulsars_syntax::SharedEditor), a read taken
+	/// before an edit still names the right node afterwards (path rebasing in the editor).
 	///
 	/// Emitted to `OUT_DIR` and `include!`d into a `pub mod ast` of the language
 	/// crate; it references the crate's generated `Language` impl (and its free
@@ -1253,19 +1253,17 @@ impl Language {
 			"// Generated typed AST for `{name}` — editor-backed newtypes with role\n\
 			 // accessors and mutators over the type-erased tree. Stable handles survive edits.\n\
 			 // Do not edit.\n\
-			 use std::cell::RefCell;\n\
 			 use std::marker::PhantomData;\n\
-			 use std::rc::Rc;\n\
 			 use std::sync::LazyLock;\n\n\
-			 use pulsars_syntax::{{parse_fragment, Handle, Node, ParseTable, SyntaxEditor, SyntaxKind}};\n\n\
+			 use pulsars_syntax::{{parse_fragment, Handle, Node, ParseTable, SharedEditor, SyntaxEditor, SyntaxKind}};\n\n\
 			 {syntax_role_enum}\
 			 /// Canonical fingerprint of the generated syntax and role schema.\n\
 			 pub const SYNTAX_SCHEMA_FINGERPRINT: ::pulsars_syntax::SyntaxSchemaFingerprint =\n\
 			 \tsuper::SYNTAX_SCHEMA_FINGERPRINT;\n\n\
 			 /// A shared, mutable editor over one parsed tree. Every typed node holds a\n\
-			 /// clone of this `Rc` plus a stable `Handle`, so edits through one node are\n\
+			 /// clone of this thread-safe owner plus a stable `Handle`, so edits through one node are\n\
 			 /// visible through the others.\n\
-			 pub type Editor = Rc<RefCell<SyntaxEditor<'static, super::{prefix}>>>;\n\n\
+			 pub type Editor = SharedEditor<'static, super::{prefix}>;\n\n\
 			 /// The language's typed syntax-kind enum — role resolution dispatches on it.\n\
 			 pub type Kind = super::{prefix}Syntax;\n\n\
 			 /// The compiled parse table, built once.\n\
@@ -1296,14 +1294,14 @@ impl Language {
 			 \tlet (fragment, _diagnostics) = parse_fragment::<super::{prefix}, _, _>(&TABLE, source, rule, super::token_id, super::rule_kind);\n\
 			 \tlet mut editor = SyntaxEditor::new(fragment, &TABLE, super::token_id, super::rule_kind);\n\
 			 \tlet handle = editor.root_handle();\n\
-			 \tlet editor: Editor = Rc::new(RefCell::new(editor));\n\
+			 \tlet editor: Editor = SharedEditor::new(editor);\n\
 			 \tT::cast(&editor, handle)\n}}\n\n\
 			 /// Parse `source` into the typed root node over a fresh shared editor.\n\
 			 pub fn parse(source: &str) -> {root_ty} {{\n\
 			 \tlet (tree, _diagnostics) = pulsars_syntax::parse::<super::{prefix}, _, _>(&TABLE, source, super::token_id, super::rule_kind);\n\
 			 \tlet mut editor = SyntaxEditor::new(tree.root().clone(), &TABLE, super::token_id, super::rule_kind);\n\
 			 \tlet root = editor.root_handle();\n\
-			 \tlet editor: Editor = Rc::new(RefCell::new(editor));\n\
+			 \tlet editor: Editor = SharedEditor::new(editor);\n\
 			 \t{root_ty}::cast(&editor, root).expect(\"root casts to the typed root node\")\n}}\n\n\
 			 /// The non-transparent rule whose syntax kind is `kind` (inverse of `rule_kind`).\n\
 			 #[allow(dead_code)]\n\

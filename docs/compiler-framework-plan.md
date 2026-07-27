@@ -567,8 +567,8 @@ let locations = syntax::source_locations(&root, source_id);
 
 It walks generated roles, records the current range for every logical anchor, and carries the
 syntax-schema fingerprint. Rebuilding this snapshot after an edit updates spans without requiring
-semantic lowering to rerun. It does not retain a live `Rc<RefCell<SyntaxEditor>>`; older maps
-remain honest snapshots. Resolution rejects a mismatched schema.
+semantic lowering to rerun. It does not retain a live `SharedEditor`; older maps remain honest
+snapshots. Resolution rejects a mismatched schema.
 
 Contextual construction supplies default origins:
 
@@ -927,6 +927,12 @@ green allocation; it is not a query-level declaration that trivia is semanticall
 The query engine consumes identity defined by the typed result. Whether a derived AST value is
 persisted directly or reconstructed from its exact CST dependency remains a storage-contract
 decision.
+
+Generated AST values share their editor through the Pulsars-owned `SharedEditor`, backed initially
+by `Arc<Mutex<SyntaxEditor>>`. They are therefore `Send + Sync` query values rather than imposing a
+single-threaded boundary on the compiler layer. The wrapper uses exclusive access because even
+role traversal currently mints stable handles; its opaque guard permits a later reader/writer split
+without exposing the lock implementation in every generated language.
 
 Semantic artifacts, provenance, source locations, and rendered diagnostics must be independently
 addressable. In particular, a trivia-only edit may leave canonical syntax and semantic HIR
