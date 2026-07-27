@@ -927,6 +927,27 @@ value does not make a memo durable if its key cannot be reconstructed. Language-
 module-unit identifiers opt into stable encoding without imposing a serialization contract on
 every in-process query.
 
+In-process query-definition identity is type-driven. A language defines a query as a function
+returning `impl Query<Key = K, Value = V>`. Rust assigns one opaque type to that return position:
+repeated calls to the same function produce the same query type, while another definition has a
+different type even when its key and value types match. The engine can therefore use the erased
+`TypeId` of that opaque query type for collision-free in-process registration and dependency
+tracking. Callers use the typed value and need no string lookup:
+
+```rust
+fn parse() -> impl Query<Key = ModuleId, Value = ast::Program> {
+    query(|context, module| {
+        // invoke the generated parser
+    })
+}
+```
+
+Opaque Rust identity is never treated as durable identity: neither `TypeId` nor `type_name` has a
+cross-build stability guarantee. Only a query opting into durable memoization supplies a stable
+external identity and an implementation version, declared once in its definition rather than
+repeated by callers. Exact builder spelling remains open; conceptually this is a persistence
+capability layered onto the otherwise unnamed typed query value.
+
 Query definitions are ordinary stable runtime values assembled once when a compiler instance is
 created. They are not generated in `build.rs`, and the definition set does not change from one
 revision to the next. A language owns the key type for each input and query, such as a module-unit
