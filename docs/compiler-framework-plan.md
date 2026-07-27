@@ -1083,15 +1083,31 @@ ambient resolution context:
 
 ```rust
 compiler
-    .invoke::<Query<Source, Ast>>(source_id)
+    .invoke::<Query<Source, Ast>>(source_entity)
     .await?;
 
-let hir = invoke::<Query<Ast, Hir>>(ast_id).await?;
+let hir = invoke::<Query<Ast, Hir>>(ast_entity).await?;
 ```
 
-Both forms name the complete direct-edge shape. The invocation argument identifies the scoped
-input entities, such as the typed `source_id` or `ast_id` above; the exact selector and returned
-artifact-handle types remain to be designed.
+Both forms name the complete direct-edge shape. Invocation operates on typed handles to immutable
+artifact entities, such as `Entity<Source>` and `Entity<Ast>` above, not raw artifact values or
+stable project keys. The input shape determines the argument shape:
+
+```text
+T          -> Entity<T>
+Option<T>  -> Option<Entity<T>>
+(A, B)     -> (Entity<A>, Entity<B>)
+All<T>     -> a scoped collection of Entity<T>
+```
+
+Successful results expose typed output-entity handles with the corresponding output cardinality,
+so one query's result can be passed directly to a compatible child query. The exact Rust
+collection and convenience-wrapper types remain to be designed.
+
+A stable key such as a module ID, source-unit ID, or project-relative path is resolved through the
+current session's revisioned root bindings before invocation. That lookup yields the current
+`Entity<T>`. Keeping root lookup separate also permits a caller to deliberately invoke the same
+query over a retained entity from an older revision.
 
 The general verb is deliberately `invoke`, rather than `query`, so call sites do not repeat
 `query::<Query<...>>` and the ambient mechanism is not needlessly named after its first descriptor
@@ -1201,11 +1217,12 @@ produces content-identical output entities, output cutoff therefore leaves the p
 valid.
 
 Resolver registration uses the inferred async-function adapter above. The selection and traversal
-API of `Input`, plus the exact invocation argument and returned-handle types, remain open. The
-rejected opaque-return descriptor design is not an identity mechanism: distinct opaque return
-positions which hide the same concrete descriptor do not produce distinct runtime `TypeId` values.
-Resolver routing is keyed by `Query<I, O>`, not by that opaque return type or the output artifact
-type alone. The exact durable encoding of query-shape identity remains a persistence decision.
+API of `Input`, plus exact collection and convenience-wrapper types around the accepted typed
+entity handles, remain open. The rejected opaque-return descriptor design is not an identity
+mechanism: distinct opaque return positions which hide the same concrete descriptor do not produce
+distinct runtime `TypeId` values. Resolver routing is keyed by `Query<I, O>`, not by that opaque
+return type or the output artifact type alone. The exact durable encoding of query-shape identity
+remains a persistence decision.
 
 The compiler owns revisioned root-binding maps. A write phase has the shape
 `compiler.mutate(|mutation| -> Result<_, _> { ... })`: the callback creates or reuses immutable
