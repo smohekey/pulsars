@@ -1391,6 +1391,41 @@ compiler.resolver(codegen);
 compiler.resolver(link);
 ```
 
+An unqualified registration receives an ephemeral implementation identity. Its successful memos
+remain incrementally reusable within the current compiler process but are not accepted from durable
+storage after restart. To opt a resolver into durable reuse, the application uses one of these forms
+instead of that resolver's unqualified call:
+
+```rust
+compiler.resolver(parse).version(3);
+
+compiler
+    .resolver(lower)
+    .fingerprint(generated_lowering::FINGERPRINT);
+```
+
+Both forms produce an internal `ImplementationId`. A numeric version is domain-separated by the
+query identity:
+
+```text
+ImplementationId =
+    hash(
+        resolver-implementation domain,
+        Query::QUERY_ID,
+        declared version,
+    )
+```
+
+A generated fingerprint supplies the corresponding stable implementation material directly and
+is still domain-separated by `Query::QUERY_ID`. Generated grammar, lowering-plan, and generator
+contract changes must affect their fingerprints. Authors bump a numeric version when handwritten
+resolver behavior or an untracked dependency changes. The framework does not attempt to derive
+durable implementation identity from function pointers, Rust `TypeId`, or compiler output.
+
+This policy is safe by default: forgetting a version sacrifices cross-process reuse rather than
+accepting a stale durable memo. The registration builder may expose further implementation metadata
+later, but resolver names do not participate in identity.
+
 Registration erases each concrete `Resolver::Error` into the framework's `ResolveError`. Root and
 nested invocation therefore return `Result<O::Resolved, ResolveError>` without encoding the
 registered resolver implementation type in `Query<I, O>`. Error erasure, context chains, source
