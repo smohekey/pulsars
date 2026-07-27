@@ -988,25 +988,47 @@ there may be any number of immutable content-addressed entities of that kind.
 ```rust
 async fn parse(query: Query<Source>) -> Product<(Ast, ParseDiagnostics)>;
 async fn lower(query: Query<Ast>) -> Product<(Hir, LowerDiagnostics)>;
-async fn executable(
-    query: Query<(BuildRequest, ModuleGraph, ObjectCode)>,
-) -> Product<Executable>;
+async fn codegen(query: Query<Hir>) -> Product<ObjectCode>;
+async fn link(query: Query<ObjectCode>) -> Product<Executable>;
 ```
 
 Producers are ordinary stable runtime definitions assembled once when a compiler instance is
 created. They are not generated in `build.rs`, and the definition set does not change from one
 revision to the next. A producer is an async function with one `Query<D>` parameter and a
-`Product<O>` result. `D` is one artifact kind or a tuple of artifact kinds and declares every
-family the producer may pull; listing a kind once permits reading any number of entities of that
-kind. `O` is one artifact kind or a tuple of output kinds and declares every kind the producer may
-return. These declarations are an upper bound; the actual entity reads made during one invocation
-form its recorded dependency edges, so conditional and variable-length dependency sets remain
-possible.
+`Product<O>` result. `D` describes the item shape of that producer's input population: it may be
+one artifact kind or, where a producer consumes a typed relation, a tuple of artifact kinds. `O`
+declares one output kind or a tuple of output kinds.
 
-The `Query` value also carries the current pull request's scope. A build producer therefore needs
-no separate `BuildRequest` argument alongside
-`Query<(BuildRequest, ModuleGraph, ObjectCode)>`. Exact selection, traversal, and cardinality
-operations on `Query` remain to be designed.
+`Query<D>` is a scoped set of immutable artifact entities, including when the common case happens
+to contain exactly one entity. Unlike a Bevy system query over one uniform world population, each
+producer receives the population induced for that producer by the current pull request and the
+upstream producer relationships. It does not see unrelated entities of the same kind. The exact
+entities consumed from that population form the invocation memo's dependency edges.
+
+The registered producer signatures compose into a static type graph:
+
+```text
+Source -> Ast -> Hir -> ObjectCode -> Executable
+```
+
+The runtime artifact graph is an instance of that type graph. Data such as imports can split the
+pipeline by introducing more source instances, and content-addressed artifacts can merge branches
+when several import paths reach the same module:
+
+```text
+Source(main) -> Ast(main) -> Hir(main) -> Object(main)
+                               +-> Source(foo) -> Ast(foo) -> Hir(foo) -> Object(foo)
+                               `-> Source(bar) -> Ast(bar) -> Hir(bar) -> Object(bar)
+
+Object(main) --+
+Object(foo)  --+-> link -> Executable
+Object(bar)  --+
+```
+
+The producer topology is static even though the number and sharing pattern of its runtime
+instances vary with the rooted inputs. Query selection, traversal, tuple-relation, and product
+cardinality operations must preserve that producer-specific scope; their exact API remains to be
+designed.
 
 Execution is demand-driven. Requesting an artifact validates the relevant prior production memo,
 recursively validates only the artifact entities that invocation actually queried, and runs the
