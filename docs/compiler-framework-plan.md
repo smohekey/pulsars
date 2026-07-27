@@ -917,6 +917,32 @@ AST entity
     `-> LowerDiagnostics entity
 ```
 
+Each completed system invocation is itself an immutable content-addressed entity. Its record
+contains the system definition and implementation version, the actual dependency-entity references
+observed while running, and its output-entity references:
+
+```text
+ParseInvocation {
+    system:       Parse @ implementation-version,
+    dependencies: [Source S2],
+    outputs:      [AST A1, ParseDiagnostics D2],
+}
+```
+
+Invocation identity remains separate from output identity. Two source entities can produce the
+same structural AST entity while producing different diagnostics and distinct invocation records:
+
+```text
+parse(Source S1) -> AST A1, ParseDiagnostics D1
+parse(Source S2) -> AST A1, ParseDiagnostics D2
+```
+
+The lowering system which queries `A1` depends on the AST entity, not either parse-invocation
+entity, so a changed source or diagnostic does not invalidate lowering when the AST content is
+unchanged. Semantic artifact entities do not embed their producer invocation in their content
+identity. Producer discovery uses invocation records or a separate index, preserving sharing
+without a content-address cycle between an invocation and its outputs.
+
 There is therefore no separate `Input<K, V>` read mechanism. Systems query source entities through
 the same typed artifact-query mechanism used for AST, HIR, or other derived entities. "External"
 describes who may establish a revision root, not a second kind of stored value or dependency edge.
