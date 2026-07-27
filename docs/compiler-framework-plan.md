@@ -1018,21 +1018,33 @@ impl OutputValue for u32 {
 ```
 
 Output shapes compose structurally. The core generates tuple implementations through its supported
-arities and implements the accepted variable-cardinality wrapper:
+arities. `Many<T>` preserves order and multiplicity, while `Set<T>` canonicalizes by stable
+incremental identity and removes duplicate members:
 
 ```rust
+#[derive(Clone)]
+struct Many<T>(std::sync::Arc<[T]>);
+
+#[derive(Clone)]
+struct Set<T>(std::sync::Arc<[T]>);
+
 impl<A: OutputValue, B: OutputValue> OutputValue for (A, B) {
     type Resolved = (A::Resolved, B::Resolved);
 }
 
 impl<T: OutputValue> OutputValue for Many<T> {
-    type Resolved = Vec<T::Resolved>;
+    type Resolved = Many<T::Resolved>;
+}
+
+impl<T: OutputValue> OutputValue for Set<T> {
+    type Resolved = Set<T::Resolved>;
 }
 ```
 
 For example, `Output<Ast>` contains `Entity<Ast>`, `Output<bool>` contains `bool`,
 `Output<(Ast, bool)>` contains `(Entity<Ast>, bool)`, and `Output<Many<Ast>>` contains
-`Vec<Entity<Ast>>`.
+`Many<Entity<Ast>>`. `Output<Set<Ast>>` contains a canonically ordered,
+duplicate-free `Set<Entity<Ast>>`.
 
 Every `OutputValue` implementation supplies stable incremental identity for its resolved leaves.
 Entity-backed leaves use their typed content addresses; inline values use their canonical scalar
@@ -1079,13 +1091,21 @@ impl<A: InputValue, B: InputValue> InputValue for (A, B) {
 impl<T: InputValue> InputValue for Option<T> {
     type Resolved = Option<T::Resolved>;
 }
+
+impl<T: InputValue> InputValue for Many<T> {
+    type Resolved = Many<T::Resolved>;
+}
+
+impl<T: InputValue> InputValue for Set<T> {
+    type Resolved = Set<T::Resolved>;
+}
 ```
 
-`All<T>` also implements `InputValue`. Its resolved representation contains the complete set
-explicitly supplied by the code invoking the query; the engine does not discover that set from an
-ambient scope or a global population. The set's membership contributes to the resolution identity,
-so adding or removing a member selects a different aggregate resolution. The exact public set type
-remains open.
+Both collection shapes are explicitly supplied by the code invoking the query; the engine does not
+discover either from an ambient scope or a global population. `Many<T>` identity includes member
+order and multiplicity. `Set<T>` identity includes only its canonical membership, so adding or
+removing a member selects a different aggregate resolution while reordering or repeating members
+does not.
 
 Input leaves use the same incremental identities as corresponding output leaves. This lets an
 `Output<O>` result feed a compatible `Input<O>` without changing entity or scalar identity while
@@ -1148,7 +1168,7 @@ async fn parse(input: Input<Source>) -> Output<(Ast, Diagnostics)>;
 async fn lower(input: Input<Ast>) -> Output<(Hir, Diagnostics)>;
 async fn imports(input: Input<Hir>) -> Output<Many<ModuleRequest>>;
 async fn codegen(input: Input<Hir>) -> Output<ObjectCode>;
-async fn link(input: Input<All<ObjectCode>>) -> Output<Executable>;
+async fn link(input: Input<Set<ObjectCode>>) -> Output<Executable>;
 ```
 
 The parse and lowering resolvers above have distinct keys even though they both emit
@@ -1248,14 +1268,14 @@ inline. For entity-backed leaves, the structural mapping is:
 T          -> Entity<T>
 Option<T>  -> Option<Entity<T>>
 (A, B)     -> (Entity<A>, Entity<B>)
-All<T>     -> an explicitly supplied set of Entity<T>
+Many<T>    -> an ordered Many<Entity<T>>
+Set<T>     -> a canonical Set<Entity<T>>
 ```
 
 Successful results expose `O::Resolved`: entity-backed leaves are typed handles and scalar-like
 leaves remain inline. One query's result can therefore be passed directly to a compatible child
-query. For `All<T>`, the invoking code passes the complete set as the query argument; `invoke`
-does not select every visible `T` itself. The exact set and convenience-conversion types remain to
-be designed.
+query. For `Many<T>` and `Set<T>`, the invoking code passes the complete collection as the query
+argument; `invoke` does not select matching `T` values itself.
 
 Loading is also contextual. Inside a resolver, the ambient context maps the handle back to a cheap
 clone of its immutable value:
@@ -1332,22 +1352,21 @@ Cardinality is part of `I`, rather than an implicit property of a query populati
 
 - `Input<T>` supplies exactly one resolved `T` leaf to each resolution;
 - `Input<Option<T>>` supplies zero or one resolved `T` leaf;
-- `Input<All<T>>` supplies the complete explicitly passed set of resolved `T` leaves to one
-  resolution; and
+- `Input<Many<T>>` supplies the explicitly passed ordered collection of resolved `T` leaves;
+- `Input<Set<T>>` supplies the explicitly passed canonical set of resolved `T` leaves; and
 - tuples compose selectors, so `Input<(A, B)>` supplies one related `A` and `B` row while wrappers
   can be applied to individual tuple elements.
 
 The default output cardinality is also singular. `Output<T>` returns exactly one resolved leaf,
 which may be an entity handle or inline scalar, and `Output<(T, U)>` returns exactly one paired
-output row. `Output<Many<T>>` fans one resolution out into zero or more resolved `T` leaves.
-`All<T>` and `Many<T>` are deliberately distinct:
-`All<T>` aggregates a set chosen by the invoking code, while `Many<T>` describes the cardinality of
-newly emitted outputs.
+output row. `Output<Many<T>>` emits an ordered collection of zero or more resolved `T` leaves, while
+`Output<Set<T>>` emits a canonical set. The same collection shape and resolved representation work
+in both directions, so an output can directly become a compatible child query's input.
 
-Unlike a Bevy system query over one uniform world population, an `All<T>` input does not select
-every matching entity visible to the engine. The parent resolver or root caller constructs the
-specific set and passes it to `invoke`. Those members form the aggregate query argument and its
-resolution-memo dependencies.
+Unlike a Bevy system query over one uniform world population, a collection input does not select
+matching entities visible to the engine. The parent resolver or root caller constructs the
+specific `Many<T>` or `Set<T>` and passes it to `invoke`. Those members form the aggregate query
+argument and its resolution-memo dependencies.
 
 For example, two source entities induce two independent parse resolutions because `Input<Source>`
 is singular:
@@ -1360,10 +1379,10 @@ parse(Source S2) -> (Ast A2, Diagnostics D2)
 Linking instead has one resolution over the object-code set passed by its caller:
 
 ```text
-link(All<ObjectCode> { O1, O2, O3 }) -> Executable E1
+link(Set<ObjectCode> { O1, O2, O3 }) -> Executable E1
 ```
 
-The membership of an `All<T>` argument and every supplied entity are dependencies of that
+The membership of a `Set<T>` argument and every supplied entity are dependencies of that
 aggregate query instance. Adding, removing, or replacing a member therefore selects a different
 instance; the memo for the old immutable set may remain cached. The artifact kinds and resolver
 edges remain static while the number of runtime resolutions and set members is revision-dependent.
