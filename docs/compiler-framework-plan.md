@@ -751,7 +751,8 @@ The generated representation must have these properties:
 - there is no universal node sum, field-labelled edge array, value arena, runtime cast, or field
   lookup;
 - constructing an equal value does not search a global structural cache; and
-- distinct lowering queries may own equal values without being forced to share an allocation.
+- distinct lowering queries may construct equal values independently, while the artifact layer may
+  share their immutable materialized content allocation by `ContentId`.
 
 The incremental query layer preserves unchanged results and their unchanged dependent values
 across revisions. When a query reruns, allocation-independent content identity can provide
@@ -877,7 +878,7 @@ Incrementality is a separate reusable layer from HIR lowering. Neither should re
 
 The core execution contract should support:
 
-- immutable typed artifact entities;
+- stable typed entity identities with immutable revisioned artifact values;
 - revisioned root bindings for externally supplied artifacts;
 - typed resolvers which query artifact entities and return artifact entities;
 - automatic recording of the artifact reads made by each resolution;
@@ -892,21 +893,22 @@ The core execution contract should support:
 
 These are required behaviors, not an endorsement of the current prototype API.
 
-Every artifact entity contains one immutable typed value. Source, AST, HIR, diagnostics, source
-locations, and later language-specific results use the same entity model; they differ by content
-type and provenance, not by whether the framework calls them inputs or query results. An artifact
-entity is never updated in place. When a dependency changes, a resolver runs again and returns
-candidate output entities.
+`Entity<T>` is the stable typed identity of one graph node. In each compiler revision that entity
+resolves to an immutable `T` value with a `ContentId`. Re-resolution never mutates a stored value:
+it creates or reuses immutable content and publishes a new revisioned
+`EntityId -> ContentId` association. Source, AST, HIR, diagnostics, source locations, and later
+language-specific results use this same model.
 
-An externally supplied source needs no resolver for that root binding. A successful mutation
-creates or reuses its content-addressed entity and changes a revision root binding such as
-`SourceUnitId -> Entity<Source>`. The same artifact type may also be produced by a resolver under a
-different query shape; "external" describes the provenance of a root, not an exclusive artifact
-kind. A generated AST has a parse resolver, and HIR has a lowering resolver. The dependency and
-production graph is conceptually:
+A resolver invocation owns stable output entity identities derived from its invocation identity and
+output positions. When a dependency is invalidated, pulling an output reruns its producer and
+compares the newly produced content with the content observed in the prior revision. The dependency
+and production graph is conceptually:
 
 ```text
-SourceUnitId -> Source entity
+ResolvedSource entity
+        |
+      load
+        `-> LoadedSource entity
                     |
                   parse
                     +-> AST entity
@@ -919,34 +921,35 @@ AST entity
     `-> Diagnostics entity
 ```
 
-Each completed resolution leaves an immutable memo record containing the resolver
-definition and implementation version, the actual dependency-entity references observed while
-running, and its output-entity references:
+Each completed resolution leaves an immutable memo record containing the resolver definition and
+implementation version, each dependency entity with the content observed during that run, and each
+stable output entity with its produced content:
 
 ```text
 ParseMemo {
     resolver:     Parse @ implementation-version,
-    dependencies: [Source S2],
-    outputs:      [AST A1, Diagnostics D2],
+    dependencies: [LoadedSource L1 @ content C1],
+    outputs:      [AST A1 @ content C2, Diagnostics D1 @ content C3],
 }
 ```
 
 Resolution memos are internal labelled hyperedges, not first-class artifact entities:
 
 ```text
-Source S2 --[Parse memo]--+--> AST A1
-                          `--> Diagnostics D2
+LoadedSource L1 @ C1 --[Parse memo]--+--> AST A1 @ C2
+                                     `--> Diagnostics D1 @ C3
 ```
 
-Two source entities can therefore produce the same structural AST entity while producing
-different diagnostics and distinct resolution memos. The lowering resolver which queries that AST
-depends on the AST entity, not a parse memo, so a changed source or diagnostic does not invalidate
-lowering when the AST content is unchanged.
+Two distinct source entities can produce distinct AST entity identities whose current values share
+the same structural AST content allocation. Entity identity preserves graph position; content
+identity provides value sharing and output cutoff. The lowering resolver depends on its AST entity
+and the `ContentId` it observed, not on a parse memo object. If parsing reruns but that AST entity
+resolves to the same content, lowering remains green even when diagnostics changed.
 
 A persistence backend may encode and content-address a memo for integrity, sharing, and
 reconstruction, but that object identity is a storage detail. Resolvers cannot query resolution
-memos as artifacts. Semantic artifact entities do not embed their resolution memo in their content
-identity, and the core does not require a content-address cycle or public resolution identity.
+memos as artifacts. Artifact content does not embed its resolution memo or producer identity, and
+the core does not require a content-address cycle or public resolution-memo identity.
 
 There is therefore no separate key/value input family for externally supplied values. A
 resolver's `Input<I>` parameter selects source entities through the same artifact mechanism used
@@ -954,10 +957,10 @@ for AST, HIR, or other derived entities. "External" describes who may establish 
 not a second kind of stored value or dependency edge.
 
 Incremental identity and persistence are separate typed capabilities. Every artifact value
-provides the content identity used to address its entity and for output cutoff. A value opts into
-persistence separately by providing a deterministic codec which can reconstruct it from stored
-bytes. `ValueIdentity` is the shared identity contract for artifact values, resolved entity
-handles, inline scalars, and composite values:
+provides the content identity used to address its immutable value version and for output cutoff. A
+value opts into persistence separately by providing a deterministic codec which can reconstruct it
+from stored bytes. `ValueIdentity` is the shared identity contract for artifact values, resolved
+entity handles, inline scalars, and composite values:
 
 ```rust
 trait ValueIdentity {
@@ -984,11 +987,13 @@ trait PersistableArtifact: Artifact {
 
 `ValueId` is a typed, domain-separated deterministic identity suitable for equality, hashing, and
 canonical ordering. `SchemaId` is the durable identity of an artifact kind's incremental-value
-semantics. An artifact value combines `T::SCHEMA_ID` with its `ContentId`; an `Entity<T>` derives
-the same `ValueId` from its handle without loading `T`. Inline scalar implementations use
-framework-defined domains and encode their canonical value, `Option<T>` distinguishes `None` from
-a tagged child identity, tuples combine their member identities in field order, and collections
-apply their declared sequence or set semantics. Equal `ValueId`s mean equal incremental values.
+semantics. A raw artifact value combines `T::SCHEMA_ID` with its `ContentId`; an `Entity<T>`
+combines the same schema with its stable `EntityId`. These are deliberately different identities:
+one names immutable content and the other names a revisioned graph node. Inline scalar
+implementations use framework-defined domains and encode their canonical value, `Option<T>`
+distinguishes `None` from a tagged child identity, tuples combine their member identities in field
+order, and collections apply their declared sequence or set semantics. Equal `ValueId`s mean equal
+incremental values within the same value family.
 
 Neither `SchemaId` nor `ValueId` contains or persists Rust's host-build `TypeId` or `type_name`.
 Generated AST and HIR artifacts can use their generated schema fingerprints as `SCHEMA_ID`.
@@ -1024,25 +1029,39 @@ value equality.
 normally by placing variable-sized storage behind `Arc`. The content identity remains structural;
 it never uses an `Arc` allocation address.
 
-The public entity is only a typed content-addressed handle:
+The public entity is only the typed stable graph handle:
 
 ```rust
 struct Entity<T: Artifact> {
-    content_id: ContentId,
+    id: EntityId,
     marker: std::marker::PhantomData<fn() -> T>,
 }
 
 impl<T: Artifact> ValueIdentity for Entity<T> {
     fn value_id(&self) -> ValueId {
-        ValueId::artifact(T::SCHEMA_ID, self.content_id)
+        ValueId::entity(T::SCHEMA_ID, self.id)
     }
 }
 ```
 
-`Entity<T>` contains no `T`, implements `ValueIdentity` from its typed content address, and is cheap
-to copy or clone. Resolution memos, root bindings, invocation arguments, and durable references
-between artifacts store these handles. The active compiler context owns hydration and the in-memory
-value cache.
+`Entity<T>` contains neither `T` nor a `ContentId`; it is cheap to copy or clone. Resolution memos,
+root bindings, invocation arguments, and durable references between artifacts store these handles.
+The active compiler context resolves an entity in the current read revision:
+
+```text
+entity state:
+    EntityId -> producer + revisioned ContentId
+
+content store:
+    (SchemaId, ContentId) -> immutable value allocation
+```
+
+Several entities may resolve to the same content allocation. Invalidating an entity marks its
+current resolution dirty but never deletes or mutates an older content value. A read session pins
+the revision used by `load(entity)`, so an older session can continue observing the prior content
+after a newer revision re-resolves the same entity identity. “Invalidate an entity” is therefore
+shorthand for invalidating its cached `EntityId -> ContentId` resolution; the `EntityId` itself
+remains stable and valid.
 
 Output shape and resolved representation are related by `OutputValue`:
 
@@ -1132,12 +1151,14 @@ For example, `Output<Ast>` contains the produced `Ast`, while successful invocat
 
 `ValueIdentity` supplies stable incremental identity, while each `OutputValue` implementation
 supplies the engine's recursive materialization behavior. Entity-backed produced leaves are
-content-addressed, interned, and replaced by typed handles; inline leaves retain their canonical
-scalar identity. Materialization happens only after the complete resolver returns `Ok(Output<O>)`,
-and the engine publishes the resolution memo only after the entire shape materializes successfully.
-A resolver error therefore cannot expose a partial output. Persistence remains independent. A
-non-persistable inline result is valid in memory but must be recomputed after restart when no
-durable representation can reconstruct it.
+content-addressed and interned, then associated with the stable output entity identities owned by
+that resolver invocation; inline leaves retain their canonical scalar identity. On a rerun the
+output entity IDs remain stable while their revisioned `ContentId`s may change. Materialization
+happens only after the complete resolver returns `Ok(Output<O>)`, and the engine publishes the
+resolution memo only after the entire shape materializes successfully. A resolver error therefore
+cannot expose a partial output. Persistence remains independent. A non-persistable inline result is
+valid in memory but must be recomputed after restart when no durable representation can reconstruct
+it.
 
 Input shape and resolved representation are described separately by `InputValue` because inputs
 also have selection and aggregation semantics:
@@ -1232,37 +1253,40 @@ leaves. This lets the `O::Resolved` returned by a successful invocation feed a c
 out of `OutputValue`.
 
 When an artifact contains an `Entity<T>`, that field contributes the referenced entity's typed
-content address to the containing artifact's identity. Identity calculation does not hydrate and
-re-hash the referenced value:
+logical identity to the containing artifact's content identity. Identity calculation does not
+hydrate or hash the entity's current value:
 
 ```text
 ResolvedSource content ID =
     hash(
         ResolvedSource schema,
-        source content ID,
-        resolved-path content ID,
+        source entity ID,
+        resolved-path entity ID,
     )
 ```
 
 The artifact schema domain-separates the field types and layout. Equal typed entity handles
 therefore make equal contributions regardless of whether either value is currently loaded.
-Changing a referenced entity changes the containing artifact's identity without copying the child
-value.
+Replacing a referenced handle changes the containing artifact's identity. Re-resolving the same
+child entity to new content does not rewrite the containing artifact; a resolver that loads that
+child records `(EntityId, observed ContentId)` as its own dependency and is revalidated when the
+child is invalidated.
 
 The core provides an `Artifact` derive and canonical field-hashing support for the accepted
 language-independent field families, including primitives, ordered collections, `Arc<T>`, and
 `Entity<T>`. `Arc<T>` hashes the structural value of `T`, never the allocation address;
-`Entity<T>` hashes its typed content address, never the loaded `T`. Custom fields can implement
+`Entity<T>` hashes its typed entity identity, never the loaded `T`. Custom fields can implement
 `ValueIdentity` explicitly. Identity support does not imply a persistence codec:
 `PersistableArtifact` remains a separate opt-in capability.
 
 The in-memory core accepts either kind. On a fresh engine, a non-persistable dependency must be
-regenerated to recover its value and identity; if that identity is unchanged, output cutoff can
-still preserve a persistable dependent. Generated AST views are the motivating case: their
-structural identity comes from the AST layer and `Syntax::non_trivial()`, while their live
-`SharedEditor` is reconstructed by parsing rather than serialized. Generated HIR and later
-artifacts may opt into deterministic persistence independently. The prototype's `CanonicalValue`
-combines these responsibilities and therefore is not the accepted contract.
+regenerated to recover its current immutable value and `ContentId`; if that content identity is
+unchanged, output cutoff can still preserve a persistable dependent. Generated AST views are the
+motivating case: their structural identity comes from the AST layer and
+`Syntax::non_trivial()`, while their live `SharedEditor` is reconstructed by parsing rather than
+serialized. Generated HIR and later artifacts may opt into deterministic persistence independently.
+The prototype's `CanonicalValue` combines these responsibilities and therefore is not the accepted
+contract.
 
 Root-binding keys follow the same capability split. Every key supports typed in-memory lookup
 through ordinary equality and hashing. Deterministic encoding and decoding are required only when
@@ -1301,11 +1325,29 @@ dispatch, but no host-build `TypeId` is persisted. Because registration permits 
 exact input/output shape, no additional resolver-name string participates in query identity.
 Resolver implementation version remains a separate memo field.
 
+One concrete invocation combines `Query::QUERY_ID` with the `ValueIdentity` of its resolved input.
+An artifact input therefore contributes its stable `EntityId`, not its current `ContentId`, so the
+same invocation identity survives revisions of that entity:
+
+```text
+InvocationId =
+    hash(
+        query-invocation domain,
+        Query::QUERY_ID,
+        I::Resolved value identity,
+    )
+```
+
+Fixed output entity identities derive from `InvocationId` plus their structural output path. The
+exact stable member-key policy for variable-cardinality `Many` and `Set` artifact outputs remains
+open; it must preserve the entity identities of logically retained members rather than silently
+using their current content address as the entity identity.
+
 A compiler registers at most one resolver for each exact `Query<I, O>`. A resolver may return
 several artifact kinds together, and different query shapes may produce the same artifact kind.
 `Input<I>` is the query's typed parameter and `Output<O>` is its typed result. This is one
 resolution rule per query shape, not one entity instance: there may be any number of immutable
-content-addressed entities of each artifact kind.
+content versions and stable entity identities of each artifact kind.
 
 ```rust
 async fn parse(
@@ -1467,7 +1509,7 @@ let hir = invoke::<Query<Ast, Hir>>(ast_entity).await?;
 ```
 
 Both forms name the complete direct-edge shape. Invocation accepts `I::Resolved`. Entity-backed
-input leaves are typed handles to immutable artifact entities, while scalar-like leaves remain
+input leaves are typed handles to stable artifact graph identities, while scalar-like leaves remain
 inline. For entity-backed leaves, the structural mapping is:
 
 ```text
@@ -1500,16 +1542,20 @@ async fn parse(
 }
 ```
 
-The asynchronous boundary permits durable hydration. It does not change entity identity or move
-the sole value out of the engine's cache. Scalars and tuples are extracted through the same two
-foundational methods, while `Many` and `Set` expose iteration on their resolved collection values.
-Specialized conveniences such as `Input<T>::entity()` for `T: Artifact` can be added later without
-changing this contract.
+The asynchronous boundary permits producer resolution and durable content hydration. It does not
+change entity identity or move the sole immutable value allocation out of the engine's cache.
+`load(entity)` uses the ambient read session's pinned revision: if that entity is dirty in the
+revision being evaluated, the engine first pulls its associated producer and then hydrates the
+resulting `ContentId`. Scalars and tuples are extracted through the same two foundational methods,
+while `Many` and `Set` expose iteration on their resolved collection values. Specialized
+conveniences such as `Input<T>::entity()` for `T: Artifact` can be added later without changing
+this contract.
 
 A stable key such as a module ID, source-unit ID, or project-relative path is resolved through the
 current session's revisioned root bindings before invocation. That lookup yields the current
-`Entity<T>`. Keeping root lookup separate also permits a caller to deliberately invoke the same
-query over a retained entity from an older revision.
+`Entity<T>`. The handle retains the same logical identity across revisions; the read session
+determines which revisioned content is observed. Keeping root lookup separate permits old and new
+read sessions to resolve the same entity identity against their respective immutable snapshots.
 
 Module and source resolution are applications of the generic artifact model, not built-in compiler
 semantics. A language commonly makes a source value a cheap immutable clone:
@@ -1527,19 +1573,33 @@ struct ResolvedSource {
     source: Entity<Source>,
     resolved_path: Entity<ResolvedPath>,
 }
+
+struct LoadedSource {
+    source: Entity<ResolvedSource>,
+    bytes: std::sync::Arc<[u8]>,
+}
 ```
 
 `ResolvedSource` is a semantic superset of `Source`, represented by composition rather than
 mutation or Rust inheritance. A `Query<Source, ResolvedSource>` resolver may invoke a
-language-defined `Query<ModuleId, ResolvedPath>` and return a new immutable enrichment entity.
-Changing only the path then creates a new `ResolvedPath` and `ResolvedSource` while retaining the
-same `Source`; changing the source creates a new enrichment without copying either child value.
+language-defined `Query<ModuleId, ResolvedPath>` and produce a new immutable enrichment value for
+its stable output entity.
+The `ResolvedSource` content stores stable references to its source and resolved-path entities.
+When either referenced entity is re-resolved, consumers which load that child are revalidated
+against its new `ContentId`; the reference itself need not be rewritten or copied.
+
+A language or application then supplies `Query<ResolvedSource, LoadedSource>`. Its resolver loads
+the current resolved path and reads through an application-owned filesystem service. The singular
+`Entity<LoadedSource>` output retains the same entity identity across reads while its immutable
+content version changes with the file bytes. A filesystem watcher invalidates that output entity;
+it does not push file contents into a root binding.
 
 The compiler core supplies typed entity references, query composition, content identity, and
 incremental dependency tracking for this pattern. It does not define `Source`, `ModuleId`,
-`ResolvedPath`, `ResolvedSource`, filesystem lookup policy, virtual-file behavior, or path
-normalization. A reusable filesystem integration may be evaluated later as an optional crate after
-multiple languages demonstrate the same contract; it is not part of the language-neutral core.
+`ResolvedPath`, `ResolvedSource`, `LoadedSource`, filesystem lookup policy, virtual-file behavior,
+or path normalization. A reusable filesystem integration may be evaluated later as an optional
+crate after multiple languages demonstrate the same contract; it is not part of the
+language-neutral core.
 
 The general verb is deliberately `invoke`, rather than `query`, so call sites do not repeat
 `query::<Query<...>>` and the ambient mechanism is not needlessly named after its first descriptor
@@ -1585,8 +1645,9 @@ become a compatible child query's input.
 
 Unlike a Bevy system query over one uniform world population, a collection input does not select
 matching entities visible to the engine. The parent resolver or root caller constructs the
-specific `Many<T>` or `Set<T>` and passes it to `invoke`. Those members form the aggregate query
-argument and its resolution-memo dependencies.
+specific `Many<T>` or `Set<T>` and passes it to `invoke`. Member entity identities form the
+aggregate invocation key; member content becomes a memo dependency only when the resolver loads or
+otherwise observes that entity in its pinned read revision.
 
 For example, two source entities induce two independent parse resolutions because `Input<Source>`
 is singular:
@@ -1602,10 +1663,12 @@ Linking instead has one resolution over the object-code set passed by its caller
 link(Set<ObjectCode> { O1, O2, O3 }) -> Executable E1
 ```
 
-The membership of a `Set<T>` argument and every supplied entity are dependencies of that
-aggregate query instance. Adding, removing, or replacing a member therefore selects a different
-instance; the memo for the old immutable set may remain cached. The artifact kinds and resolver
-edges remain static while the number of runtime resolutions and set members is revision-dependent.
+The membership of a `Set<T>` argument is part of that aggregate query instance's identity. Adding,
+removing, or replacing an entity handle therefore selects a different instance; the memo for the
+old immutable set may remain cached. Re-resolving a retained member preserves the invocation
+identity and changes only the observed content dependencies of resolvers which load it. The
+artifact kinds and resolver edges remain static while the number of runtime resolutions and set
+members is revision-dependent.
 
 The registered query shapes provide the static typed edges from which resolver bodies compose the
 compiler graph through `invoke`:
@@ -1617,7 +1680,7 @@ Source -> Ast -> Hir -> ObjectCode -> Executable
 Every nested query call remains one of those registered direct edges. The runtime artifact graph is
 formed by the concrete query instances actually issued. Data such as imports can determine how
 many child queries are issued, splitting the pipeline by introducing more source instances, while
-content-addressed artifacts can merge branches when several import paths reach the same module:
+stable entity identity can merge branches when several import paths reach the same module:
 
 ```text
 Source(main) -> Ast(main) -> Hir(main) -> Object(main)
@@ -1629,6 +1692,9 @@ Object(foo)  --+-> link -> Executable
 Object(bar)  --+
 ```
 
+Distinct entity branches may additionally resolve to the same `ContentId`, sharing one immutable
+value allocation without collapsing their logical graph identities.
+
 The available resolver-edge shapes are static even though resolver bodies choose which instances
 of those edges to invoke and the runtime number and sharing pattern vary with the rooted inputs.
 Input construction, traversal, tuple-relation, nested-query, and output-cardinality operations
@@ -1636,13 +1702,35 @@ must preserve those explicit relationships; their exact API beyond the cardinali
 remains to be designed.
 
 Execution is demand-driven. Evaluating a `Query<I, O>` over its supplied input validates the
-relevant prior resolution memo, recursively validates only the artifact entities that resolution
-actually queried, and runs that query's resolver only when those dependencies no longer validate.
-An output artifact type alone does not select a resolver: every root or nested query call identifies
-the complete input and output shape. A revision change does not eagerly run every resolver over
-every matching entity. Independent requested resolutions may later be batched, scheduled, or
-executed in parallel, but scheduling is an optimization over the same pull semantics and is not
-part of the correctness contract.
+relevant prior resolution memo. Each entity dependency compares the content currently resolved for
+its stable `EntityId` with the `ContentId` observed by that memo. The engine recursively resolves
+only dirty entities actually reached by the pull and runs the current resolver only when an
+observed dependency content ID or implementation identity no longer validates. An output artifact
+type alone does not select a resolver: every root or nested query call identifies the complete
+input and output shape. A revision change does not eagerly run every resolver over every matching
+entity. Independent requested resolutions may later be batched, scheduled, or executed in
+parallel, but scheduling is an optimization over the same pull semantics and is not part of the
+correctness contract.
+
+External integrations invalidate stable entities rather than immutable content. A filesystem
+adapter, for example, maps a watched canonical path to the `Entity<LoadedSource>` whose producer is
+the language-owned load resolver. A watcher event publishes a revision in which that entity is
+dirty and marks its reverse dependents potentially dirty, but performs no eager file read or
+compiler work. The next pull reruns the loader:
+
+```text
+LoadedSource entity L
+    old revision: L -> content C1
+    watcher:      invalidate L
+    next pull:    resolve L through its loader -> content C2
+```
+
+If `C2 == C1`, `L` becomes green and its dependents retain their prior results. If the content
+changed, only dependents which observed `L @ C1` rerun. Watcher notifications are invalidation
+hints rather than file contents: the loader read remains authoritative, and a filesystem adapter
+must conservatively invalidate affected entities after watcher overflow or lost continuity. The
+same language-neutral invalidation facility can support remote resources, environment
+observations, and editor integrations.
 
 Only successful outputs create reusable resolution memos. Concurrent requests for the same
 in-flight query instance may share its eventual result; the `Arc`-backed `ResolveError` lets every
@@ -1651,10 +1739,11 @@ After a failed invocation completes, the engine removes that in-flight entry rat
 the failure as a memo. A later invocation therefore retries transient resolver, storage, and
 environment failures. Language diagnostics are successful outputs and are unaffected by this rule.
 
-A parent resolution records the artifact entities returned by its child queries as dependencies,
-not the child resolution memos themselves. Each child has its own memo. If a child reruns but
-produces content-identical output entities, output cutoff therefore leaves the parent resolution
-valid.
+A parent resolution records each returned artifact entity together with the `ContentId` it
+observed, not the child resolution memo object. The stable entity record knows its producer. If the
+child entity is invalidated and its producer reruns to the same content, output cutoff therefore
+leaves the parent resolution valid. Inline scalar child outputs have no entity record, so their
+dependency retains the child `InvocationId` and observed scalar `ValueId` instead.
 
 Resolver registration uses the inferred async-function adapter above. `Input` has the foundational
 `get` and `into_inner` accessors; specialized conveniences and the detailed `Many` and `Set`
@@ -1665,12 +1754,14 @@ return type or the output artifact type alone. Persisted routing uses the shape-
 not either opaque or concrete Rust type identity.
 
 The compiler owns revisioned root-binding maps. A write phase has the shape
-`compiler.mutate(|mutation| -> Result<_, _> { ... })`: the callback creates or reuses immutable
-external artifact entities and applies a delta to the current roots. Successful return atomically
-publishes one new revision, and error leaves the prior revision visible. There is no separate
-public publish or commit operation. The engine retains prior resolution memos and
-validates their recorded artifact dependencies; it does not rebuild every binding or artifact for
-each revision.
+`compiler.mutate(|mutation| -> Result<_, _> { ... })`: the callback establishes or updates
+revisioned content for externally owned entity identities and applies a delta to the current roots.
+This path is for genuinely pushed state such as editor overlays, virtual artifacts, and explicit
+configuration; ordinary filesystem source loading remains a pulled resolver. Successful return
+atomically publishes one new revision, and error leaves the prior revision visible. There is no
+separate public publish or commit operation. The engine retains prior resolution memos and
+validates their recorded `(EntityId, ContentId)` dependencies; it does not rebuild every binding or
+artifact for each revision.
 
 Artifact production and retrieval are asynchronous from the initial API so resolvers can query
 durable entities without eager hydration or internal blocking. Resolutions are async,
@@ -1708,11 +1799,11 @@ each resolver to configure an arbitrary equivalence policy:
   non-trivial structure; and
 - generated HIR values provide their existing schema-scoped content identity.
 
-A trivia-only edit creates a new exact source/CST entity and reruns parsing. If the typed AST has
-the same non-trivial content identity, the parser reuses the existing AST entity, so the lowering
-resolver's dependency entity has not changed and lowering does not rerun. Resolvers that need
-current exact text or locations query the source, CST, or source-location entity rather than
-treating the AST as lossless identity.
+A trivia-only edit re-resolves the stable source and CST entities to new exact content and reruns
+parsing. The parser's AST output entity keeps its identity; if the typed AST has the same
+non-trivial `ContentId`, the lowering resolver's observed `(AST EntityId, ContentId)` dependency
+remains green and lowering does not rerun. Resolvers that need current exact text or locations query
+the source, CST, or source-location entity rather than treating the AST as lossless identity.
 
 `Syntax::non_trivial()` is the allocation-free mechanism supporting AST identity over the existing
 green allocation; it is not a resolver-level declaration that trivia is semantically irrelevant.
@@ -1761,7 +1852,8 @@ Crate names are intentionally provisional; ownership matters more than the names
 | `pulsars-syntax-builder` | grammar compilation plus generation of runtime AST, symbolic role traits, canonical syntax-role identities, schema fingerprint, and location traversal |
 | lowering builder crate | `LoweringPlan`, `Hir`, `Lowering`, combinators, validation, inspection, and code generation |
 | HIR runtime crate | conventional generated HIR support, content identity, HIR paths, origins, lowered values, and structured lowering diagnostics; depends on the syntax runtime but contains no tree or interner |
-| compiler/artifact crate | immutable artifact entities, incremental resolution, revision roots, and storage abstraction, independent of HIR |
+| compiler/artifact crate | stable typed entities, immutable revisioned artifact content, incremental resolution, revision roots, and storage abstraction, independent of HIR |
+| optional external-integration crates | filesystem watching or other services which invalidate stable entities without defining language source types |
 | optional persistence crates | Gitana or other durable implementations of the accepted storage abstraction |
 | optional presentation crates | adapters such as `miette`, resolving current spans without changing cached diagnostic artifacts |
 | generated syntax crate | parser, AST types, and symbolic role traits generated from the grammar |
@@ -2015,10 +2107,14 @@ smallest language-independent core.
 
 Test:
 
+- separation of stable `EntityId` from immutable `ContentId`;
 - dependency discovery and recursive validation;
 - explicit nested-query composition;
 - ambient invocation across suspension and thread migration;
 - revision-root changes;
+- externally invalidated entities whose producers return equal and changed content;
+- old and new read sessions observing their pinned entity revisions;
+- equal content shared across distinct entity identities;
 - semantic output cutoff;
 - diagnostics-only changes;
 - implementation-version changes;
@@ -2028,7 +2124,8 @@ Test:
 
 Review gate:
 
-- approve query-shape routing, typed artifact access, artifact encoding, and storage ownership;
+- approve query-shape routing, stable output-entity assignment, typed artifact access, artifact
+  encoding, external invalidation, and storage ownership;
 - verify that the compiler/artifact crate has no HIR or Excess dependency; and
 - defer concurrency until single-process semantics are stable.
 
@@ -2127,6 +2224,8 @@ The following should not be inferred from the prototype or silently settled duri
 - whether any future named action belongs in structural lowering rather than a language-specific
   semantic query;
 - explicit provenance override API for named actions and HIR transformations;
+- stable output-entity member keys for variable-cardinality `Many` and `Set` results;
+- the language-neutral external-entity invalidation API and optional filesystem-watcher surface;
 - incremental artifact and resolution-cache ownership and eviction policy;
 - whether the plan needs a stable serialized format or only deterministic inspection/codegen;
 - concurrency and SCC scheduling;
