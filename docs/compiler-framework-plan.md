@@ -872,15 +872,15 @@ canonicalization was not judged sufficient to justify storage-owned interning.
 Incrementality is a separate reusable layer from HIR lowering. Neither should require the other:
 
 - a language may use generated lowering without the incremental artifact engine;
-- a system may produce artifacts unrelated to HIR; and
+- a producer may create artifacts unrelated to HIR; and
 - persistence adapters must not leak into lowering or syntax crates.
 
 The core execution contract should support:
 
 - immutable typed artifact entities;
 - revisioned root bindings for externally supplied artifacts;
-- typed systems which read artifact entities and produce artifact entities;
-- automatic recording of the artifact reads made by each system invocation;
+- typed producers which query artifact entities and return artifact entities;
+- automatic recording of the artifact reads made by each producer invocation;
 - recursive validation of prior dependencies;
 - semantic output cutoff, so an unchanged result prevents dependent recomputation;
 - diagnostics represented as outputs separate from semantic artifacts;
@@ -895,13 +895,13 @@ These are required behaviors, not an endorsement of the current prototype API.
 Every artifact entity contains one immutable typed value. Source, AST, HIR, diagnostics, source
 locations, and later language-specific results use the same entity model; they differ by content
 type and provenance, not by whether the framework calls them inputs or query results. An artifact
-entity is never updated in place. When a dependency changes, a system runs again and produces
+entity is never updated in place. When a dependency changes, a producer runs again and returns
 candidate output entities.
 
-An externally supplied source has no producing system. A successful mutation creates or reuses its
+An externally supplied source has no producer. A successful mutation creates or reuses its
 content-addressed entity and changes a revision root binding such as
-`SourceUnitId -> Entity<Source>`. A generated AST has a parse system as its producer, and HIR has a
-lowering system as its producer. The dependency and production graph is conceptually:
+`SourceUnitId -> Entity<Source>`. A generated AST has a parse producer, and HIR has a lowering
+producer. The dependency and production graph is conceptually:
 
 ```text
 SourceUnitId -> Source entity
@@ -917,13 +917,13 @@ AST entity
     `-> LowerDiagnostics entity
 ```
 
-Each completed system invocation leaves an immutable memo record containing the system definition
-and implementation version, the actual dependency-entity references observed while running, and
-its output-entity references:
+Each completed producer invocation leaves an immutable memo record containing the producer
+definition and implementation version, the actual dependency-entity references observed while
+running, and its output-entity references:
 
 ```text
 ParseMemo {
-    system:       Parse @ implementation-version,
+    producer:     Parse @ implementation-version,
     dependencies: [Source S2],
     outputs:      [AST A1, ParseDiagnostics D2],
 }
@@ -937,18 +937,19 @@ Source S2 --[Parse memo]--+--> AST A1
 ```
 
 Two source entities can therefore produce the same structural AST entity while producing different
-diagnostics and distinct memo records. The lowering system which queries that AST depends on the
+diagnostics and distinct memo records. The lowering producer which queries that AST depends on the
 AST entity, not a parse memo, so a changed source or diagnostic does not invalidate lowering when
 the AST content is unchanged.
 
 A persistence backend may encode and content-address a memo for integrity, sharing, and
-reconstruction, but that object identity is a storage detail. Systems cannot query invocation
+reconstruction, but that object identity is a storage detail. Producers cannot query invocation
 memos as artifacts. Semantic artifact entities do not embed their producer memo in their content
 identity, and the core does not require a content-address cycle or public invocation identity.
 
-There is therefore no separate `Input<K, V>` read mechanism. Systems query source entities through
-the same typed artifact-query mechanism used for AST, HIR, or other derived entities. "External"
-describes who may establish a revision root, not a second kind of stored value or dependency edge.
+There is therefore no separate `Input<K, V>` read mechanism. Producers query source entities
+through the same typed artifact-query mechanism used for AST, HIR, or other derived entities.
+"External" describes who may establish a revision root, not a second kind of stored value or
+dependency edge.
 
 Incremental identity and persistence are separate typed capabilities. Every artifact value
 provides the content identity used to address its entity and for output cutoff. A value opts into
@@ -979,38 +980,48 @@ through ordinary equality and hashing. Deterministic encoding and decoding are r
 a root binding must survive process restart. Key persistence and artifact persistence remain
 independent.
 
-Systems are ordinary stable runtime definitions assembled once when a compiler instance is
+A compiler registers at most one producer for each artifact kind. An externally rooted artifact
+kind has no producer. A producer may return several artifact kinds together; its return wrapper is
+named `Product`, not `Produce`. This is one production rule per kind, not one entity instance:
+there may be any number of immutable content-addressed entities of that kind.
+
+```rust
+fn parse(source: Query<Source>) -> Product<(Ast, ParseDiagnostics)>;
+fn lower(ast: Query<Ast>) -> Product<(Hir, LowerDiagnostics)>;
+```
+
+Producers are ordinary stable runtime definitions assembled once when a compiler instance is
 created. They are not generated in `build.rs`, and the definition set does not change from one
-revision to the next. A system's typed parameters declare the artifact families it may query, and
-its typed result declares the artifact entities it may produce. These declarations are an upper
-bound; the actual entity reads made during one invocation form its recorded dependency edges, so
-conditional and variable-length dependency sets remain possible.
+revision to the next. A producer's typed parameters declare the artifact families it may query,
+and its `Product` type declares the artifact entities it may return. These declarations are an
+upper bound; the actual entity reads made during one invocation form its recorded dependency
+edges, so conditional and variable-length dependency sets remain possible.
 
 Execution is demand-driven. Requesting an artifact validates the relevant prior production memo,
 recursively validates only the artifact entities that invocation actually queried, and runs the
 producer only when those dependencies no longer validate. A revision change does not eagerly run
-every system over every matching entity. Independent requested invocations may later be batched,
+every producer over every matching entity. Independent requested invocations may later be batched,
 scheduled, or executed in parallel, but scheduling is an optimization over the same pull semantics
 and is not part of the correctness contract.
 
-The exact Bevy-style system-parameter and registration API remains open. In particular, the
+The exact Bevy-inspired producer-parameter and registration API remains open. In particular, the
 rejected `fn -> impl Query` design is not an identity mechanism: distinct opaque return positions
 which hide the same concrete descriptor do not produce distinct runtime `TypeId` values. The core
-must not use that assumption for either system or artifact-family identity.
+must not use that assumption for either producer or artifact-family identity.
 
 The compiler owns revisioned root-binding maps. A write phase has the shape
 `compiler.mutate(|mutation| -> Result<_, _> { ... })`: the callback creates or reuses immutable
 external artifact entities and applies a delta to the current roots. Successful return atomically
 publishes one new revision, and error leaves the prior revision visible. There is no separate
-public publish or commit operation. The engine retains prior system-invocation records and
+public publish or commit operation. The engine retains prior producer-invocation records and
 validates their recorded artifact dependencies; it does not rebuild every binding or artifact for
 each revision.
 
-Artifact production and retrieval are asynchronous from the initial API so systems can query
-durable entities without eager hydration or internal blocking. System handlers are async, while
+Artifact production and retrieval are asynchronous from the initial API so producers can query
+durable entities without eager hydration or internal blocking. Producer handlers are async, while
 generated parsing, lowering, and other CPU-bound phases remain ordinary synchronous calls made
 inside those handlers. This supports storage I/O and does not imply parallel scheduling. Exact
-request and typed-system-parameter spelling remains open.
+request and typed-producer-parameter spelling remains open.
 
 `Compiler::mutate(...)` itself is awaited because publishing a successful revision may write
 durable state, but its user callback is synchronous and returns `Result`. A staged write
@@ -1018,24 +1029,24 @@ transaction therefore cannot be retained across an arbitrary user-controlled awa
 successful return is the single publish boundary; failure discards the staged delta.
 
 Each compiler chooses one structured diagnostic type `D`; the compiler core does not define a
-message-and-span diagnostic model. A system may produce a recovered semantic artifact and one or
+message-and-span diagnostic model. A producer may return a recovered semantic artifact and one or
 more diagnostic entities. Engine or handler failures which prevent producing the required outputs,
 including cycles and corrupt storage, remain structurally distinct from language diagnostics.
 
-A diagnostic entity has its own identity and optional persistence. A system which queries only an
+A diagnostic entity has its own identity and optional persistence. A producer which queries only an
 AST entity does not implicitly depend on the parse-diagnostics entity produced beside it. A
 diagnostics-only change can therefore update reporting without invalidating semantic dependents.
 Rendering, wording, and resolution against current source locations remain outside the core.
 
-A system's typed artifact queries record the actual entity-level DAG edges automatically. A
-generated parser is called by an ordinary language-owned parse system which queries a source
-entity. A generated lowerer is called by an ordinary lowering system which queries the AST entity;
-that artifact read is the incremental lowering-to-AST edge. Type checking and later
-language-specific systems can be layered above the same mechanism without becoming Pulsars-owned
-definitions.
+A producer's typed artifact queries record the actual entity-level DAG edges automatically. A
+generated parser is called by an ordinary language-owned parse producer which queries a source
+entity. A generated lowerer is called by an ordinary lowering producer which queries the AST
+entity; that artifact read is the incremental lowering-to-AST edge. Type checking and later
+language-specific producers can be layered above the same mechanism without becoming
+Pulsars-owned definitions.
 
 The CST, AST, and HIR layers define progressively more abstract typed artifacts rather than asking
-each system to configure an arbitrary equivalence policy:
+each producer to configure an arbitrary equivalence policy:
 
 - the lossless CST result has exact identity, including trivia;
 - the generated AST is a typed structural view over that CST, with identity derived through its
@@ -1044,9 +1055,9 @@ each system to configure an arbitrary equivalence policy:
 
 A trivia-only edit creates a new exact source/CST entity and reruns parsing. If the typed AST has
 the same non-trivial content identity, the parser reuses the existing AST entity, so the lowering
-system's dependency entity has not changed and lowering does not rerun. Systems that need current
-exact text or locations query the source, CST, or source-location entity rather than treating the
-AST as lossless identity.
+producer's dependency entity has not changed and lowering does not rerun. Producers that need
+current exact text or locations query the source, CST, or source-location entity rather than
+treating the AST as lossless identity.
 
 `Syntax::non_trivial()` is the allocation-free mechanism supporting AST identity over the existing
 green allocation; it is not a query-level declaration that trivia is semantically irrelevant.
@@ -1095,7 +1106,7 @@ Crate names are intentionally provisional; ownership matters more than the names
 | `pulsars-syntax-builder` | grammar compilation plus generation of runtime AST, symbolic role traits, canonical syntax-role identities, schema fingerprint, and location traversal |
 | lowering builder crate | `LoweringPlan`, `Hir`, `Lowering`, combinators, validation, inspection, and code generation |
 | HIR runtime crate | conventional generated HIR support, content identity, HIR paths, origins, lowered values, and structured lowering diagnostics; depends on the syntax runtime but contains no tree or interner |
-| compiler/artifact crate | immutable artifact entities, incremental system execution, revision roots, and storage abstraction, independent of HIR |
+| compiler/artifact crate | immutable artifact entities, incremental producer execution, revision roots, and storage abstraction, independent of HIR |
 | optional persistence crates | Gitana or other durable implementations of the accepted storage abstraction |
 | optional presentation crates | adapters such as `miette`, resolving current spans without changing cached diagnostic artifacts |
 | generated syntax crate | parser, AST types, and symbolic role traits generated from the grammar |
@@ -1342,7 +1353,7 @@ Review gate:
 - if actions become necessary, verify that dispatch is a direct generated call; and
 - verify total lowering of malformed test inputs.
 
-### Stage 6: incremental artifact-system core
+### Stage 6: incremental artifact-producer core
 
 Review the current query prototype against the required contract, then implement or retain the
 smallest language-independent core.
@@ -1355,12 +1366,12 @@ Test:
 - diagnostics-only changes;
 - implementation-version changes;
 - missing and corrupt cached artifacts;
-- system-invocation cycles; and
+- producer-invocation cycles; and
 - deterministic behavior across fresh engine instances.
 
 Review gate:
 
-- approve system identity, typed artifact access, artifact encoding, and storage ownership;
+- approve producer identity, typed artifact access, artifact encoding, and storage ownership;
 - verify that the compiler/artifact crate has no HIR or Excess dependency; and
 - defer concurrency until single-process semantics are stable.
 
@@ -1465,6 +1476,6 @@ The following should not be inferred from the prototype or silently settled duri
 - durable cache format and compaction; and
 - whether the Gitana adapter is retained.
 
-The next concrete implementation step is Stage 6's incremental artifact-system core. Stage 5.2 does not
-authorize named-action generation without a concrete structural transformation that the accepted
-target vocabulary cannot express.
+The next concrete implementation step is Stage 6's incremental artifact-producer core. Stage 5.2
+does not authorize named-action generation without a concrete structural transformation that the
+accepted target vocabulary cannot express.
