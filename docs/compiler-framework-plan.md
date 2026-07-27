@@ -1263,9 +1263,20 @@ compiler.resolver(link);
 
 Registration erases each concrete `Resolver::Error` into the framework's `ResolveError`. Root and
 nested invocation therefore return `Result<O::Resolved, ResolveError>` without encoding the
-registered resolver implementation type in `Query<I, O>`. `ResolveError` can represent both the
-erased resolver failure and engine failures such as a missing registration, dependency cycle, or
-storage failure. An infallible resolver uses `std::convert::Infallible`.
+registered resolver implementation type in `Query<I, O>`. Error erasure, context chains, source
+formatting, and downcasting use `anyhow` rather than a parallel framework-specific implementation.
+`ResolveError` is only the cheaply cloned public boundary:
+
+```rust
+#[derive(Clone)]
+struct ResolveError(std::sync::Arc<anyhow::Error>);
+```
+
+Resolvers and the engine still define concrete error types. Registration converts a resolver's
+error into `anyhow::Error` and attaches its query context; missing-registration, dependency-cycle,
+and storage failures enter through the same boundary as their own concrete engine error types.
+`ResolveError` delegates inspection such as `is`, `downcast_ref`, and error-chain traversal to
+`anyhow::Error`. An infallible resolver uses `std::convert::Infallible`.
 
 Language diagnostics remain successful output values rather than resolver errors. A parser or type
 checker can therefore return a recovered artifact plus diagnostics, cache both, and allow semantic
@@ -1453,6 +1464,13 @@ the complete input and output shape. A revision change does not eagerly run ever
 every matching entity. Independent requested resolutions may later be batched, scheduled, or
 executed in parallel, but scheduling is an optimization over the same pull semantics and is not
 part of the correctness contract.
+
+Only successful outputs create reusable resolution memos. Concurrent requests for the same
+in-flight query instance may share its eventual result; the `Arc`-backed `ResolveError` lets every
+waiter observe the same failure without requiring a concrete resolver error to implement `Clone`.
+After a failed invocation completes, the engine removes that in-flight entry rather than retaining
+the failure as a memo. A later invocation therefore retries transient resolver, storage, and
+environment failures. Language diagnostics are successful outputs and are unaffected by this rule.
 
 A parent resolution records the artifact entities returned by its child queries as dependencies,
 not the child resolution memos themselves. Each child has its own memo. If a child reruns but
