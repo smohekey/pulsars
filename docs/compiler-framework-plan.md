@@ -909,15 +909,24 @@ a generated lowerer is called by an ordinary `lower` query which requests `parse
 the incremental `lower -> parse` edge. Type checking and later language-specific phases can be
 layered above the same mechanism without becoming Pulsars-owned queries.
 
-Exact artifact identity and dependency identity are distinct concepts. Exact deterministic bytes
-allow a stored value to be checked and reconstructed. The identity observed by dependents describes
-the equivalence chosen by that query and is what enables output cutoff. They may be the same for a
-simple value, but they need not be: a parse query may retain a complete lossless `Syntax<L>` value
-while deliberately deriving its dependency identity from `syntax.non_trivial()`. The query layer
-does not declare trivia semantically irrelevant on behalf of a language; the query definition
-chooses that projection. A trivia-only edit can therefore update the exact syntax artifact and
-source-location snapshot without invalidating a lower query that observed an unchanged
-non-trivial identity.
+The CST, AST, and HIR layers define progressively more abstract typed results rather than asking
+each query to configure an arbitrary equivalence policy:
+
+- the lossless CST result has exact identity, including trivia;
+- the generated AST is a typed structural view over that CST, with identity derived through its
+  non-trivial structure; and
+- generated HIR values provide their existing schema-scoped content identity.
+
+A trivia-only edit therefore changes and reruns the CST query. The AST query recreates its view
+over the new CST but produces the same AST content identity, so output cutoff prevents the lower
+query from rerunning. Queries that need current exact text or locations depend on the CST, source
+input, or source-location snapshot rather than treating the AST as lossless identity.
+
+`Syntax::non_trivial()` is the allocation-free mechanism supporting AST identity over the existing
+green allocation; it is not a query-level declaration that trivia is semantically irrelevant.
+The query engine consumes identity defined by the typed result. Whether a derived AST value is
+persisted directly or reconstructed from its exact CST dependency remains a storage-contract
+decision.
 
 Semantic artifacts, provenance, source locations, and rendered diagnostics must be independently
 addressable. In particular, a trivia-only edit may leave canonical syntax and semantic HIR
