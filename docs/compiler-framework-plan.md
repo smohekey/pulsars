@@ -1152,9 +1152,23 @@ independent.
 A query is identified by its complete input and output shape:
 
 ```rust
+trait QueryShape {
+    type Input: InputValue;
+    type Output: OutputValue;
+}
+
 struct Query<I: InputValue, O: OutputValue>(
     std::marker::PhantomData<fn(I) -> O>,
 );
+
+impl<I, O> QueryShape for Query<I, O>
+where
+    I: InputValue,
+    O: OutputValue,
+{
+    type Input = I;
+    type Output = O;
+}
 ```
 
 A compiler registers at most one resolver for each exact `Query<I, O>`. A resolver may return
@@ -1164,11 +1178,25 @@ resolution rule per query shape, not one entity instance: there may be any numbe
 content-addressed entities of each artifact kind.
 
 ```rust
-async fn parse(input: Input<Source>) -> Output<(Ast, Diagnostics)>;
-async fn lower(input: Input<Ast>) -> Output<(Hir, Diagnostics)>;
-async fn imports(input: Input<Hir>) -> Output<Many<ModuleRequest>>;
-async fn codegen(input: Input<Hir>) -> Output<ObjectCode>;
-async fn link(input: Input<Set<ObjectCode>>) -> Output<Executable>;
+async fn parse(
+    input: Input<Source>,
+) -> Result<Output<(Ast, Diagnostics)>, ResolveError>;
+
+async fn lower(
+    input: Input<Ast>,
+) -> Result<Output<(Hir, Diagnostics)>, ResolveError>;
+
+async fn imports(
+    input: Input<Hir>,
+) -> Result<Output<Many<ModuleRequest>>, ResolveError>;
+
+async fn codegen(
+    input: Input<Hir>,
+) -> Result<Output<ObjectCode>, ResolveError>;
+
+async fn link(
+    input: Input<Set<ObjectCode>>,
+) -> Result<Output<Executable>, ResolveError>;
 ```
 
 The parse and lowering resolvers above have distinct keys even though they both emit
@@ -1185,54 +1213,45 @@ resolver for the same complete query shape.
 
 Resolvers are ordinary stable runtime definitions assembled once when a compiler instance is
 created. They are not generated in `build.rs`, and the definition set does not change from one
-revision to the next. The public abstraction exposes its resolution input and output as GATs:
+revision to the next. `QueryShape` owns the constrained input and output shapes, so the resolver
+does not repeat them as associated types. It contributes only its concrete operational error type:
 
 ```rust
-trait Resolver<Q> {
-    type Input<'a>
-    where
-        Self: 'a;
+trait Resolver<Q: QueryShape> {
+    type Error: std::error::Error + Send + Sync + 'static;
 
-    type Output<'a>
-    where
-        Self: 'a;
-
-    async fn resolve<'a>(
-        &'a self,
-        input: Self::Input<'a>,
-    ) -> Self::Output<'a>;
+    async fn resolve(
+        &self,
+        input: Input<Q::Input>,
+    ) -> Result<Output<Q::Output>, Self::Error>;
 }
 ```
 
-The resolution lifetime permits a resolver implementation to materialize context-bound input and
-output wrappers. Artifact values emitted through an output remain owned and effectively `'static`
-because the engine retains them after `resolve` returns.
-
-Ordinary async functions with the accepted `Input<I> -> Output<O>` shape implement `Resolver`
-through a blanket adapter:
+Ordinary async functions with the accepted fallible shape implement `Resolver` through a blanket
+adapter:
 
 ```rust
-impl<F, I, O> Resolver<Query<I, O>> for F
+impl<F, I, O, E> Resolver<Query<I, O>> for F
 where
     I: InputValue,
     O: OutputValue,
-    F: AsyncFn(Input<I>) -> Output<O>,
+    E: std::error::Error + Send + Sync + 'static,
+    F: AsyncFn(Input<I>) -> Result<Output<O>, E>,
 {
-    type Input<'a> = Input<I> where Self: 'a;
-    type Output<'a> = Output<O> where Self: 'a;
+    type Error = E;
 
-    async fn resolve<'a>(
-        &'a self,
-        input: Self::Input<'a>,
-    ) -> Self::Output<'a> {
+    async fn resolve(
+        &self,
+        input: Input<I>,
+    ) -> Result<Output<O>, Self::Error> {
         self(input).await
     }
 }
 ```
 
-The query parameter gives the resolver its semantic routing key and also satisfies Rust's
-coherence rules by constraining `I` and `O`. It is inferred at registration rather than written by
-a compiler author:
+The query parameter gives the resolver its semantic routing key and also satisfies Rust's coherence
+rules by constraining `I`, `O`, and the function result's `E`. It is inferred at registration
+rather than written by a compiler author:
 
 ```rust
 compiler.resolver(parse);
@@ -1241,6 +1260,17 @@ compiler.resolver(imports);
 compiler.resolver(codegen);
 compiler.resolver(link);
 ```
+
+Registration erases each concrete `Resolver::Error` into the framework's `ResolveError`. Root and
+nested invocation therefore return `Result<O::Resolved, ResolveError>` without encoding the
+registered resolver implementation type in `Query<I, O>`. `ResolveError` can represent both the
+erased resolver failure and engine failures such as a missing registration, dependency cycle, or
+storage failure. An infallible resolver uses `std::convert::Infallible`.
+
+Language diagnostics remain successful output values rather than resolver errors. A parser or type
+checker can therefore return a recovered artifact plus diagnostics, cache both, and allow semantic
+dependents to consume only the recovered artifact. `Resolver::Error` is reserved for a failure to
+produce the query's required output shape.
 
 Each `Query<I, O>` names one direct resolver edge. The engine does not interpret it as a request to
 search for and synthesize an arbitrary path from `I` to `O`. Composition occurs when a running
