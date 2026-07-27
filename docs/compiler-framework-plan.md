@@ -987,6 +987,31 @@ struct Entity<T> {
 invocation arguments, and durable references between artifacts store these handles. The active
 compiler context owns hydration and the in-memory value cache.
 
+When an artifact contains an `Entity<T>`, that field contributes the referenced entity's typed
+content address to the containing artifact's identity. Identity calculation does not hydrate and
+re-hash the referenced value:
+
+```text
+ResolvedSource content ID =
+    hash(
+        ResolvedSource schema,
+        source content ID,
+        resolved-path content ID,
+    )
+```
+
+The artifact schema domain-separates the field types and layout. Equal typed entity handles
+therefore make equal contributions regardless of whether either value is currently loaded.
+Changing a referenced entity changes the containing artifact's identity without copying the child
+value.
+
+The core provides an `Artifact` derive and canonical field-hashing support for the accepted
+language-independent field families, including primitives, ordered collections, `Arc<T>`, and
+`Entity<T>`. `Arc<T>` hashes the structural value of `T`, never the allocation address;
+`Entity<T>` hashes its typed content address, never the loaded `T`. Custom fields can implement the
+same identity capability explicitly. Identity support does not imply a persistence codec:
+`PersistableArtifact` remains a separate opt-in capability.
+
 The in-memory core accepts either kind. On a fresh engine, a non-persistable dependency must be
 regenerated to recover its value and identity; if that identity is unchanged, output cutoff can
 still preserve a persistable dependent. Generated AST views are the motivating case: their
