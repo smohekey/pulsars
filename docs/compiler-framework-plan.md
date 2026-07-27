@@ -871,18 +871,19 @@ canonicalization was not judged sufficient to justify storage-owned interning.
 
 Incrementality is a separate reusable layer from HIR lowering. Neither should require the other:
 
-- a language may use generated lowering without an incremental query engine;
-- a query may produce artifacts unrelated to HIR; and
+- a language may use generated lowering without the incremental artifact engine;
+- a system may produce artifacts unrelated to HIR; and
 - persistence adapters must not leak into lowering or syntax crates.
 
-The core query contract should support:
+The core execution contract should support:
 
-- typed query keys and results;
-- explicit external inputs;
-- automatic recording of query-to-query dependencies;
+- immutable typed artifact entities;
+- revisioned root bindings for externally supplied artifacts;
+- typed systems which read artifact entities and produce artifact entities;
+- automatic recording of the artifact reads made by each system invocation;
 - recursive validation of prior dependencies;
 - semantic output cutoff, so an unchanged result prevents dependent recomputation;
-- diagnostics stored separately from semantic values;
+- diagnostics represented as outputs separate from semantic artifacts;
 - implementation-version invalidation;
 - structured cycle reporting;
 - type-defined incremental content identity;
@@ -891,159 +892,137 @@ The core query contract should support:
 
 These are required behaviors, not an endorsement of the current prototype API.
 
-Incremental identity and persistence are separate typed capabilities. Every query value provides
-the content identity used for output cutoff. A value opts into persistence separately by providing
-a deterministic codec which can reconstruct it from stored bytes. The exact trait names remain a
-public-API decision, but the conceptual split is:
+Every artifact entity contains one immutable typed value. Source, AST, HIR, diagnostics, source
+locations, and later language-specific results use the same entity model; they differ by content
+type and provenance, not by whether the framework calls them inputs or query results. An artifact
+entity is never updated in place. When a dependency changes, a system runs again and produces
+candidate output entities.
+
+An externally supplied source has no producing system. A successful mutation creates or reuses its
+content-addressed entity and changes a revision root binding such as
+`SourceUnitId -> Entity<Source>`. A generated AST has a parse system as its producer, and HIR has a
+lowering system as its producer. The dependency and production graph is conceptually:
+
+```text
+SourceUnitId -> Source entity
+                    |
+                  parse
+                    +-> AST entity
+                    `-> ParseDiagnostics entity
+
+AST entity
+    |
+  lower
+    +-> HIR entity
+    `-> LowerDiagnostics entity
+```
+
+There is therefore no separate `Input<K, V>` read mechanism. Systems query source entities through
+the same typed artifact-query mechanism used for AST, HIR, or other derived entities. "External"
+describes who may establish a revision root, not a second kind of stored value or dependency edge.
+
+Incremental identity and persistence are separate typed capabilities. Every artifact value
+provides the content identity used to address its entity and for output cutoff. A value opts into
+persistence separately by providing a deterministic codec which can reconstruct it from stored
+bytes. The exact trait names remain a public-API decision, but the conceptual split is:
 
 ```rust
-trait QueryValue {
+trait Artifact {
     fn content_id(&self) -> ContentId;
 }
 
-trait Persistable: QueryValue {
+trait PersistableArtifact: Artifact {
     fn encode(&self) -> Vec<u8>;
     fn decode(bytes: &[u8]) -> Result<Self, DecodeError>;
 }
 ```
 
-The in-memory query core accepts either kind. On a fresh engine, a non-persistable dependency must
-run to recover its value and identity; if that identity is unchanged, output cutoff can still
-preserve a persistable dependent. Generated AST views are the motivating case: their structural
-identity comes from the AST layer and `Syntax::non_trivial()`, while their live `SharedEditor` is
-reconstructed by parsing rather than serialized. Generated HIR and later artifacts may opt into
-deterministic persistence independently. The prototype's `CanonicalValue` combines these
-responsibilities and therefore is not the accepted contract.
+The in-memory core accepts either kind. On a fresh engine, a non-persistable dependency must be
+regenerated to recover its value and identity; if that identity is unchanged, output cutoff can
+still preserve a persistable dependent. Generated AST views are the motivating case: their
+structural identity comes from the AST layer and `Syntax::non_trivial()`, while their live
+`SharedEditor` is reconstructed by parsing rather than serialized. Generated HIR and later
+artifacts may opt into deterministic persistence independently. The prototype's `CanonicalValue`
+combines these responsibilities and therefore is not the accepted contract.
 
-Query keys follow the same capability split. Every key supports typed in-memory lookup through
-ordinary equality and hashing. Deterministic encoding and decoding are required only when a query
-invocation or dependency edge must survive process restart. A query with a non-persistable key
-still participates fully in the current process's incremental DAG.
+Root-binding keys follow the same capability split. Every key supports typed in-memory lookup
+through ordinary equality and hashing. Deterministic encoding and decoding are required only when
+a root binding must survive process restart. Key persistence and artifact persistence remain
+independent.
 
-Key persistence and value persistence are independent. A persistable key can identify a durable
-memo whose non-persistable value must be recomputed after restart; retaining the memo's prior
-content identity still allows output cutoff after that recomputation. Conversely, an encodable
-value does not make a memo durable if its key cannot be reconstructed. Language-owned keys such as
-module-unit identifiers opt into stable encoding without imposing a serialization contract on
-every in-process query.
-
-In-process query-definition identity is type-driven. A language defines a query as a function
-returning `impl Query<Key = K, Value = V>`. Rust assigns one opaque type to that return position:
-repeated calls to the same function produce the same query type, while another definition has a
-different type even when its key and value types match. The engine can therefore use the erased
-`TypeId` of that opaque query type for collision-free in-process registration and dependency
-tracking. Callers use the typed value and need no string lookup:
-
-```rust
-fn parse() -> impl Query<Key = ModuleId, Value = ast::Program> {
-    query(|context, module| {
-        // invoke the generated parser
-    })
-}
-```
-
-Opaque Rust identity is never treated as durable identity: neither `TypeId` nor `type_name` has a
-cross-build stability guarantee. Only a query opting into durable memoization supplies a stable
-external identity and an implementation version, declared once in its definition rather than
-repeated by callers. Exact builder spelling remains open; conceptually this is a persistence
-capability layered onto the otherwise unnamed typed query value.
-
-External-input definitions use the same opaque, type-driven identity. A language defines an input
-as a function returning `impl Input<Key = K, Value = V>`:
-
-```rust
-fn source_text() -> impl Input<Key = ModuleId, Value = String> {
-    input()
-}
-```
-
-The opaque return type identifies the input definition in-process. Repeated calls to
-`source_text()` have the same type, while another input function has a distinct type even when its
-key and value types are identical. The definition denotes a typed map: each `ModuleId` selects one
-source value, so `source_text` does not mean one global source file. Mutation and query code use
-the same typed definition:
-
-```rust
-compiler
-    .mutate(|mutation| {
-        mutation.set(source_text(), module, source)?;
-        Ok(())
-    })
-    .await?;
-
-let source = context.input(source_text(), module).await?;
-```
-
-There is no string-keyed global input catalogue for in-process operation. An input supplies an
-explicit stable external identity only when its entries must survive process restart, just as a
-durable query does. Whether an input key or value is persistable remains an independent typed
-capability.
-
-Query definitions are ordinary stable runtime values assembled once when a compiler instance is
+Systems are ordinary stable runtime definitions assembled once when a compiler instance is
 created. They are not generated in `build.rs`, and the definition set does not change from one
-revision to the next. A language owns the key type for each input and query, such as a module-unit
-identifier; an input named `source_text` would therefore describe a typed map from module-unit keys
-to source values, not one global source file.
+revision to the next. A system's typed parameters declare the artifact families it may query, and
+its typed result declares the artifact entities it may produce. These declarations are an upper
+bound; the actual entity reads made during one invocation form its recorded dependency edges, so
+conditional and variable-length dependency sets remain possible.
 
-The compiler owns revisioned input maps. A write phase has the shape
-`compiler.mutate(|mutation| -> Result<_, _> { ... })`: the callback applies a delta to the current
-maps, successful return atomically publishes one new revision, and error leaves the prior revision
-visible. There is no separate public publish or commit operation. Queries run against the latest
-complete revision outside that callback. The engine retains prior memo records and validates their
-recorded dependencies; it does not rebuild every input or query map for each revision.
+The exact Bevy-style system-parameter and registration API remains open. In particular, the
+rejected `fn -> impl Query` design is not an identity mechanism: distinct opaque return positions
+which hide the same concrete descriptor do not produce distinct runtime `TypeId` values. The core
+must not use that assumption for either system or artifact-family identity.
 
-Query execution is asynchronous from the initial API: `Compiler::query(...).await` and nested
-`context.query(...).await` can load durable artifacts without eager hydration or internal blocking.
-Query handlers are async, while generated parsing, lowering, and other CPU-bound phases remain
-ordinary synchronous calls made inside those handlers. This supports storage I/O and does not
-imply parallel scheduling.
+The compiler owns revisioned root-binding maps. A write phase has the shape
+`compiler.mutate(|mutation| -> Result<_, _> { ... })`: the callback creates or reuses immutable
+external artifact entities and applies a delta to the current roots. Successful return atomically
+publishes one new revision, and error leaves the prior revision visible. There is no separate
+public publish or commit operation. The engine retains prior system-invocation records and
+validates their recorded artifact dependencies; it does not rebuild every binding or artifact for
+each revision.
+
+Artifact production and retrieval are asynchronous from the initial API so systems can query
+durable entities without eager hydration or internal blocking. System handlers are async, while
+generated parsing, lowering, and other CPU-bound phases remain ordinary synchronous calls made
+inside those handlers. This supports storage I/O and does not imply parallel scheduling. Exact
+request and typed-system-parameter spelling remains open.
 
 `Compiler::mutate(...)` itself is awaited because publishing a successful revision may write
 durable state, but its user callback is synchronous and returns `Result`. A staged write
 transaction therefore cannot be retained across an arbitrary user-controlled await. The callback's
 successful return is the single publish boundary; failure discards the staged delta.
 
-Each compiler chooses one structured diagnostic type `D`; the query layer does not define a
-message-and-span diagnostic model. A query handler conceptually returns
-`Result<QueryOutput<V, D>, QueryError>`. Language errors produce a recovered value plus diagnostic
-side artifacts. `QueryError` is reserved for engine or handler failures that prevent producing a
-value, including cycles and corrupt storage.
+Each compiler chooses one structured diagnostic type `D`; the compiler core does not define a
+message-and-span diagnostic model. A system may produce a recovered semantic artifact and one or
+more diagnostic entities. Engine or handler failures which prevent producing the required outputs,
+including cycles and corrupt storage, remain structurally distinct from language diagnostics.
 
-The diagnostic artifact has its own identity and optional persistence, but a query dependency
-observes only `V::content_id()`. A diagnostics-only change therefore updates reporting without
-invalidating semantic dependents. Rendering, wording, and resolution against current source
-locations remain outside the query core.
+A diagnostic entity has its own identity and optional persistence. A system which queries only an
+AST entity does not implicitly depend on the parse-diagnostics entity produced beside it. A
+diagnostics-only change can therefore update reporting without invalidating semantic dependents.
+Rendering, wording, and resolution against current source locations remain outside the core.
 
-A query handler may read a typed input or call another typed query. Those reads record the DAG
-edges automatically. A generated parser is called by an ordinary language-owned `parse` query, and
-a generated lowerer is called by an ordinary `lower` query which requests `parse`; that request is
-the incremental `lower -> parse` edge. Type checking and later language-specific phases can be
-layered above the same mechanism without becoming Pulsars-owned queries.
+A system's typed artifact queries record the actual entity-level DAG edges automatically. A
+generated parser is called by an ordinary language-owned parse system which queries a source
+entity. A generated lowerer is called by an ordinary lowering system which queries the AST entity;
+that artifact read is the incremental lowering-to-AST edge. Type checking and later
+language-specific systems can be layered above the same mechanism without becoming Pulsars-owned
+definitions.
 
-The CST, AST, and HIR layers define progressively more abstract typed results rather than asking
-each query to configure an arbitrary equivalence policy:
+The CST, AST, and HIR layers define progressively more abstract typed artifacts rather than asking
+each system to configure an arbitrary equivalence policy:
 
 - the lossless CST result has exact identity, including trivia;
 - the generated AST is a typed structural view over that CST, with identity derived through its
   non-trivial structure; and
 - generated HIR values provide their existing schema-scoped content identity.
 
-A trivia-only edit therefore changes and reruns the CST query. The AST query recreates its view
-over the new CST but produces the same AST content identity, so output cutoff prevents the lower
-query from rerunning. Queries that need current exact text or locations depend on the CST, source
-input, or source-location snapshot rather than treating the AST as lossless identity.
+A trivia-only edit creates a new exact source/CST entity and reruns parsing. If the typed AST has
+the same non-trivial content identity, the parser reuses the existing AST entity, so the lowering
+system's dependency entity has not changed and lowering does not rerun. Systems that need current
+exact text or locations query the source, CST, or source-location entity rather than treating the
+AST as lossless identity.
 
 `Syntax::non_trivial()` is the allocation-free mechanism supporting AST identity over the existing
 green allocation; it is not a query-level declaration that trivia is semantically irrelevant.
-The query engine consumes identity defined by the typed result. Whether a derived AST value is
+The compiler core consumes identity defined by the typed artifact. Whether a derived AST entity is
 persisted directly or reconstructed from its exact CST dependency remains a storage-contract
 decision.
 
 Generated AST values share their editor through the Pulsars-owned `SharedEditor`, backed initially
-by `Arc<Mutex<SyntaxEditor>>`. They are therefore `Send + Sync` query values rather than imposing a
-single-threaded boundary on the compiler layer. The wrapper uses exclusive access because even
-role traversal currently mints stable handles; its opaque guard permits a later reader/writer split
-without exposing the lock implementation in every generated language.
+by `Arc<Mutex<SyntaxEditor>>`. They are therefore `Send + Sync` artifact values rather than
+imposing a single-threaded boundary on the compiler layer. The wrapper uses exclusive access
+because even role traversal currently mints stable handles; its opaque guard permits a later
+reader/writer split without exposing the lock implementation in every generated language.
 
 Semantic artifacts, provenance, source locations, and rendered diagnostics must be independently
 addressable. In particular, a trivia-only edit may leave canonical syntax and semantic HIR
@@ -1052,7 +1031,7 @@ diagnostic presentation can resolve existing origin references against current s
 entry that stores only semantic HIR must not claim to preserve source locations.
 
 Pulsars should provide built-in `miette` integration as a separate optional adapter crate, not as a
-query-core dependency or feature. The adapter combines a compiler-owned diagnostic, current
+compiler-core dependency or feature. The adapter combines a compiler-owned diagnostic, current
 `SourceLocations`, and current source text to produce owned `miette::Diagnostic` values with
 resolved labels and presentation metadata. Cached diagnostics continue to contain stable anchors,
 not `miette::SourceSpan` values.
@@ -1080,7 +1059,7 @@ Crate names are intentionally provisional; ownership matters more than the names
 | `pulsars-syntax-builder` | grammar compilation plus generation of runtime AST, symbolic role traits, canonical syntax-role identities, schema fingerprint, and location traversal |
 | lowering builder crate | `LoweringPlan`, `Hir`, `Lowering`, combinators, validation, inspection, and code generation |
 | HIR runtime crate | conventional generated HIR support, content identity, HIR paths, origins, lowered values, and structured lowering diagnostics; depends on the syntax runtime but contains no tree or interner |
-| compiler/query crate | incremental query execution and storage abstraction, independent of HIR |
+| compiler/artifact crate | immutable artifact entities, incremental system execution, revision roots, and storage abstraction, independent of HIR |
 | optional persistence crates | Gitana or other durable implementations of the accepted storage abstraction |
 | optional presentation crates | adapters such as `miette`, resolving current spans without changing cached diagnostic artifacts |
 | generated syntax crate | parser, AST types, and symbolic role traits generated from the grammar |
@@ -1327,7 +1306,7 @@ Review gate:
 - if actions become necessary, verify that dispatch is a direct generated call; and
 - verify total lowering of malformed test inputs.
 
-### Stage 6: incremental query core
+### Stage 6: incremental artifact-system core
 
 Review the current query prototype against the required contract, then implement or retain the
 smallest language-independent core.
@@ -1335,18 +1314,18 @@ smallest language-independent core.
 Test:
 
 - dependency discovery and recursive validation;
-- input changes;
+- revision-root changes;
 - semantic output cutoff;
 - diagnostics-only changes;
 - implementation-version changes;
 - missing and corrupt cached artifacts;
-- query cycles; and
+- system-invocation cycles; and
 - deterministic behavior across fresh engine instances.
 
 Review gate:
 
-- approve query identity, artifact encoding, and storage ownership;
-- verify that the query crate has no HIR or Excess dependency; and
+- approve system identity, typed artifact access, artifact encoding, and storage ownership;
+- verify that the compiler/artifact crate has no HIR or Excess dependency; and
 - defer concurrency until single-process semantics are stable.
 
 ### Stage 7: persistence adapters
@@ -1444,12 +1423,12 @@ The following should not be inferred from the prototype or silently settled duri
 - whether any future named action belongs in structural lowering rather than a language-specific
   semantic query;
 - explicit provenance override API for named actions and HIR transformations;
-- incremental query-cache ownership and eviction policy;
+- incremental artifact and invocation-cache ownership and eviction policy;
 - whether the plan needs a stable serialized format or only deterministic inspection/codegen;
 - concurrency and SCC scheduling;
 - durable cache format and compaction; and
 - whether the Gitana adapter is retained.
 
-The next concrete implementation step is Stage 6's incremental query core. Stage 5.2 does not
+The next concrete implementation step is Stage 6's incremental artifact-system core. Stage 5.2 does not
 authorize named-action generation without a concrete structural transformation that the accepted
 target vocabulary cannot express.
