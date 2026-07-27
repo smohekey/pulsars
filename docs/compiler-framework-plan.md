@@ -965,12 +965,14 @@ trait ValueIdentity {
 }
 
 trait Artifact: Clone + Send + Sync + 'static {
+    const SCHEMA_ID: SchemaId;
+
     fn content_id(&self) -> ContentId;
 }
 
 impl<T: Artifact> ValueIdentity for T {
     fn value_id(&self) -> ValueId {
-        ValueId::artifact::<T>(self.content_id())
+        ValueId::artifact(T::SCHEMA_ID, self.content_id())
     }
 }
 
@@ -981,11 +983,22 @@ trait PersistableArtifact: Artifact {
 ```
 
 `ValueId` is a typed, domain-separated deterministic identity suitable for equality, hashing, and
-canonical ordering. An artifact value derives it from its typed `ContentId`; an `Entity<T>` derives
-the same identity from the handle without loading `T`. Inline scalar implementations encode their
-canonical value, `Option<T>` distinguishes `None` from a tagged child identity, tuples combine
-their member identities in field order, and collections apply their declared sequence or set
-semantics. Equal `ValueId`s mean equal incremental values.
+canonical ordering. `SchemaId` is the durable identity of an artifact kind's incremental-value
+semantics. An artifact value combines `T::SCHEMA_ID` with its `ContentId`; an `Entity<T>` derives
+the same `ValueId` from its handle without loading `T`. Inline scalar implementations use
+framework-defined domains and encode their canonical value, `Option<T>` distinguishes `None` from
+a tagged child identity, tuples combine their member identities in field order, and collections
+apply their declared sequence or set semantics. Equal `ValueId`s mean equal incremental values.
+
+Neither `SchemaId` nor `ValueId` contains or persists Rust's host-build `TypeId` or `type_name`.
+Generated AST and HIR artifacts can use their generated schema fingerprints as `SCHEMA_ID`.
+Handwritten artifacts obtain a stable schema identity through a derive or manual implementation;
+the exact authoring mechanism remains open.
+
+`SchemaId` changes when the artifact's identity-affecting structure or semantics change. It is
+separate from a resolver implementation version, which changes when resolution behavior changes,
+and from any persistence-codec version, which governs stored encoding rather than incremental
+value equality.
 
 `Clone` is the value-access contract: the engine owns cached immutable artifact values and returns
 `T` directly when an entity is loaded. Artifact authors make that clone appropriately cheap,
@@ -995,9 +1008,15 @@ it never uses an `Arc` allocation address.
 The public entity is only a typed content-addressed handle:
 
 ```rust
-struct Entity<T> {
+struct Entity<T: Artifact> {
     content_id: ContentId,
     marker: std::marker::PhantomData<fn() -> T>,
+}
+
+impl<T: Artifact> ValueIdentity for Entity<T> {
+    fn value_id(&self) -> ValueId {
+        ValueId::artifact(T::SCHEMA_ID, self.content_id)
+    }
 }
 ```
 
