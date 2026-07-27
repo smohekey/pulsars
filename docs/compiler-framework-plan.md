@@ -853,9 +853,9 @@ root entry point is public. A small `LoweringContext` carries provenance constru
 action and diagnostic state; it contains no plan interpreter, dynamic target lookup, action
 registry, or generic semantic value representation.
 
-Stage 4 does not claim incremental subtree reuse. Generated query wrappers are added in Stage 6
-after the independent query contract is approved, rather than baking a provisional cache API into
-the lowering runtime.
+Stage 4 does not claim incremental subtree reuse. Stage 6 composes the direct generated functions
+inside language-owned transforms after the independent query contract is approved, rather than
+baking a provisional cache API into the lowering runtime.
 
 The current CST red/green representation remains specialized to syntax. Its header-plus-tail
 allocation pattern was successfully reproduced for HIR in the spike, but it is not generalized
@@ -872,15 +872,15 @@ canonicalization was not judged sufficient to justify storage-owned interning.
 Incrementality is a separate reusable layer from HIR lowering. Neither should require the other:
 
 - a language may use generated lowering without the incremental artifact engine;
-- a producer may create artifacts unrelated to HIR; and
+- a transform may create artifacts unrelated to HIR; and
 - persistence adapters must not leak into lowering or syntax crates.
 
 The core execution contract should support:
 
 - immutable typed artifact entities;
 - revisioned root bindings for externally supplied artifacts;
-- typed producers which query artifact entities and return artifact entities;
-- automatic recording of the artifact reads made by each producer invocation;
+- typed transforms which query artifact entities and return artifact entities;
+- automatic recording of the artifact reads made by each transform invocation;
 - recursive validation of prior dependencies;
 - semantic output cutoff, so an unchanged result prevents dependent recomputation;
 - diagnostics represented as outputs separate from semantic artifacts;
@@ -895,13 +895,13 @@ These are required behaviors, not an endorsement of the current prototype API.
 Every artifact entity contains one immutable typed value. Source, AST, HIR, diagnostics, source
 locations, and later language-specific results use the same entity model; they differ by content
 type and provenance, not by whether the framework calls them inputs or query results. An artifact
-entity is never updated in place. When a dependency changes, a producer runs again and returns
+entity is never updated in place. When a dependency changes, a transform runs again and returns
 candidate output entities.
 
-An externally supplied source has no producer. A successful mutation creates or reuses its
+An externally supplied source has no transform. A successful mutation creates or reuses its
 content-addressed entity and changes a revision root binding such as
-`SourceUnitId -> Entity<Source>`. A generated AST has a parse producer, and HIR has a lowering
-producer. The dependency and production graph is conceptually:
+`SourceUnitId -> Entity<Source>`. A generated AST has a parse transform, and HIR has a lowering
+transform. The dependency and production graph is conceptually:
 
 ```text
 SourceUnitId -> Source entity
@@ -917,13 +917,13 @@ AST entity
     `-> LowerDiagnostics entity
 ```
 
-Each completed producer invocation leaves an immutable memo record containing the producer
+Each completed transform invocation leaves an immutable memo record containing the transform
 definition and implementation version, the actual dependency-entity references observed while
 running, and its output-entity references:
 
 ```text
 ParseMemo {
-    producer:     Parse @ implementation-version,
+    transform:    Parse @ implementation-version,
     dependencies: [Source S2],
     outputs:      [AST A1, ParseDiagnostics D2],
 }
@@ -937,17 +937,17 @@ Source S2 --[Parse memo]--+--> AST A1
 ```
 
 Two source entities can therefore produce the same structural AST entity while producing different
-diagnostics and distinct memo records. The lowering producer which queries that AST depends on the
+diagnostics and distinct memo records. The lowering transform which queries that AST depends on the
 AST entity, not a parse memo, so a changed source or diagnostic does not invalidate lowering when
 the AST content is unchanged.
 
 A persistence backend may encode and content-address a memo for integrity, sharing, and
-reconstruction, but that object identity is a storage detail. Producers cannot query invocation
-memos as artifacts. Semantic artifact entities do not embed their producer memo in their content
+reconstruction, but that object identity is a storage detail. Transforms cannot query invocation
+memos as artifacts. Semantic artifact entities do not embed their transform memo in their content
 identity, and the core does not require a content-address cycle or public invocation identity.
 
 There is therefore no separate key/value input family for externally supplied values. A
-producer's `Input<D>` parameter selects source entities through the same artifact mechanism used
+transform's `Input<I>` parameter selects source entities through the same artifact mechanism used
 for AST, HIR, or other derived entities. "External" describes who may establish a revision root,
 not a second kind of stored value or dependency edge.
 
@@ -980,39 +980,97 @@ through ordinary equality and hashing. Deterministic encoding and decoding are r
 a root binding must survive process restart. Key persistence and artifact persistence remain
 independent.
 
-A compiler registers at most one producer for each artifact kind. An externally rooted artifact
-kind has no producer. A producer may return several artifact kinds together. Each producer defines
-a query: `Input<D>` is the query's typed parameter and `Output<O>` is its typed result. This is one
-production rule per kind, not one entity instance: there may be any number of immutable
-content-addressed entities of that kind.
+A compiler registers at most one transform for each artifact kind. An externally rooted artifact
+kind has no transform. A transform may return several artifact kinds together. Each transform
+answers an artifact query: `Input<I>` is its typed parameter and `Output<O>` is its typed result.
+This is one production rule per kind, not one entity instance: there may be any number of
+immutable content-addressed entities of that kind.
 
 ```rust
 async fn parse(input: Input<Source>) -> Output<(Ast, ParseDiagnostics)>;
 async fn lower(input: Input<Ast>) -> Output<(Hir, LowerDiagnostics)>;
+async fn imports(input: Input<Hir>) -> Output<Many<ModuleRequest>>;
 async fn codegen(input: Input<Hir>) -> Output<ObjectCode>;
 async fn link(input: Input<All<ObjectCode>>) -> Output<Executable>;
 ```
 
-Producers are ordinary stable runtime definitions assembled once when a compiler instance is
+Transforms are ordinary stable runtime definitions assembled once when a compiler instance is
 created. They are not generated in `build.rs`, and the definition set does not change from one
-revision to the next. A producer is an async function with one `Input<D>` parameter and an
-`Output<O>` result.
+revision to the next. The public abstraction exposes its invocation input and output as GATs:
 
-Cardinality is part of `D`, rather than an implicit property of a query population:
+```rust
+trait Transform<Signature> {
+    type Input<'a>
+    where
+        Self: 'a;
 
-- `Input<T>` supplies exactly one entity of artifact kind `T` to each producer invocation;
+    type Output<'a>
+    where
+        Self: 'a;
+
+    async fn invoke<'a>(
+        &'a self,
+        input: Self::Input<'a>,
+    ) -> Self::Output<'a>;
+}
+```
+
+The invocation lifetime permits a transform implementation to materialize context-bound input and
+output wrappers. Artifact values emitted through an output remain owned and effectively `'static`
+because the engine retains them after `invoke` returns.
+
+Ordinary async functions with the accepted `Input<I> -> Output<O>` shape implement `Transform`
+through a blanket adapter:
+
+```rust
+impl<F, I, O> Transform<fn(Input<I>) -> Output<O>> for F
+where
+    F: AsyncFn(Input<I>) -> Output<O>,
+{
+    type Input<'a> = Input<I> where Self: 'a;
+    type Output<'a> = Output<O> where Self: 'a;
+
+    async fn invoke<'a>(
+        &'a self,
+        input: Self::Input<'a>,
+    ) -> Self::Output<'a> {
+        self(input).await
+    }
+}
+```
+
+The signature parameter is required by Rust's coherence rules to constrain `I` and `O`, but is
+inferred at registration rather than written by a compiler author:
+
+```rust
+compiler.transform(parse);
+compiler.transform(lower);
+compiler.transform(imports);
+compiler.transform(codegen);
+compiler.transform(link);
+```
+
+How the compiler stores heterogeneous registered transforms after extracting their static input
+and output shapes remains an implementation decision; `Transform` itself need not prematurely
+adopt an object-safe interface.
+
+Cardinality is part of `I`, rather than an implicit property of a query population:
+
+- `Input<T>` supplies exactly one entity of artifact kind `T` to each transform invocation;
 - `Input<Option<T>>` supplies zero or one `T`;
-- `Input<All<T>>` supplies the entire `T` population in the current producer scope to one
+- `Input<All<T>>` supplies the entire `T` population in the current transform scope to one
   invocation; and
 - tuples compose selectors, so `Input<(A, B)>` supplies one related `A` and `B` row while wrappers
   can be applied to individual tuple elements.
 
 The default output cardinality is also singular. `Output<T>` returns exactly one entity, and
-`Output<(T, U)>` returns exactly one paired output row. The type spelling for a producer which
-emits a variable number of rows remains open.
+`Output<(T, U)>` returns exactly one paired output row. `Output<Many<T>>` fans one transform
+invocation out into zero or more `T` entities. `All<T>` and `Many<T>` are deliberately distinct:
+`All<T>` aggregates an existing scoped input population, while `Many<T>` describes the cardinality
+of newly emitted outputs.
 
-Unlike a Bevy system query over one uniform world population, each producer's input scope is
-induced by the current pull request and the upstream producer relationships. It does not see
+Unlike a Bevy system query over one uniform world population, each transform's input scope is
+induced by the current pull request and the upstream transform relationships. It does not see
 unrelated entities of the same kind. The exact entities consumed from that scope form the
 invocation memo's dependency edges.
 
@@ -1032,10 +1090,10 @@ link(All<ObjectCode> { O1, O2, O3 }) -> Executable E1
 
 The membership of an `All<T>` selection and every selected entity are dependencies of that
 invocation. Adding, removing, or changing a member therefore invalidates that invocation. The
-artifact kinds and producer edges remain static while the number of runtime invocations and scoped
+artifact kinds and transform edges remain static while the number of runtime invocations and scoped
 members is revision-dependent.
 
-The registered producer signatures compose into a static type graph:
+The registered transform signatures compose into a static type graph:
 
 ```text
 Source -> Ast -> Hir -> ObjectCode -> Executable
@@ -1055,36 +1113,37 @@ Object(foo)  --+-> link -> Executable
 Object(bar)  --+
 ```
 
-The producer topology is static even though the number and sharing pattern of its runtime
+The transform topology is static even though the number and sharing pattern of its runtime
 instances vary with the rooted inputs. Input selection, traversal, tuple-relation, and output
-cardinality operations must preserve that producer-specific scope; their exact API beyond the
+cardinality operations must preserve that transform-specific scope; their exact API beyond the
 cardinality rules above remains to be designed.
 
 Execution is demand-driven. Requesting an artifact validates the relevant prior production memo,
 recursively validates only the artifact entities that invocation actually queried, and runs the
-producer only when those dependencies no longer validate. A revision change does not eagerly run
-every producer over every matching entity. Independent requested invocations may later be batched,
+transform only when those dependencies no longer validate. A revision change does not eagerly run
+every transform over every matching entity. Independent requested invocations may later be batched,
 scheduled, or executed in parallel, but scheduling is an optimization over the same pull semantics
 and is not part of the correctness contract.
 
-Producer registration and the selection/traversal API of `Input` remain open. The rejected
-opaque-return descriptor design is not an identity mechanism: distinct opaque return positions
-which hide the same concrete descriptor do not produce distinct runtime `TypeId` values. The core
-must not use that assumption for either producer or artifact-family identity.
+Transform registration uses the inferred async-function adapter above. The selection and traversal
+API of `Input` remains open. The rejected opaque-return descriptor design is not an identity
+mechanism: distinct opaque return positions which hide the same concrete descriptor do not produce
+distinct runtime `TypeId` values. The core must not use that assumption for either transform or
+artifact-family identity.
 
 The compiler owns revisioned root-binding maps. A write phase has the shape
 `compiler.mutate(|mutation| -> Result<_, _> { ... })`: the callback creates or reuses immutable
 external artifact entities and applies a delta to the current roots. Successful return atomically
 publishes one new revision, and error leaves the prior revision visible. There is no separate
-public publish or commit operation. The engine retains prior producer-invocation records and
+public publish or commit operation. The engine retains prior transform-invocation records and
 validates their recorded artifact dependencies; it does not rebuild every binding or artifact for
 each revision.
 
-Artifact production and retrieval are asynchronous from the initial API so producers can query
-durable entities without eager hydration or internal blocking. Producer handlers are async, while
-generated parsing, lowering, and other CPU-bound phases remain ordinary synchronous calls made
-inside those handlers. This supports storage I/O and does not imply parallel scheduling. Exact
-request spelling remains open.
+Artifact production and retrieval are asynchronous from the initial API so transforms can query
+durable entities without eager hydration or internal blocking. Transform invocations are async,
+while generated parsing, lowering, and other CPU-bound phases remain ordinary synchronous calls
+made inside transform bodies. This supports storage I/O and does not imply parallel scheduling.
+Exact request spelling remains open.
 
 `Compiler::mutate(...)` itself is awaited because publishing a successful revision may write
 durable state, but its user callback is synchronous and returns `Result`. A staged write
@@ -1092,24 +1151,25 @@ transaction therefore cannot be retained across an arbitrary user-controlled awa
 successful return is the single publish boundary; failure discards the staged delta.
 
 Each compiler chooses one structured diagnostic type `D`; the compiler core does not define a
-message-and-span diagnostic model. A producer may return a recovered semantic artifact and one or
-more diagnostic entities. Engine or handler failures which prevent producing the required outputs,
-including cycles and corrupt storage, remain structurally distinct from language diagnostics.
+message-and-span diagnostic model. A transform may return a recovered semantic artifact and one or
+more diagnostic entities. Engine or transform failures which prevent producing the required
+outputs, including cycles and corrupt storage, remain structurally distinct from language
+diagnostics.
 
-A diagnostic entity has its own identity and optional persistence. A producer which queries only an
+A diagnostic entity has its own identity and optional persistence. A transform which queries only an
 AST entity does not implicitly depend on the parse-diagnostics entity produced beside it. A
 diagnostics-only change can therefore update reporting without invalidating semantic dependents.
 Rendering, wording, and resolution against current source locations remain outside the core.
 
-A producer's typed artifact inputs record the actual entity-level DAG edges automatically. A
-generated parser is called by an ordinary language-owned parse producer which queries a source
-entity. A generated lowerer is called by an ordinary lowering producer which queries the AST
+A transform's typed artifact inputs record the actual entity-level DAG edges automatically. A
+generated parser is called by an ordinary language-owned parse transform which queries a source
+entity. A generated lowerer is called by an ordinary lowering transform which queries the AST
 entity; that artifact read is the incremental lowering-to-AST edge. Type checking and later
-language-specific producers can be layered above the same mechanism without becoming
+language-specific transforms can be layered above the same mechanism without becoming
 Pulsars-owned definitions.
 
 The CST, AST, and HIR layers define progressively more abstract typed artifacts rather than asking
-each producer to configure an arbitrary equivalence policy:
+each transform to configure an arbitrary equivalence policy:
 
 - the lossless CST result has exact identity, including trivia;
 - the generated AST is a typed structural view over that CST, with identity derived through its
@@ -1118,12 +1178,12 @@ each producer to configure an arbitrary equivalence policy:
 
 A trivia-only edit creates a new exact source/CST entity and reruns parsing. If the typed AST has
 the same non-trivial content identity, the parser reuses the existing AST entity, so the lowering
-producer's dependency entity has not changed and lowering does not rerun. Producers that need
+transform's dependency entity has not changed and lowering does not rerun. Transforms that need
 current exact text or locations query the source, CST, or source-location entity rather than
 treating the AST as lossless identity.
 
 `Syntax::non_trivial()` is the allocation-free mechanism supporting AST identity over the existing
-green allocation; it is not a producer-level declaration that trivia is semantically irrelevant.
+green allocation; it is not a transform-level declaration that trivia is semantically irrelevant.
 The compiler core consumes identity defined by the typed artifact. Whether a derived AST entity is
 persisted directly or reconstructed from its exact CST dependency remains a storage-contract
 decision.
@@ -1169,7 +1229,7 @@ Crate names are intentionally provisional; ownership matters more than the names
 | `pulsars-syntax-builder` | grammar compilation plus generation of runtime AST, symbolic role traits, canonical syntax-role identities, schema fingerprint, and location traversal |
 | lowering builder crate | `LoweringPlan`, `Hir`, `Lowering`, combinators, validation, inspection, and code generation |
 | HIR runtime crate | conventional generated HIR support, content identity, HIR paths, origins, lowered values, and structured lowering diagnostics; depends on the syntax runtime but contains no tree or interner |
-| compiler/artifact crate | immutable artifact entities, incremental producer execution, revision roots, and storage abstraction, independent of HIR |
+| compiler/artifact crate | immutable artifact entities, incremental transform execution, revision roots, and storage abstraction, independent of HIR |
 | optional persistence crates | Gitana or other durable implementations of the accepted storage abstraction |
 | optional presentation crates | adapters such as `miette`, resolving current spans without changing cached diagnostic artifacts |
 | generated syntax crate | parser, AST types, and symbolic role traits generated from the grammar |
@@ -1416,7 +1476,7 @@ Review gate:
 - if actions become necessary, verify that dispatch is a direct generated call; and
 - verify total lowering of malformed test inputs.
 
-### Stage 6: incremental artifact-producer core
+### Stage 6: incremental transform core
 
 Review the current query prototype against the required contract, then implement or retain the
 smallest language-independent core.
@@ -1429,12 +1489,12 @@ Test:
 - diagnostics-only changes;
 - implementation-version changes;
 - missing and corrupt cached artifacts;
-- producer-invocation cycles; and
+- transform-invocation cycles; and
 - deterministic behavior across fresh engine instances.
 
 Review gate:
 
-- approve producer identity, typed artifact access, artifact encoding, and storage ownership;
+- approve transform identity, typed artifact access, artifact encoding, and storage ownership;
 - verify that the compiler/artifact crate has no HIR or Excess dependency; and
 - defer concurrency until single-process semantics are stable.
 
@@ -1539,6 +1599,6 @@ The following should not be inferred from the prototype or silently settled duri
 - durable cache format and compaction; and
 - whether the Gitana adapter is retained.
 
-The next concrete implementation step is Stage 6's incremental artifact-producer core. Stage 5.2
+The next concrete implementation step is Stage 6's incremental transform core. Stage 5.2
 does not authorize named-action generation without a concrete structural transformation that the
 accepted target vocabulary cannot express.
