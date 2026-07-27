@@ -987,6 +987,58 @@ struct Entity<T> {
 invocation arguments, and durable references between artifacts store these handles. The active
 compiler context owns hydration and the in-memory value cache.
 
+Output shape and resolved representation are related by `OutputValue`:
+
+```rust
+trait OutputValue: Clone + Send + Sync + 'static {
+    type Resolved: Clone + Send + Sync + 'static;
+
+    // Incremental-identity and contextual-construction hooks are omitted here.
+}
+
+struct Output<O: OutputValue> {
+    resolved: O::Resolved,
+}
+```
+
+Entity-backed artifacts resolve to handles, while scalar-like output values resolve inline:
+
+```rust
+impl<T: Artifact> OutputValue for T {
+    type Resolved = Entity<T>;
+}
+
+impl OutputValue for bool {
+    type Resolved = bool;
+}
+
+impl OutputValue for u32 {
+    type Resolved = u32;
+}
+```
+
+Output shapes compose structurally. The core generates tuple implementations through its supported
+arities and implements the accepted variable-cardinality wrapper:
+
+```rust
+impl<A: OutputValue, B: OutputValue> OutputValue for (A, B) {
+    type Resolved = (A::Resolved, B::Resolved);
+}
+
+impl<T: OutputValue> OutputValue for Many<T> {
+    type Resolved = Vec<T::Resolved>;
+}
+```
+
+For example, `Output<Ast>` contains `Entity<Ast>`, `Output<bool>` contains `bool`,
+`Output<(Ast, bool)>` contains `(Entity<Ast>, bool)`, and `Output<Many<Ast>>` contains
+`Vec<Entity<Ast>>`.
+
+Every `OutputValue` implementation supplies stable incremental identity for its resolved leaves.
+Entity-backed leaves use their typed content addresses; inline values use their canonical scalar
+identity. Persistence remains independent. A non-persistable inline result is valid in memory but
+must be recomputed after restart when no durable representation can reconstruct it.
+
 When an artifact contains an `Entity<T>`, that field contributes the referenced entity's typed
 content address to the containing artifact's identity. Identity calculation does not hydrate and
 re-hash the referenced value:
@@ -1132,9 +1184,10 @@ compiler
 let hir = invoke::<Query<Ast, Hir>>(ast_entity).await?;
 ```
 
-Both forms name the complete direct-edge shape. Invocation operates on typed handles to immutable
-artifact entities, such as `Entity<Source>` and `Entity<Ast>` above, not raw artifact values or
-stable project keys. The input shape determines the argument shape:
+Both forms name the complete direct-edge shape. For entity-backed input leaves, invocation
+operates on typed handles to immutable artifact entities, such as `Entity<Source>` and
+`Entity<Ast>` above, not raw artifact values or stable project keys. Their input shape determines
+the argument shape:
 
 ```text
 T          -> Entity<T>
@@ -1143,9 +1196,10 @@ Option<T>  -> Option<Entity<T>>
 All<T>     -> a scoped collection of Entity<T>
 ```
 
-Successful results expose typed output-entity handles with the corresponding output cardinality,
-so one query's result can be passed directly to a compatible child query. The exact Rust
-collection and convenience-wrapper types remain to be designed.
+Successful results expose `O::Resolved`: entity-backed leaves are typed handles and scalar-like
+leaves remain inline. One query's result can therefore be passed directly to a compatible child
+query once the corresponding input-value mapping is defined. Exact input collection and
+convenience-wrapper types remain to be designed.
 
 Loading is also contextual. Inside a resolver, the ambient context maps the handle back to a cheap
 clone of its immutable value:
@@ -1227,9 +1281,10 @@ Cardinality is part of `I`, rather than an implicit property of a query populati
 - tuples compose selectors, so `Input<(A, B)>` supplies one related `A` and `B` row while wrappers
   can be applied to individual tuple elements.
 
-The default output cardinality is also singular. `Output<T>` returns exactly one entity, and
-`Output<(T, U)>` returns exactly one paired output row. `Output<Many<T>>` fans one resolution out
-into zero or more `T` entities. `All<T>` and `Many<T>` are deliberately distinct:
+The default output cardinality is also singular. `Output<T>` returns exactly one resolved leaf,
+which may be an entity handle or inline scalar, and `Output<(T, U)>` returns exactly one paired
+output row. `Output<Many<T>>` fans one resolution out into zero or more resolved `T` leaves.
+`All<T>` and `Many<T>` are deliberately distinct:
 `All<T>` aggregates an existing scoped input population, while `Many<T>` describes the cardinality
 of newly emitted outputs.
 
