@@ -959,7 +959,7 @@ persistence separately by providing a deterministic codec which can reconstruct 
 bytes. The exact trait names remain a public-API decision, but the conceptual split is:
 
 ```rust
-trait Artifact {
+trait Artifact: Clone + Send + Sync + 'static {
     fn content_id(&self) -> ContentId;
 }
 
@@ -968,6 +968,24 @@ trait PersistableArtifact: Artifact {
     fn decode(bytes: &[u8]) -> Result<Self, DecodeError>;
 }
 ```
+
+`Clone` is the value-access contract: the engine owns cached immutable artifact values and returns
+`T` directly when an entity is loaded. Artifact authors make that clone appropriately cheap,
+normally by placing variable-sized storage behind `Arc`. The content identity remains structural;
+it never uses an `Arc` allocation address.
+
+The public entity is only a typed content-addressed handle:
+
+```rust
+struct Entity<T> {
+    content_id: ContentId,
+    marker: std::marker::PhantomData<fn() -> T>,
+}
+```
+
+`Entity<T>` contains no `T` and is cheap to copy or clone. Resolution memos, root bindings,
+invocation arguments, and durable references between artifacts store these handles. The active
+compiler context owns hydration and the in-memory value cache.
 
 The in-memory core accepts either kind. On a fresh engine, a non-persistable dependency must be
 regenerated to recover its value and identity; if that identity is unchanged, output cutoff can
@@ -1104,13 +1122,31 @@ Successful results expose typed output-entity handles with the corresponding out
 so one query's result can be passed directly to a compatible child query. The exact Rust
 collection and convenience-wrapper types remain to be designed.
 
+Loading is also contextual. Inside a resolver, the ambient context maps the handle back to a cheap
+clone of its immutable value:
+
+```rust
+let source: Source = load(source_entity).await?;
+```
+
+The asynchronous boundary permits durable hydration. It does not change entity identity or move
+the sole value out of the engine's cache.
+
 A stable key such as a module ID, source-unit ID, or project-relative path is resolved through the
 current session's revisioned root bindings before invocation. That lookup yields the current
 `Entity<T>`. Keeping root lookup separate also permits a caller to deliberately invoke the same
 query over a retained entity from an older revision.
 
 Module and source resolution are applications of the generic artifact model, not built-in compiler
-semantics. A language or compiler application may define an enrichment artifact such as:
+semantics. A language commonly makes a source value a cheap immutable clone:
+
+```rust
+#[derive(Clone)]
+struct Source(std::sync::Arc<SourceInner>);
+```
+
+Its `Artifact` identity and optional persistent encoding are derived from `SourceInner`, not the
+`Arc` address. A language or compiler application may then define an enrichment artifact such as:
 
 ```rust
 struct ResolvedSource {
