@@ -948,6 +948,37 @@ external identity and an implementation version, declared once in its definition
 repeated by callers. Exact builder spelling remains open; conceptually this is a persistence
 capability layered onto the otherwise unnamed typed query value.
 
+External-input definitions use the same opaque, type-driven identity. A language defines an input
+as a function returning `impl Input<Key = K, Value = V>`:
+
+```rust
+fn source_text() -> impl Input<Key = ModuleId, Value = String> {
+    input()
+}
+```
+
+The opaque return type identifies the input definition in-process. Repeated calls to
+`source_text()` have the same type, while another input function has a distinct type even when its
+key and value types are identical. The definition denotes a typed map: each `ModuleId` selects one
+source value, so `source_text` does not mean one global source file. Mutation and query code use
+the same typed definition:
+
+```rust
+compiler
+    .mutate(|mutation| {
+        mutation.set(source_text(), module, source)?;
+        Ok(())
+    })
+    .await?;
+
+let source = context.input(source_text(), module).await?;
+```
+
+There is no string-keyed global input catalogue for in-process operation. An input supplies an
+explicit stable external identity only when its entries must survive process restart, just as a
+durable query does. Whether an input key or value is persistable remains an independent typed
+capability.
+
 Query definitions are ordinary stable runtime values assembled once when a compiler instance is
 created. They are not generated in `build.rs`, and the definition set does not change from one
 revision to the next. A language owns the key type for each input and query, such as a module-unit
