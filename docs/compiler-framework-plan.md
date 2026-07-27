@@ -1039,6 +1039,57 @@ Entity-backed leaves use their typed content addresses; inline values use their 
 identity. Persistence remains independent. A non-persistable inline result is valid in memory but
 must be recomputed after restart when no durable representation can reconstruct it.
 
+Input shape and resolved representation are described separately by `InputValue` because inputs
+also have selection and aggregation semantics:
+
+```rust
+trait InputValue: Clone + Send + Sync + 'static {
+    type Resolved: Clone + Send + Sync + 'static;
+}
+
+struct Input<I: InputValue> {
+    resolved: I::Resolved,
+}
+```
+
+Entity-backed and inline leaves mirror their output representations:
+
+```rust
+impl<T: Artifact> InputValue for T {
+    type Resolved = Entity<T>;
+}
+
+impl InputValue for bool {
+    type Resolved = bool;
+}
+
+impl InputValue for u32 {
+    type Resolved = u32;
+}
+```
+
+The core generates tuple implementations through the same supported arities and composes optional
+selection structurally:
+
+```rust
+impl<A: InputValue, B: InputValue> InputValue for (A, B) {
+    type Resolved = (A::Resolved, B::Resolved);
+}
+
+impl<T: InputValue> InputValue for Option<T> {
+    type Resolved = Option<T::Resolved>;
+}
+```
+
+`All<T>` also implements `InputValue`, but its resolved representation is a scoped population
+rather than an ordinary `Vec`. It must retain deterministic membership and scope identity so
+adding or removing a member invalidates the aggregate resolution. The exact public population type
+remains open.
+
+Input leaves use the same incremental identities as corresponding output leaves. This lets an
+`Output<O>` result feed a compatible `Input<O>` without changing entity or scalar identity while
+keeping input-only selection semantics out of `OutputValue`.
+
 When an artifact contains an `Entity<T>`, that field contributes the referenced entity's typed
 content address to the containing artifact's identity. Identity calculation does not hydrate and
 re-hash the referenced value:
@@ -1080,7 +1131,9 @@ independent.
 A query is identified by its complete input and output shape:
 
 ```rust
-struct Query<I, O>(std::marker::PhantomData<fn(I) -> O>);
+struct Query<I: InputValue, O: OutputValue>(
+    std::marker::PhantomData<fn(I) -> O>,
+);
 ```
 
 A compiler registers at most one resolver for each exact `Query<I, O>`. A resolver may return
@@ -1140,6 +1193,8 @@ through a blanket adapter:
 ```rust
 impl<F, I, O> Resolver<Query<I, O>> for F
 where
+    I: InputValue,
+    O: OutputValue,
     F: AsyncFn(Input<I>) -> Output<O>,
 {
     type Input<'a> = Input<I> where Self: 'a;
@@ -1184,10 +1239,9 @@ compiler
 let hir = invoke::<Query<Ast, Hir>>(ast_entity).await?;
 ```
 
-Both forms name the complete direct-edge shape. For entity-backed input leaves, invocation
-operates on typed handles to immutable artifact entities, such as `Entity<Source>` and
-`Entity<Ast>` above, not raw artifact values or stable project keys. Their input shape determines
-the argument shape:
+Both forms name the complete direct-edge shape. Invocation accepts `I::Resolved`. Entity-backed
+input leaves are typed handles to immutable artifact entities, while scalar-like leaves remain
+inline. For entity-backed leaves, the structural mapping is:
 
 ```text
 T          -> Entity<T>
@@ -1198,8 +1252,7 @@ All<T>     -> a scoped collection of Entity<T>
 
 Successful results expose `O::Resolved`: entity-backed leaves are typed handles and scalar-like
 leaves remain inline. One query's result can therefore be passed directly to a compatible child
-query once the corresponding input-value mapping is defined. Exact input collection and
-convenience-wrapper types remain to be designed.
+query. The exact scoped population and convenience-conversion types remain to be designed.
 
 Loading is also contextual. Inside a resolver, the ambient context maps the handle back to a cheap
 clone of its immutable value:
@@ -1274,8 +1327,8 @@ adopt an object-safe interface.
 
 Cardinality is part of `I`, rather than an implicit property of a query population:
 
-- `Input<T>` supplies exactly one entity of artifact kind `T` to each resolution;
-- `Input<Option<T>>` supplies zero or one `T`;
+- `Input<T>` supplies exactly one resolved `T` leaf to each resolution;
+- `Input<Option<T>>` supplies zero or one resolved `T` leaf;
 - `Input<All<T>>` supplies the entire `T` population in the current resolver scope to one
   resolution; and
 - tuples compose selectors, so `Input<(A, B)>` supplies one related `A` and `B` row while wrappers
