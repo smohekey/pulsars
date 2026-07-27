@@ -1620,9 +1620,17 @@ it does not push file contents into a root binding.
 The compiler core supplies typed entity references, query composition, content identity, and
 incremental dependency tracking for this pattern. It does not define `Source`, `ModuleId`,
 `ResolvedPath`, `ResolvedSource`, `LoadedSource`, filesystem lookup policy, virtual-file behavior,
-or path normalization. A reusable filesystem integration may be evaluated later as an optional
-crate after multiple languages demonstrate the same contract; it is not part of the
-language-neutral core.
+or path normalization. A reusable filesystem integration belongs in an optional crate, not in the
+language-neutral core. That crate supplies the ambient resolver-facing operation:
+
+```rust
+let bytes = pulsars_fs::read_file(path).await?;
+```
+
+`read_file` records the canonical external file key and observed generation against the current
+resolver invocation before returning the authoritative bytes. The optional crate owns path
+canonicalization, tracked-read race handling, watcher registration, and conservative recovery from
+watcher overflow; it does not define the language's source artifact types.
 
 The general verb is deliberately `invoke`, rather than `query`, so call sites do not repeat
 `query::<Query<...>>` and the ambient mechanism is not needlessly named after its first descriptor
@@ -1735,17 +1743,19 @@ entity. Independent requested resolutions may later be batched, scheduled, or ex
 parallel, but scheduling is an optimization over the same pull semantics and is not part of the
 correctness contract.
 
-External integrations invalidate stable entities rather than immutable content. A filesystem
-adapter, for example, maps a watched canonical path to the `Entity<LoadedSource>` whose producer is
-the language-owned load resolver. A watcher event publishes a revision in which that entity is
-dirty and marks its reverse dependents potentially dirty, but performs no eager file read or
-compiler work. The next pull reruns the loader:
+External integrations invalidate stable observations rather than immutable content. A filesystem
+adapter maps a watched canonical path to a stable external file key. Each tracked read records that
+key and its observed generation against the language-owned load invocation; after output
+materialization, the reverse dependency is effectively
+`FileKey -> InvocationId -> Entity<LoadedSource>`. A watcher event publishes a revision in which
+the file key is dirty, making the loader output and its reverse dependents potentially dirty, but
+performs no eager file read or compiler work. The next pull reruns the loader:
 
 ```text
-LoadedSource entity L
+file key F -> loader invocation I -> LoadedSource entity L
     old revision: L -> content C1
-    watcher:      invalidate L
-    next pull:    resolve L through its loader -> content C2
+    watcher:      invalidate F
+    next pull:    rerun I and resolve L -> content C2
 ```
 
 If `C2 == C1`, `L` becomes green and its dependents retain their prior results. If the content
@@ -1754,6 +1764,20 @@ hints rather than file contents: the loader read remains authoritative, and a fi
 must conservatively invalidate affected entities after watcher overflow or lost continuity. The
 same language-neutral invalidation facility can support remote resources, environment
 observations, and editor integrations.
+
+File invalidation is exposed on the compiler through an explicitly imported extension trait:
+
+```rust
+use pulsars_fs::CompilerFileExt;
+
+compiler.invalidate_file(path)?;
+```
+
+The core compiler retains only a generic external-key invalidation mechanism. `CompilerFileExt`
+translates the supplied path through the same canonicalization policy as `read_file`, invalidates
+the associated external key, and publishes the resulting dirty state. An automatic watcher keeps
+an appropriate compiler handle and calls this same operation; there is no separate watcher-only
+invalidation path. The extension trait is imported directly rather than through a prelude.
 
 Only successful outputs create reusable resolution memos. Concurrent requests for the same
 in-flight query instance may share its eventual result; the `Arc`-backed `ResolveError` lets every
@@ -1876,7 +1900,7 @@ Crate names are intentionally provisional; ownership matters more than the names
 | lowering builder crate | `LoweringPlan`, `Hir`, `Lowering`, combinators, validation, inspection, and code generation |
 | HIR runtime crate | conventional generated HIR support, content identity, HIR paths, origins, lowered values, and structured lowering diagnostics; depends on the syntax runtime but contains no tree or interner |
 | compiler/artifact crate | stable typed entities, immutable revisioned artifact content, incremental resolution, revision roots, and storage abstraction, independent of HIR |
-| optional external-integration crates | filesystem watching or other services which invalidate stable entities without defining language source types |
+| optional external-integration crates | ambient tracked reads and compiler extension methods for services such as filesystems, including watcher-driven invalidation, without defining language source types |
 | optional persistence crates | Gitana or other durable implementations of the accepted storage abstraction |
 | optional presentation crates | adapters such as `miette`, resolving current spans without changing cached diagnostic artifacts |
 | generated syntax crate | parser, AST types, and symbolic role traits generated from the grammar |
@@ -2248,7 +2272,7 @@ The following should not be inferred from the prototype or silently settled duri
 - whether any future named action belongs in structural lowering rather than a language-specific
   semantic query;
 - explicit provenance override API for named actions and HIR transformations;
-- the language-neutral external-entity invalidation API and optional filesystem-watcher surface;
+- batching and revision publication for bursts of external invalidations, plus watcher lifecycle;
 - incremental artifact and resolution-cache ownership and eviction policy;
 - whether the plan needs a stable serialized format or only deterministic inspection/codegen;
 - concurrency and SCC scheduling;
