@@ -961,6 +961,17 @@ visible. There is no separate public publish or commit operation. Queries run ag
 complete revision outside that callback. The engine retains prior memo records and validates their
 recorded dependencies; it does not rebuild every input or query map for each revision.
 
+Query execution is asynchronous from the initial API: `Compiler::query(...).await` and nested
+`context.query(...).await` can load durable artifacts without eager hydration or internal blocking.
+Query handlers are async, while generated parsing, lowering, and other CPU-bound phases remain
+ordinary synchronous calls made inside those handlers. This supports storage I/O and does not
+imply parallel scheduling.
+
+`Compiler::mutate(...)` itself is awaited because publishing a successful revision may write
+durable state, but its user callback is synchronous and returns `Result`. A staged write
+transaction therefore cannot be retained across an arbitrary user-controlled await. The callback's
+successful return is the single publish boundary; failure discards the staged delta.
+
 A query handler may read a typed input or call another typed query. Those reads record the DAG
 edges automatically. A generated parser is called by an ordinary language-owned `parse` query, and
 a generated lowerer is called by an ordinary `lower` query which requests `parse`; that request is
@@ -1381,7 +1392,6 @@ The following should not be inferred from the prototype or silently settled duri
 - explicit provenance override API for named actions and HIR transformations;
 - incremental query-cache ownership and eviction policy;
 - whether the plan needs a stable serialized format or only deterministic inspection/codegen;
-- the initial query API's sync/async boundary;
 - concurrency and SCC scheduling;
 - durable cache format and compaction; and
 - whether the Gitana adapter is retained.
