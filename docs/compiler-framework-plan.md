@@ -986,6 +986,13 @@ its typed result declares the artifact entities it may produce. These declaratio
 bound; the actual entity reads made during one invocation form its recorded dependency edges, so
 conditional and variable-length dependency sets remain possible.
 
+Execution is demand-driven. Requesting an artifact validates the relevant prior production memo,
+recursively validates only the artifact entities that invocation actually queried, and runs the
+producer only when those dependencies no longer validate. A revision change does not eagerly run
+every system over every matching entity. Independent requested invocations may later be batched,
+scheduled, or executed in parallel, but scheduling is an optimization over the same pull semantics
+and is not part of the correctness contract.
+
 The exact Bevy-style system-parameter and registration API remains open. In particular, the
 rejected `fn -> impl Query` design is not an identity mechanism: distinct opaque return positions
 which hide the same concrete descriptor do not produce distinct runtime `TypeId` values. The core
