@@ -993,15 +993,23 @@ Output shape and resolved representation are related by `OutputValue`:
 trait OutputValue: Clone + Send + Sync + 'static {
     type Resolved: Clone + Send + Sync + 'static;
 
-    // Incremental-identity and contextual-construction hooks are omitted here.
+    // Incremental-identity and engine-materialization hooks are omitted here.
 }
 
 struct Output<O: OutputValue> {
-    resolved: O::Resolved,
+    value: O,
+}
+
+impl<O: OutputValue> Output<O> {
+    fn new(value: O) -> Self {
+        Self { value }
+    }
 }
 ```
 
-Entity-backed artifacts resolve to handles, while scalar-like output values resolve inline:
+A resolver constructs `Output<O>` from the ordinary values it produced. After the resolver returns
+successfully, the engine materializes that output shape: entity-backed artifacts become handles,
+while scalar-like values remain inline.
 
 ```rust
 impl<T: Artifact> OutputValue for T {
@@ -1041,15 +1049,19 @@ impl<T: OutputValue> OutputValue for Set<T> {
 }
 ```
 
-For example, `Output<Ast>` contains `Entity<Ast>`, `Output<bool>` contains `bool`,
-`Output<(Ast, bool)>` contains `(Entity<Ast>, bool)`, and `Output<Many<Ast>>` contains
-`Many<Entity<Ast>>`. `Output<Set<Ast>>` contains a canonically ordered,
-duplicate-free `Set<Entity<Ast>>`.
+For example, `Output<Ast>` contains the produced `Ast`, while successful invocation returns
+`Entity<Ast>`. `Output<(Ast, bool)>` contains `(Ast, bool)` and resolves to
+`(Entity<Ast>, bool)`. `Output<Many<Ast>>` resolves to `Many<Entity<Ast>>`, and
+`Output<Set<Ast>>` resolves to a canonically ordered, duplicate-free `Set<Entity<Ast>>`.
 
-Every `OutputValue` implementation supplies stable incremental identity for its resolved leaves.
-Entity-backed leaves use their typed content addresses; inline values use their canonical scalar
-identity. Persistence remains independent. A non-persistable inline result is valid in memory but
-must be recomputed after restart when no durable representation can reconstruct it.
+Every `OutputValue` implementation supplies the engine's recursive materialization and stable
+incremental-identity behavior. Entity-backed produced leaves are content-addressed, interned, and
+replaced by typed handles; inline leaves retain their canonical scalar identity. Materialization
+happens only after the complete resolver returns `Ok(Output<O>)`, and the engine publishes the
+resolution memo only after the entire shape materializes successfully. A resolver error therefore
+cannot expose a partial output. Persistence remains independent. A non-persistable inline result is
+valid in memory but must be recomputed after restart when no durable representation can reconstruct
+it.
 
 Input shape and resolved representation are described separately by `InputValue` because inputs
 also have selection and aggregation semantics:
@@ -1107,9 +1119,10 @@ order and multiplicity. `Set<T>` identity includes only its canonical membership
 removing a member selects a different aggregate resolution while reordering or repeating members
 does not.
 
-Input leaves use the same incremental identities as corresponding output leaves. This lets an
-`Output<O>` result feed a compatible `Input<O>` without changing entity or scalar identity while
-keeping input-only selection semantics out of `OutputValue`.
+Input leaves use the same incremental identities and representations as materialized output
+leaves. This lets the `O::Resolved` returned by a successful invocation feed a compatible
+`Input<O>` without changing entity or scalar identity while keeping input-only selection semantics
+out of `OutputValue`.
 
 When an artifact contains an `Entity<T>`, that field contributes the referenced entity's typed
 content address to the containing artifact's identity. Identity calculation does not hydrate and
@@ -1398,11 +1411,12 @@ Cardinality is part of `I`, rather than an implicit property of a query populati
 - tuples compose selectors, so `Input<(A, B)>` supplies one related `A` and `B` row while wrappers
   can be applied to individual tuple elements.
 
-The default output cardinality is also singular. `Output<T>` returns exactly one resolved leaf,
-which may be an entity handle or inline scalar, and `Output<(T, U)>` returns exactly one paired
-output row. `Output<Many<T>>` emits an ordered collection of zero or more resolved `T` leaves, while
-`Output<Set<T>>` emits a canonical set. The same collection shape and resolved representation work
-in both directions, so an output can directly become a compatible child query's input.
+The default produced output cardinality is also singular. `Output<T>` contains exactly one produced
+`T` leaf, and `Output<(T, U)>` contains exactly one paired output row. `Output<Many<T>>` contains an
+ordered collection of zero or more produced `T` leaves, while `Output<Set<T>>` contains a canonical
+set. Successful materialization maps those shapes to their resolved leaves. The same resolved
+collection representation works in both directions, so one invocation's result can directly
+become a compatible child query's input.
 
 Unlike a Bevy system query over one uniform world population, a collection input does not select
 matching entities visible to the engine. The parent resolver or root caller constructs the
