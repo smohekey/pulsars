@@ -1048,6 +1048,8 @@ Output shape and resolved representation are related by `OutputValue`:
 
 ```rust
 trait OutputValue: ValueIdentity + Clone + Send + Sync + 'static {
+    const SHAPE_ID: ShapeId;
+
     type Resolved: ValueIdentity + Clone + Send + Sync + 'static;
 
     // Engine-materialization hooks are omitted here.
@@ -1070,14 +1072,20 @@ while scalar-like values remain inline.
 
 ```rust
 impl<T: Artifact> OutputValue for T {
+    const SHAPE_ID: ShapeId = ShapeId::artifact(T::SCHEMA_ID);
+
     type Resolved = Entity<T>;
 }
 
 impl OutputValue for bool {
+    const SHAPE_ID: ShapeId = ShapeId::BOOL;
+
     type Resolved = bool;
 }
 
 impl OutputValue for u32 {
+    const SHAPE_ID: ShapeId = ShapeId::U32;
+
     type Resolved = u32;
 }
 ```
@@ -1094,14 +1102,20 @@ struct Many<T>(std::sync::Arc<[T]>);
 struct Set<T>(std::sync::Arc<[T]>);
 
 impl<A: OutputValue, B: OutputValue> OutputValue for (A, B) {
+    const SHAPE_ID: ShapeId = ShapeId::tuple(&[A::SHAPE_ID, B::SHAPE_ID]);
+
     type Resolved = (A::Resolved, B::Resolved);
 }
 
 impl<T: OutputValue> OutputValue for Many<T> {
+    const SHAPE_ID: ShapeId = ShapeId::many(T::SHAPE_ID);
+
     type Resolved = Many<T::Resolved>;
 }
 
 impl<T: OutputValue> OutputValue for Set<T> {
+    const SHAPE_ID: ShapeId = ShapeId::set(T::SHAPE_ID);
+
     type Resolved = Set<T::Resolved>;
 }
 ```
@@ -1130,6 +1144,8 @@ also have selection and aggregation semantics:
 
 ```rust
 trait InputValue: Clone + Send + Sync + 'static {
+    const SHAPE_ID: ShapeId;
+
     type Resolved: ValueIdentity + Clone + Send + Sync + 'static;
 }
 
@@ -1152,14 +1168,20 @@ Entity-backed and inline leaves mirror their output representations:
 
 ```rust
 impl<T: Artifact> InputValue for T {
+    const SHAPE_ID: ShapeId = ShapeId::artifact(T::SCHEMA_ID);
+
     type Resolved = Entity<T>;
 }
 
 impl InputValue for bool {
+    const SHAPE_ID: ShapeId = ShapeId::BOOL;
+
     type Resolved = bool;
 }
 
 impl InputValue for u32 {
+    const SHAPE_ID: ShapeId = ShapeId::U32;
+
     type Resolved = u32;
 }
 ```
@@ -1169,21 +1191,34 @@ selection structurally:
 
 ```rust
 impl<A: InputValue, B: InputValue> InputValue for (A, B) {
+    const SHAPE_ID: ShapeId = ShapeId::tuple(&[A::SHAPE_ID, B::SHAPE_ID]);
+
     type Resolved = (A::Resolved, B::Resolved);
 }
 
 impl<T: InputValue> InputValue for Option<T> {
+    const SHAPE_ID: ShapeId = ShapeId::option(T::SHAPE_ID);
+
     type Resolved = Option<T::Resolved>;
 }
 
 impl<T: InputValue> InputValue for Many<T> {
+    const SHAPE_ID: ShapeId = ShapeId::many(T::SHAPE_ID);
+
     type Resolved = Many<T::Resolved>;
 }
 
 impl<T: InputValue> InputValue for Set<T> {
+    const SHAPE_ID: ShapeId = ShapeId::set(T::SHAPE_ID);
+
     type Resolved = Set<T::Resolved>;
 }
 ```
+
+`ShapeId` is a stable, domain-separated description of value shape rather than a concrete value
+identity. Artifact leaves use `Artifact::SCHEMA_ID`; framework scalar and wrapper families have
+built-in domains; tuples combine their element shapes in order. Corresponding input and output
+shapes deliberately derive the same `ShapeId`, allowing `O::Resolved` to feed `Input<O>` directly.
 
 Both collection shapes are explicitly supplied by the code invoking the query; the engine does not
 discover either from an ambient scope or a global population. `Many<T>` identity includes member
@@ -1238,6 +1273,8 @@ A query is identified by its complete input and output shape:
 
 ```rust
 trait QueryShape {
+    const QUERY_ID: QueryId;
+
     type Input: InputValue;
     type Output: OutputValue;
 }
@@ -1251,10 +1288,18 @@ where
     I: InputValue,
     O: OutputValue,
 {
+    const QUERY_ID: QueryId = QueryId::new(I::SHAPE_ID, O::SHAPE_ID);
+
     type Input = I;
     type Output = O;
 }
 ```
+
+A `QueryId` domain-separates its input and output positions. It is the durable query-shape identity
+stored in resolution memos. The in-process registry may also index by Rust `TypeId` for efficient
+dispatch, but no host-build `TypeId` is persisted. Because registration permits one resolver per
+exact input/output shape, no additional resolver-name string participates in query identity.
+Resolver implementation version remains a separate memo field.
 
 A compiler registers at most one resolver for each exact `Query<I, O>`. A resolver may return
 several artifact kinds together, and different query shapes may produce the same artifact kind.
@@ -1581,8 +1626,8 @@ Resolver registration uses the inferred async-function adapter above. `Input` ha
 collection APIs remain open. The rejected opaque-return descriptor design is not an identity
 mechanism: distinct opaque return positions which hide the same concrete descriptor do not produce
 distinct runtime `TypeId` values. Resolver routing is keyed by `Query<I, O>`, not by that opaque
-return type or the output artifact type alone. The exact durable encoding of query-shape identity
-remains a persistence decision.
+return type or the output artifact type alone. Persisted routing uses the shape-derived `QueryId`,
+not either opaque or concrete Rust type identity.
 
 The compiler owns revisioned root-binding maps. A write phase has the shape
 `compiler.mutate(|mutation| -> Result<_, _> { ... })`: the callback creates or reuses immutable
