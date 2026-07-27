@@ -946,10 +946,10 @@ reconstruction, but that object identity is a storage detail. Producers cannot q
 memos as artifacts. Semantic artifact entities do not embed their producer memo in their content
 identity, and the core does not require a content-address cycle or public invocation identity.
 
-There is therefore no separate `Input<K, V>` read mechanism. Producers query source entities
-through the same typed artifact-query mechanism used for AST, HIR, or other derived entities.
-"External" describes who may establish a revision root, not a second kind of stored value or
-dependency edge.
+There is therefore no separate key/value input family for externally supplied values. A
+producer's `Input<D>` parameter selects source entities through the same artifact mechanism used
+for AST, HIR, or other derived entities. "External" describes who may establish a revision root,
+not a second kind of stored value or dependency edge.
 
 Incremental identity and persistence are separate typed capabilities. Every artifact value
 provides the content identity used to address its entity and for output cutoff. A value opts into
@@ -981,48 +981,59 @@ a root binding must survive process restart. Key persistence and artifact persis
 independent.
 
 A compiler registers at most one producer for each artifact kind. An externally rooted artifact
-kind has no producer. A producer may return several artifact kinds together; its return wrapper is
-named `Product`, not `Produce`. This is one production rule per kind, not one entity instance:
-there may be any number of immutable content-addressed entities of that kind.
+kind has no producer. A producer may return several artifact kinds together. Each producer defines
+a query: `Input<D>` is the query's typed parameter and `Output<O>` is its typed result. This is one
+production rule per kind, not one entity instance: there may be any number of immutable
+content-addressed entities of that kind.
 
 ```rust
-async fn parse(query: Query<Source>) -> Product<(Ast, ParseDiagnostics)>;
-async fn lower(query: Query<Ast>) -> Product<(Hir, LowerDiagnostics)>;
-async fn codegen(query: Query<Hir>) -> Product<ObjectCode>;
-async fn link(query: Query<ObjectCode>) -> Product<Executable>;
+async fn parse(input: Input<Source>) -> Output<(Ast, ParseDiagnostics)>;
+async fn lower(input: Input<Ast>) -> Output<(Hir, LowerDiagnostics)>;
+async fn codegen(input: Input<Hir>) -> Output<ObjectCode>;
+async fn link(input: Input<All<ObjectCode>>) -> Output<Executable>;
 ```
 
 Producers are ordinary stable runtime definitions assembled once when a compiler instance is
 created. They are not generated in `build.rs`, and the definition set does not change from one
-revision to the next. A producer is an async function with one `Query<D>` parameter and a
-`Product<O>` result. `D` describes the item shape of that producer's input population: it may be
-one artifact kind or, where a producer consumes a typed relation, a tuple of artifact kinds. `O`
-describes the shape of one output row: it may be one artifact kind or a tuple of output kinds.
+revision to the next. A producer is an async function with one `Input<D>` parameter and an
+`Output<O>` result.
 
-`Query<D>` is a scoped set of immutable artifact entities, including when the common case happens
-to contain exactly one entity. Unlike a Bevy system query over one uniform world population, each
-producer receives the population induced for that producer by the current pull request and the
-upstream producer relationships. It does not see unrelated entities of the same kind. The exact
-entities consumed from that population form the invocation memo's dependency edges.
+Cardinality is part of `D`, rather than an implicit property of a query population:
 
-`Product<O>` is likewise a scoped zero-to-many population. The producer determines the cardinality
-transformation: it may map one output row from each input row, filter rows, fan one row out into
-many, or reduce many input rows to one output row. For example, parsing commonly maps `N` source
-entities to `N` AST/diagnostic rows, while linking reduces `N` object-code entities to one
-executable:
+- `Input<T>` supplies exactly one entity of artifact kind `T` to each producer invocation;
+- `Input<Option<T>>` supplies zero or one `T`;
+- `Input<All<T>>` supplies the entire `T` population in the current producer scope to one
+  invocation; and
+- tuples compose selectors, so `Input<(A, B)>` supplies one related `A` and `B` row while wrappers
+  can be applied to individual tuple elements.
 
-```rust
-async fn parse(
-    query: Query<Source>,
-) -> Product<(Ast, ParseDiagnostics)>;
+The default output cardinality is also singular. `Output<T>` returns exactly one entity, and
+`Output<(T, U)>` returns exactly one paired output row. The type spelling for a producer which
+emits a variable number of rows remains open.
 
-async fn link(
-    query: Query<ObjectCode>,
-) -> Product<Executable>;
+Unlike a Bevy system query over one uniform world population, each producer's input scope is
+induced by the current pull request and the upstream producer relationships. It does not see
+unrelated entities of the same kind. The exact entities consumed from that scope form the
+invocation memo's dependency edges.
+
+For example, two source entities induce two independent parse invocations because `Input<Source>`
+is singular:
+
+```text
+parse(Source S1) -> (Ast A1, ParseDiagnostics D1)
+parse(Source S2) -> (Ast A2, ParseDiagnostics D2)
 ```
 
-The artifact kinds and producer edges are static; the number of input and product rows is
-revision-dependent.
+Linking instead has one invocation over the current scoped object-code set:
+
+```text
+link(All<ObjectCode> { O1, O2, O3 }) -> Executable E1
+```
+
+The membership of an `All<T>` selection and every selected entity are dependencies of that
+invocation. Adding, removing, or changing a member therefore invalidates that invocation. The
+artifact kinds and producer edges remain static while the number of runtime invocations and scoped
+members is revision-dependent.
 
 The registered producer signatures compose into a static type graph:
 
@@ -1045,9 +1056,9 @@ Object(bar)  --+
 ```
 
 The producer topology is static even though the number and sharing pattern of its runtime
-instances vary with the rooted inputs. Query selection, traversal, tuple-relation, and product
-cardinality operations must preserve that producer-specific scope; their exact API remains to be
-designed.
+instances vary with the rooted inputs. Input selection, traversal, tuple-relation, and output
+cardinality operations must preserve that producer-specific scope; their exact API beyond the
+cardinality rules above remains to be designed.
 
 Execution is demand-driven. Requesting an artifact validates the relevant prior production memo,
 recursively validates only the artifact entities that invocation actually queried, and runs the
@@ -1056,10 +1067,10 @@ every producer over every matching entity. Independent requested invocations may
 scheduled, or executed in parallel, but scheduling is an optimization over the same pull semantics
 and is not part of the correctness contract.
 
-Producer registration and the selection/traversal API of `Query` remain open. The rejected
-`fn -> impl Query` design is not an identity mechanism: distinct opaque return positions which
-hide the same concrete descriptor do not produce distinct runtime `TypeId` values. The core must
-not use that assumption for either producer or artifact-family identity.
+Producer registration and the selection/traversal API of `Input` remain open. The rejected
+opaque-return descriptor design is not an identity mechanism: distinct opaque return positions
+which hide the same concrete descriptor do not produce distinct runtime `TypeId` values. The core
+must not use that assumption for either producer or artifact-family identity.
 
 The compiler owns revisioned root-binding maps. A write phase has the shape
 `compiler.mutate(|mutation| -> Result<_, _> { ... })`: the callback creates or reuses immutable
@@ -1073,7 +1084,7 @@ Artifact production and retrieval are asynchronous from the initial API so produ
 durable entities without eager hydration or internal blocking. Producer handlers are async, while
 generated parsing, lowering, and other CPU-bound phases remain ordinary synchronous calls made
 inside those handlers. This supports storage I/O and does not imply parallel scheduling. Exact
-request and typed-producer-parameter spelling remains open.
+request spelling remains open.
 
 `Compiler::mutate(...)` itself is awaited because publishing a successful revision may write
 durable state, but its user callback is synchronous and returns `Result`. A staged write
@@ -1090,7 +1101,7 @@ AST entity does not implicitly depend on the parse-diagnostics entity produced b
 diagnostics-only change can therefore update reporting without invalidating semantic dependents.
 Rendering, wording, and resolution against current source locations remain outside the core.
 
-A producer's typed artifact queries record the actual entity-level DAG edges automatically. A
+A producer's typed artifact inputs record the actual entity-level DAG edges automatically. A
 generated parser is called by an ordinary language-owned parse producer which queries a source
 entity. A generated lowerer is called by an ordinary lowering producer which queries the AST
 entity; that artifact read is the incremental lowering-to-AST edge. Type checking and later
@@ -1112,7 +1123,7 @@ current exact text or locations query the source, CST, or source-location entity
 treating the AST as lossless identity.
 
 `Syntax::non_trivial()` is the allocation-free mechanism supporting AST identity over the existing
-green allocation; it is not a query-level declaration that trivia is semantically irrelevant.
+green allocation; it is not a producer-level declaration that trivia is semantically irrelevant.
 The compiler core consumes identity defined by the typed artifact. Whether a derived AST entity is
 persisted directly or reconstructed from its exact CST dependency remains a storage-contract
 decision.
