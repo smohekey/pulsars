@@ -4,8 +4,9 @@
 
 **Status:** accepted design through Stage 5.2. The conventional HIR data-generation slice,
 Stages 4b.1-4b.4, typed structural role-sequence matching, and typed source-backed HIR leaves are
-implemented in the current branch. Named actions are deferred until a concrete structural
-lowering case requires them.
+implemented in the current branch. The allocation-free `Syntax::non_trivial()` projection now
+provides the agreed trivia-skipping view for query equivalence. Named actions are deferred until a
+concrete structural lowering case requires them.
 
 **Scope:** reusable lowering, generated HIR, and incremental compiler infrastructure for
 Pulsars-generated languages.
@@ -888,6 +889,35 @@ The core query contract should support:
 - a storage trait supporting in-memory and persistent implementations.
 
 These are required behaviors, not an endorsement of the current prototype API.
+
+Query definitions are ordinary stable runtime values assembled once when a compiler instance is
+created. They are not generated in `build.rs`, and the definition set does not change from one
+revision to the next. A language owns the key type for each input and query, such as a module-unit
+identifier; an input named `source_text` would therefore describe a typed map from module-unit keys
+to source values, not one global source file.
+
+The compiler owns revisioned input maps. A write phase has the shape
+`compiler.mutate(|mutation| -> Result<_, _> { ... })`: the callback applies a delta to the current
+maps, successful return atomically publishes one new revision, and error leaves the prior revision
+visible. There is no separate public publish or commit operation. Queries run against the latest
+complete revision outside that callback. The engine retains prior memo records and validates their
+recorded dependencies; it does not rebuild every input or query map for each revision.
+
+A query handler may read a typed input or call another typed query. Those reads record the DAG
+edges automatically. A generated parser is called by an ordinary language-owned `parse` query, and
+a generated lowerer is called by an ordinary `lower` query which requests `parse`; that request is
+the incremental `lower -> parse` edge. Type checking and later language-specific phases can be
+layered above the same mechanism without becoming Pulsars-owned queries.
+
+Exact artifact identity and dependency identity are distinct concepts. Exact deterministic bytes
+allow a stored value to be checked and reconstructed. The identity observed by dependents describes
+the equivalence chosen by that query and is what enables output cutoff. They may be the same for a
+simple value, but they need not be: a parse query may retain a complete lossless `Syntax<L>` value
+while deliberately deriving its dependency identity from `syntax.non_trivial()`. The query layer
+does not declare trivia semantically irrelevant on behalf of a language; the query definition
+chooses that projection. A trivia-only edit can therefore update the exact syntax artifact and
+source-location snapshot without invalidating a lower query that observed an unchanged
+non-trivial identity.
 
 Semantic artifacts, provenance, source locations, and rendered diagnostics must be independently
 addressable. In particular, a trivia-only edit may leave canonical syntax and semantic HIR
