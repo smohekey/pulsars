@@ -1074,6 +1074,16 @@ trait InputValue: Clone + Send + Sync + 'static {
 struct Input<I: InputValue> {
     resolved: I::Resolved,
 }
+
+impl<I: InputValue> Input<I> {
+    fn get(&self) -> &I::Resolved {
+        &self.resolved
+    }
+
+    fn into_inner(self) -> I::Resolved {
+        self.resolved
+    }
+}
 ```
 
 Entity-backed and inline leaves mirror their output representations:
@@ -1331,15 +1341,28 @@ leaves remain inline. One query's result can therefore be passed directly to a c
 query. For `Many<T>` and `Set<T>`, the invoking code passes the complete collection as the query
 argument; `invoke` does not select matching `T` values itself.
 
-Loading is also contextual. Inside a resolver, the ambient context maps the handle back to a cheap
-clone of its immutable value:
+`Input<I>` is deliberately a thin owned wrapper. `get` borrows the resolved argument and
+`into_inner` extracts it; neither operation hydrates artifact entities or performs hidden I/O.
+Loading is contextual and explicit. Inside a resolver, the ambient context maps a handle back to a
+cheap clone of its immutable value:
 
 ```rust
-let source: Source = load(source_entity).await?;
+async fn parse(
+    input: Input<Source>,
+) -> Result<Output<(Ast, Diagnostics)>, ResolveError> {
+    let source_entity: Entity<Source> = input.into_inner();
+    let source: Source = load(source_entity).await?;
+    let (ast, diagnostics) = parser::parse(&source);
+
+    Ok(Output::new((ast, diagnostics)))
+}
 ```
 
 The asynchronous boundary permits durable hydration. It does not change entity identity or move
-the sole value out of the engine's cache.
+the sole value out of the engine's cache. Scalars and tuples are extracted through the same two
+foundational methods, while `Many` and `Set` expose iteration on their resolved collection values.
+Specialized conveniences such as `Input<T>::entity()` for `T: Artifact` can be added later without
+changing this contract.
 
 A stable key such as a module ID, source-unit ID, or project-relative path is resolved through the
 current session's revisioned root bindings before invocation. That lookup yields the current
@@ -1491,9 +1514,9 @@ not the child resolution memos themselves. Each child has its own memo. If a chi
 produces content-identical output entities, output cutoff therefore leaves the parent resolution
 valid.
 
-Resolver registration uses the inferred async-function adapter above. The selection and traversal
-API of `Input`, plus exact collection and convenience-wrapper types around the accepted typed
-entity handles, remain open. The rejected opaque-return descriptor design is not an identity
+Resolver registration uses the inferred async-function adapter above. `Input` has the foundational
+`get` and `into_inner` accessors; specialized conveniences and the detailed `Many` and `Set`
+collection APIs remain open. The rejected opaque-return descriptor design is not an identity
 mechanism: distinct opaque return positions which hide the same concrete descriptor do not produce
 distinct runtime `TypeId` values. Resolver routing is keyed by `Query<I, O>`, not by that opaque
 return type or the output artifact type alone. The exact durable encoding of query-shape identity
