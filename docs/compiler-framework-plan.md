@@ -1339,9 +1339,32 @@ InvocationId =
 ```
 
 Fixed output entity identities derive from `InvocationId` plus their structural output path. The
-exact stable member-key policy for variable-cardinality `Many` and `Set` artifact outputs remains
-open; it must preserve the entity identities of logically retained members rather than silently
-using their current content address as the entity identity.
+collection shape extends that path according to its declared semantics:
+
+```text
+single artifact leaf:
+    hash(InvocationId, output path)
+
+Many artifact leaf:
+    hash(InvocationId, output path, sequence index)
+
+Set artifact member:
+    hash(InvocationId, output path, produced member ValueId)
+```
+
+`Many<T>` is positional because order and multiplicity are semantic. Updating the value at an
+existing position preserves that output entity ID and changes its revisioned content; inserting
+before a position changes the identities of the shifted suffix. `Set<T>` is value-keyed because
+membership is semantic: discovery order and duplicates do not matter, an unchanged member retains
+its entity identity, and changing a member removes one entity and introduces another. These rules
+apply recursively to artifact leaves inside tuple and collection members; inline scalar leaves
+remain inline.
+
+An `Option<T>` reserves its structural output path. `None` has no resolved entity in that revision;
+a later `Some` uses the same reserved entity identity. If a domain needs collection members whose
+logical identities remain stable while their content changes independently, it should issue one
+query per stable domain key rather than encode those objects as an unkeyed `Many<T>` or
+value-defined `Set<T>`.
 
 A compiler registers at most one resolver for each exact `Query<I, O>`. A resolver may return
 several artifact kinds together, and different query shapes may produce the same artifact kind.
@@ -2115,6 +2138,7 @@ Test:
 - externally invalidated entities whose producers return equal and changed content;
 - old and new read sessions observing their pinned entity revisions;
 - equal content shared across distinct entity identities;
+- fixed, optional, positional-`Many`, and value-keyed-`Set` output entity identities;
 - semantic output cutoff;
 - diagnostics-only changes;
 - implementation-version changes;
@@ -2224,7 +2248,6 @@ The following should not be inferred from the prototype or silently settled duri
 - whether any future named action belongs in structural lowering rather than a language-specific
   semantic query;
 - explicit provenance override API for named actions and HIR transformations;
-- stable output-entity member keys for variable-cardinality `Many` and `Set` results;
 - the language-neutral external-entity invalidation API and optional filesystem-watcher surface;
 - incremental artifact and resolution-cache ownership and eviction policy;
 - whether the plan needs a stable serialized format or only deterministic inspection/codegen;
