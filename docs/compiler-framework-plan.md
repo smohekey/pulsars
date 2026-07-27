@@ -1081,9 +1081,10 @@ impl<T: InputValue> InputValue for Option<T> {
 }
 ```
 
-`All<T>` also implements `InputValue`, but its resolved representation is a scoped population
-rather than an ordinary `Vec`. It must retain deterministic membership and scope identity so
-adding or removing a member invalidates the aggregate resolution. The exact public population type
+`All<T>` also implements `InputValue`. Its resolved representation contains the complete set
+explicitly supplied by the code invoking the query; the engine does not discover that set from an
+ambient scope or a global population. The set's membership contributes to the resolution identity,
+so adding or removing a member selects a different aggregate resolution. The exact public set type
 remains open.
 
 Input leaves use the same incremental identities as corresponding output leaves. This lets an
@@ -1247,12 +1248,14 @@ inline. For entity-backed leaves, the structural mapping is:
 T          -> Entity<T>
 Option<T>  -> Option<Entity<T>>
 (A, B)     -> (Entity<A>, Entity<B>)
-All<T>     -> a scoped collection of Entity<T>
+All<T>     -> an explicitly supplied set of Entity<T>
 ```
 
 Successful results expose `O::Resolved`: entity-backed leaves are typed handles and scalar-like
 leaves remain inline. One query's result can therefore be passed directly to a compatible child
-query. The exact scoped population and convenience-conversion types remain to be designed.
+query. For `All<T>`, the invoking code passes the complete set as the query argument; `invoke`
+does not select every visible `T` itself. The exact set and convenience-conversion types remain to
+be designed.
 
 Loading is also contextual. Inside a resolver, the ambient context maps the handle back to a cheap
 clone of its immutable value:
@@ -1329,7 +1332,7 @@ Cardinality is part of `I`, rather than an implicit property of a query populati
 
 - `Input<T>` supplies exactly one resolved `T` leaf to each resolution;
 - `Input<Option<T>>` supplies zero or one resolved `T` leaf;
-- `Input<All<T>>` supplies the entire `T` population in the current resolver scope to one
+- `Input<All<T>>` supplies the complete explicitly passed set of resolved `T` leaves to one
   resolution; and
 - tuples compose selectors, so `Input<(A, B)>` supplies one related `A` and `B` row while wrappers
   can be applied to individual tuple elements.
@@ -1338,13 +1341,13 @@ The default output cardinality is also singular. `Output<T>` returns exactly one
 which may be an entity handle or inline scalar, and `Output<(T, U)>` returns exactly one paired
 output row. `Output<Many<T>>` fans one resolution out into zero or more resolved `T` leaves.
 `All<T>` and `Many<T>` are deliberately distinct:
-`All<T>` aggregates an existing scoped input population, while `Many<T>` describes the cardinality
-of newly emitted outputs.
+`All<T>` aggregates a set chosen by the invoking code, while `Many<T>` describes the cardinality of
+newly emitted outputs.
 
-Unlike a Bevy system query over one uniform world population, each resolver's input scope is
-induced by the current pull request and the upstream resolver relationships. It does not see
-unrelated entities of the same kind. The exact entities consumed from that scope form the
-resolution memo's dependency edges.
+Unlike a Bevy system query over one uniform world population, an `All<T>` input does not select
+every matching entity visible to the engine. The parent resolver or root caller constructs the
+specific set and passes it to `invoke`. Those members form the aggregate query argument and its
+resolution-memo dependencies.
 
 For example, two source entities induce two independent parse resolutions because `Input<Source>`
 is singular:
@@ -1354,16 +1357,16 @@ parse(Source S1) -> (Ast A1, Diagnostics D1)
 parse(Source S2) -> (Ast A2, Diagnostics D2)
 ```
 
-Linking instead has one resolution over the current scoped object-code set:
+Linking instead has one resolution over the object-code set passed by its caller:
 
 ```text
 link(All<ObjectCode> { O1, O2, O3 }) -> Executable E1
 ```
 
-The membership of an `All<T>` selection and every selected entity are dependencies of that
-resolution. Adding, removing, or changing a member therefore invalidates that resolution. The
-artifact kinds and resolver edges remain static while the number of runtime resolutions and scoped
-members is revision-dependent.
+The membership of an `All<T>` argument and every supplied entity are dependencies of that
+aggregate query instance. Adding, removing, or replacing a member therefore selects a different
+instance; the memo for the old immutable set may remain cached. The artifact kinds and resolver
+edges remain static while the number of runtime resolutions and set members is revision-dependent.
 
 The registered query shapes provide the static typed edges from which resolver bodies compose the
 compiler graph through `invoke`:
@@ -1389,18 +1392,18 @@ Object(bar)  --+
 
 The available resolver-edge shapes are static even though resolver bodies choose which instances
 of those edges to invoke and the runtime number and sharing pattern vary with the rooted inputs.
-Input selection, traversal, tuple-relation, nested-query, and output-cardinality operations must
-preserve that resolver-specific scope; their exact API beyond the cardinality rules above remains
-to be designed.
+Input construction, traversal, tuple-relation, nested-query, and output-cardinality operations
+must preserve those explicit relationships; their exact API beyond the cardinality rules above
+remains to be designed.
 
-Execution is demand-driven. Evaluating a `Query<I, O>` over its scoped input validates the relevant
-prior resolution memo, recursively validates only the artifact entities that resolution actually
-queried, and runs that query's resolver only when those dependencies no longer validate. An output
-artifact type alone does not select a resolver: every root or nested query call identifies the
-complete input and output shape. A revision change does not eagerly run every resolver over every
-matching entity. Independent requested resolutions may later be batched, scheduled, or executed in
-parallel, but scheduling is an optimization over the same pull semantics and is not part of the
-correctness contract.
+Execution is demand-driven. Evaluating a `Query<I, O>` over its supplied input validates the
+relevant prior resolution memo, recursively validates only the artifact entities that resolution
+actually queried, and runs that query's resolver only when those dependencies no longer validate.
+An output artifact type alone does not select a resolver: every root or nested query call identifies
+the complete input and output shape. A revision change does not eagerly run every resolver over
+every matching entity. Independent requested resolutions may later be batched, scheduled, or
+executed in parallel, but scheduling is an optimization over the same pull semantics and is not
+part of the correctness contract.
 
 A parent resolution records the artifact entities returned by its child queries as dependencies,
 not the child resolution memos themselves. Each child has its own memo. If a child reruns but
