@@ -915,6 +915,18 @@ reconstructed by parsing rather than serialized. Generated HIR and later artifac
 deterministic persistence independently. The prototype's `CanonicalValue` combines these
 responsibilities and therefore is not the accepted contract.
 
+Query keys follow the same capability split. Every key supports typed in-memory lookup through
+ordinary equality and hashing. Deterministic encoding and decoding are required only when a query
+invocation or dependency edge must survive process restart. A query with a non-persistable key
+still participates fully in the current process's incremental DAG.
+
+Key persistence and value persistence are independent. A persistable key can identify a durable
+memo whose non-persistable value must be recomputed after restart; retaining the memo's prior
+content identity still allows output cutoff after that recomputation. Conversely, an encodable
+value does not make a memo durable if its key cannot be reconstructed. Language-owned keys such as
+module-unit identifiers opt into stable encoding without imposing a serialization contract on
+every in-process query.
+
 Query definitions are ordinary stable runtime values assembled once when a compiler instance is
 created. They are not generated in `build.rs`, and the definition set does not change from one
 revision to the next. A language owns the key type for each input and query, such as a module-unit
