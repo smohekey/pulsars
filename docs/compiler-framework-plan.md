@@ -986,16 +986,27 @@ named `Product`, not `Produce`. This is one production rule per kind, not one en
 there may be any number of immutable content-addressed entities of that kind.
 
 ```rust
-fn parse(source: Query<Source>) -> Product<(Ast, ParseDiagnostics)>;
-fn lower(ast: Query<Ast>) -> Product<(Hir, LowerDiagnostics)>;
+async fn parse(query: Query<Source>) -> Product<(Ast, ParseDiagnostics)>;
+async fn lower(query: Query<Ast>) -> Product<(Hir, LowerDiagnostics)>;
+async fn executable(
+    query: Query<(BuildRequest, ModuleGraph, ObjectCode)>,
+) -> Product<Executable>;
 ```
 
 Producers are ordinary stable runtime definitions assembled once when a compiler instance is
 created. They are not generated in `build.rs`, and the definition set does not change from one
-revision to the next. A producer's typed parameters declare the artifact families it may query,
-and its `Product` type declares the artifact entities it may return. These declarations are an
-upper bound; the actual entity reads made during one invocation form its recorded dependency
-edges, so conditional and variable-length dependency sets remain possible.
+revision to the next. A producer is an async function with one `Query<D>` parameter and a
+`Product<O>` result. `D` is one artifact kind or a tuple of artifact kinds and declares every
+family the producer may pull; listing a kind once permits reading any number of entities of that
+kind. `O` is one artifact kind or a tuple of output kinds and declares every kind the producer may
+return. These declarations are an upper bound; the actual entity reads made during one invocation
+form its recorded dependency edges, so conditional and variable-length dependency sets remain
+possible.
+
+The `Query` value also carries the current pull request's scope. A build producer therefore needs
+no separate `BuildRequest` argument alongside
+`Query<(BuildRequest, ModuleGraph, ObjectCode)>`. Exact selection, traversal, and cardinality
+operations on `Query` remain to be designed.
 
 Execution is demand-driven. Requesting an artifact validates the relevant prior production memo,
 recursively validates only the artifact entities that invocation actually queried, and runs the
@@ -1004,10 +1015,10 @@ every producer over every matching entity. Independent requested invocations may
 scheduled, or executed in parallel, but scheduling is an optimization over the same pull semantics
 and is not part of the correctness contract.
 
-The exact Bevy-inspired producer-parameter and registration API remains open. In particular, the
-rejected `fn -> impl Query` design is not an identity mechanism: distinct opaque return positions
-which hide the same concrete descriptor do not produce distinct runtime `TypeId` values. The core
-must not use that assumption for either producer or artifact-family identity.
+Producer registration and the selection/traversal API of `Query` remain open. The rejected
+`fn -> impl Query` design is not an identity mechanism: distinct opaque return positions which
+hide the same concrete descriptor do not produce distinct runtime `TypeId` values. The core must
+not use that assumption for either producer or artifact-family identity.
 
 The compiler owns revisioned root-binding maps. A write phase has the shape
 `compiler.mutate(|mutation| -> Result<_, _> { ... })`: the callback creates or reuses immutable
