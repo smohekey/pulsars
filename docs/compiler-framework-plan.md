@@ -885,10 +885,35 @@ The core query contract should support:
 - diagnostics stored separately from semantic values;
 - implementation-version invalidation;
 - structured cycle reporting;
-- deterministic artifact codecs supplied by the artifact type; and
+- type-defined incremental content identity;
+- optional deterministic artifact codecs supplied by persistable value types; and
 - a storage trait supporting in-memory and persistent implementations.
 
 These are required behaviors, not an endorsement of the current prototype API.
+
+Incremental identity and persistence are separate typed capabilities. Every query value provides
+the content identity used for output cutoff. A value opts into persistence separately by providing
+a deterministic codec which can reconstruct it from stored bytes. The exact trait names remain a
+public-API decision, but the conceptual split is:
+
+```rust
+trait QueryValue {
+    fn content_id(&self) -> ContentId;
+}
+
+trait Persistable: QueryValue {
+    fn encode(&self) -> Vec<u8>;
+    fn decode(bytes: &[u8]) -> Result<Self, DecodeError>;
+}
+```
+
+The in-memory query core accepts either kind. On a fresh engine, a non-persistable dependency must
+run to recover its value and identity; if that identity is unchanged, output cutoff can still
+preserve a persistable dependent. Generated AST views are the motivating case: their structural
+identity comes from the AST layer and `Syntax::non_trivial()`, while their live `SharedEditor` is
+reconstructed by parsing rather than serialized. Generated HIR and later artifacts may opt into
+deterministic persistence independently. The prototype's `CanonicalValue` combines these
+responsibilities and therefore is not the accepted contract.
 
 Query definitions are ordinary stable runtime values assembled once when a compiler instance is
 created. They are not generated in `build.rs`, and the definition set does not change from one
