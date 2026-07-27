@@ -972,6 +972,17 @@ durable state, but its user callback is synchronous and returns `Result`. A stag
 transaction therefore cannot be retained across an arbitrary user-controlled await. The callback's
 successful return is the single publish boundary; failure discards the staged delta.
 
+Each compiler chooses one structured diagnostic type `D`; the query layer does not define a
+message-and-span diagnostic model. A query handler conceptually returns
+`Result<QueryOutput<V, D>, QueryError>`. Language errors produce a recovered value plus diagnostic
+side artifacts. `QueryError` is reserved for engine or handler failures that prevent producing a
+value, including cycles and corrupt storage.
+
+The diagnostic artifact has its own identity and optional persistence, but a query dependency
+observes only `V::content_id()`. A diagnostics-only change therefore updates reporting without
+invalidating semantic dependents. Rendering, wording, and resolution against current source
+locations remain outside the query core.
+
 A query handler may read a typed input or call another typed query. Those reads record the DAG
 edges automatically. A generated parser is called by an ordinary language-owned `parse` query, and
 a generated lowerer is called by an ordinary `lower` query which requests `parse`; that request is
@@ -1009,6 +1020,17 @@ unchanged while updating the source-location map. Semantic dependents can then r
 diagnostic presentation can resolve existing origin references against current spans. A cache
 entry that stores only semantic HIR must not claim to preserve source locations.
 
+Pulsars should provide built-in `miette` integration as a separate optional adapter crate, not as a
+query-core dependency or feature. The adapter combines a compiler-owned diagnostic, current
+`SourceLocations`, and current source text to produce owned `miette::Diagnostic` values with
+resolved labels and presentation metadata. Cached diagnostics continue to contain stable anchors,
+not `miette::SourceSpan` values.
+
+The adapter neither logs nor renders automatically and does not enable `miette`'s `fancy` feature.
+The top-level application selects graphical, narratable, JSON, or custom report handling. Keeping
+the integration outside core also permits later Ariadne, `annotate-snippets`, IDE-protocol, or
+machine-readable adapters over the same structured artifacts.
+
 Concurrency, scheduling, SCC evaluation, remote execution, and distributed cache publication are
 later design problems. The first core should have deterministic single-process semantics and an
 API that does not preclude concurrency.
@@ -1029,6 +1051,7 @@ Crate names are intentionally provisional; ownership matters more than the names
 | HIR runtime crate | conventional generated HIR support, content identity, HIR paths, origins, lowered values, and structured lowering diagnostics; depends on the syntax runtime but contains no tree or interner |
 | compiler/query crate | incremental query execution and storage abstraction, independent of HIR |
 | optional persistence crates | Gitana or other durable implementations of the accepted storage abstraction |
+| optional presentation crates | adapters such as `miette`, resolving current spans without changing cached diagnostic artifacts |
 | generated syntax crate | parser, AST types, and symbolic role traits generated from the grammar |
 | generated HIR crate | HIR kinds/types, lowering functions, action trait, and language-specific action implementation |
 
