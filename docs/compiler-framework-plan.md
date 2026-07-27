@@ -1071,6 +1071,16 @@ compiler.resolver(codegen);
 compiler.resolver(link);
 ```
 
+Each `Query<I, O>` names one direct resolver edge. The engine does not interpret it as a request to
+search for and synthesize an arbitrary path from `I` to `O`. Composition occurs when a running
+resolver explicitly issues one or more other typed queries; those child resolvers may recursively
+issue queries of their own.
+
+`Input<I>` is the natural carrier for both the current scoped entities and the resolution context
+needed to issue those child queries. The exact method spelling remains open, but every child call
+names its complete `Query<ChildI, ChildO>` shape. No global context or untyped resolver lookup is
+introduced.
+
 How the compiler stores heterogeneous registered resolvers after extracting their static input
 and output shapes remains an implementation decision; `Resolver` itself need not prematurely
 adopt an object-safe interface.
@@ -1114,15 +1124,17 @@ resolution. Adding, removing, or changing a member therefore invalidates that re
 artifact kinds and resolver edges remain static while the number of runtime resolutions and scoped
 members is revision-dependent.
 
-The registered query shapes compose into a static typed hypergraph:
+The registered query shapes provide the static typed edges from which resolver bodies compose the
+compiler graph:
 
 ```text
 Source -> Ast -> Hir -> ObjectCode -> Executable
 ```
 
-The runtime artifact graph is an instance of that type graph. Data such as imports can split the
-pipeline by introducing more source instances, and content-addressed artifacts can merge branches
-when several import paths reach the same module:
+Every nested query call remains one of those registered direct edges. The runtime artifact graph is
+formed by the concrete query instances actually issued. Data such as imports can determine how
+many child queries are issued, splitting the pipeline by introducing more source instances, while
+content-addressed artifacts can merge branches when several import paths reach the same module:
 
 ```text
 Source(main) -> Ast(main) -> Hir(main) -> Object(main)
@@ -1134,19 +1146,25 @@ Object(foo)  --+-> link -> Executable
 Object(bar)  --+
 ```
 
-The resolver topology is static even though the number and sharing pattern of its runtime
-instances vary with the rooted inputs. Input selection, traversal, tuple-relation, and output
-cardinality operations must preserve that resolver-specific scope; their exact API beyond the
-cardinality rules above remains to be designed.
+The available resolver-edge shapes are static even though resolver bodies choose which instances
+of those edges to invoke and the runtime number and sharing pattern vary with the rooted inputs.
+Input selection, traversal, tuple-relation, nested-query, and output-cardinality operations must
+preserve that resolver-specific scope; their exact API beyond the cardinality rules above remains
+to be designed.
 
 Execution is demand-driven. Evaluating a `Query<I, O>` over its scoped input validates the relevant
 prior resolution memo, recursively validates only the artifact entities that resolution actually
 queried, and runs that query's resolver only when those dependencies no longer validate. An output
-artifact type alone does not select a resolver: the request must supply, or its typed dependency
-context must determine, the complete input and output shape. A revision change does not eagerly run
-every resolver over every matching entity. Independent requested resolutions may later be batched,
-scheduled, or executed in parallel, but scheduling is an optimization over the same pull semantics
-and is not part of the correctness contract.
+artifact type alone does not select a resolver: every root or nested query call identifies the
+complete input and output shape. A revision change does not eagerly run every resolver over every
+matching entity. Independent requested resolutions may later be batched, scheduled, or executed in
+parallel, but scheduling is an optimization over the same pull semantics and is not part of the
+correctness contract.
+
+A parent resolution records the artifact entities returned by its child queries as dependencies,
+not the child resolution memos themselves. Each child has its own memo. If a child reruns but
+produces content-identical output entities, output cutoff therefore leaves the parent resolution
+valid.
 
 Resolver registration uses the inferred async-function adapter above. The selection and traversal
 API of `Input` remains open. The rejected opaque-return descriptor design is not an identity
@@ -1508,6 +1526,7 @@ smallest language-independent core.
 Test:
 
 - dependency discovery and recursive validation;
+- explicit nested-query composition;
 - revision-root changes;
 - semantic output cutoff;
 - diagnostics-only changes;
