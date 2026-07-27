@@ -1790,6 +1790,14 @@ this same mutation flow; there is no compiler-level `invalidate_file` convenienc
 watcher-only invalidation path. The extension trait is imported directly rather than through a
 prelude.
 
+An automatic watcher is an application-owned RAII resource created by the optional filesystem
+crate. It owns its background execution and operating-system resources, retains only the
+capability needed to submit compiler mutations, and batches each event burst into the mutation
+flow above. The application keeps the watcher handle alive for as long as watching is required;
+dropping the handle stops watching and releases those resources. `Compiler` neither owns nor
+implicitly starts a watcher, so compiler use without filesystem watching has no watcher lifecycle
+or runtime requirements.
+
 Only successful outputs create reusable resolution memos. Concurrent requests for the same
 in-flight query instance may share its eventual result; the `Arc`-backed `ResolveError` lets every
 waiter observe the same failure without requiring a concrete resolver error to implement `Clone`.
@@ -2283,7 +2291,6 @@ The following should not be inferred from the prototype or silently settled duri
 - whether any future named action belongs in structural lowering rather than a language-specific
   semantic query;
 - explicit provenance override API for named actions and HIR transformations;
-- watcher ownership and lifecycle;
 - incremental artifact and resolution-cache ownership and eviction policy;
 - whether the plan needs a stable serialized format or only deterministic inspection/codegen;
 - concurrency and SCC scheduling;
