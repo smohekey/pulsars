@@ -898,23 +898,25 @@ type and provenance, not by whether the framework calls them inputs or query res
 entity is never updated in place. When a dependency changes, a resolver runs again and returns
 candidate output entities.
 
-An externally supplied source has no resolver. A successful mutation creates or reuses its
-content-addressed entity and changes a revision root binding such as
-`SourceUnitId -> Entity<Source>`. A generated AST has a parse resolver, and HIR has a lowering
-resolver. The dependency and production graph is conceptually:
+An externally supplied source needs no resolver for that root binding. A successful mutation
+creates or reuses its content-addressed entity and changes a revision root binding such as
+`SourceUnitId -> Entity<Source>`. The same artifact type may also be produced by a resolver under a
+different query shape; "external" describes the provenance of a root, not an exclusive artifact
+kind. A generated AST has a parse resolver, and HIR has a lowering resolver. The dependency and
+production graph is conceptually:
 
 ```text
 SourceUnitId -> Source entity
                     |
                   parse
                     +-> AST entity
-                    `-> ParseDiagnostics entity
+                    `-> Diagnostics entity
 
 AST entity
     |
   lower
     +-> HIR entity
-    `-> LowerDiagnostics entity
+    `-> Diagnostics entity
 ```
 
 Each completed resolution leaves an immutable memo record containing the resolver
@@ -925,7 +927,7 @@ running, and its output-entity references:
 ParseMemo {
     resolver:     Parse @ implementation-version,
     dependencies: [Source S2],
-    outputs:      [AST A1, ParseDiagnostics D2],
+    outputs:      [AST A1, Diagnostics D2],
 }
 ```
 
@@ -933,7 +935,7 @@ Resolution memos are internal labelled hyperedges, not first-class artifact enti
 
 ```text
 Source S2 --[Parse memo]--+--> AST A1
-                          `--> ParseDiagnostics D2
+                          `--> Diagnostics D2
 ```
 
 Two source entities can therefore produce the same structural AST entity while producing
@@ -980,26 +982,44 @@ through ordinary equality and hashing. Deterministic encoding and decoding are r
 a root binding must survive process restart. Key persistence and artifact persistence remain
 independent.
 
-A compiler registers at most one resolver for each artifact kind. An externally rooted artifact
-kind has no resolver. A resolver may return several artifact kinds together. Each resolver
-answers an artifact query: `Input<I>` is its typed parameter and `Output<O>` is its typed result.
-This is one production rule per kind, not one entity instance: there may be any number of
-immutable content-addressed entities of that kind.
+A query is identified by its complete input and output shape:
 
 ```rust
-async fn parse(input: Input<Source>) -> Output<(Ast, ParseDiagnostics)>;
-async fn lower(input: Input<Ast>) -> Output<(Hir, LowerDiagnostics)>;
+struct Query<I, O>(std::marker::PhantomData<fn(I) -> O>);
+```
+
+A compiler registers at most one resolver for each exact `Query<I, O>`. A resolver may return
+several artifact kinds together, and different query shapes may produce the same artifact kind.
+`Input<I>` is the query's typed parameter and `Output<O>` is its typed result. This is one
+resolution rule per query shape, not one entity instance: there may be any number of immutable
+content-addressed entities of each artifact kind.
+
+```rust
+async fn parse(input: Input<Source>) -> Output<(Ast, Diagnostics)>;
+async fn lower(input: Input<Ast>) -> Output<(Hir, Diagnostics)>;
 async fn imports(input: Input<Hir>) -> Output<Many<ModuleRequest>>;
 async fn codegen(input: Input<Hir>) -> Output<ObjectCode>;
 async fn link(input: Input<All<ObjectCode>>) -> Output<Executable>;
 ```
+
+The parse and lowering resolvers above have distinct keys even though they both emit
+`Diagnostics`:
+
+```rust
+type ParseQuery = Query<Source, (Ast, Diagnostics)>;
+type LowerQuery = Query<Ast, (Hir, Diagnostics)>;
+```
+
+Two resolvers may also have the same complete output shape when their input shapes differ, such as
+`Query<Source, Diagnostics>` and `Query<Ast, Diagnostics>`. Registration rejects only a second
+resolver for the same complete query shape.
 
 Resolvers are ordinary stable runtime definitions assembled once when a compiler instance is
 created. They are not generated in `build.rs`, and the definition set does not change from one
 revision to the next. The public abstraction exposes its resolution input and output as GATs:
 
 ```rust
-trait Resolver<Signature> {
+trait Resolver<Q> {
     type Input<'a>
     where
         Self: 'a;
@@ -1023,7 +1043,7 @@ Ordinary async functions with the accepted `Input<I> -> Output<O>` shape impleme
 through a blanket adapter:
 
 ```rust
-impl<F, I, O> Resolver<fn(Input<I>) -> Output<O>> for F
+impl<F, I, O> Resolver<Query<I, O>> for F
 where
     F: AsyncFn(Input<I>) -> Output<O>,
 {
@@ -1039,8 +1059,9 @@ where
 }
 ```
 
-The signature parameter is required by Rust's coherence rules to constrain `I` and `O`, but is
-inferred at registration rather than written by a compiler author:
+The query parameter gives the resolver its semantic routing key and also satisfies Rust's
+coherence rules by constraining `I` and `O`. It is inferred at registration rather than written by
+a compiler author:
 
 ```rust
 compiler.resolver(parse);
@@ -1078,8 +1099,8 @@ For example, two source entities induce two independent parse resolutions becaus
 is singular:
 
 ```text
-parse(Source S1) -> (Ast A1, ParseDiagnostics D1)
-parse(Source S2) -> (Ast A2, ParseDiagnostics D2)
+parse(Source S1) -> (Ast A1, Diagnostics D1)
+parse(Source S2) -> (Ast A2, Diagnostics D2)
 ```
 
 Linking instead has one resolution over the current scoped object-code set:
@@ -1093,7 +1114,7 @@ resolution. Adding, removing, or changing a member therefore invalidates that re
 artifact kinds and resolver edges remain static while the number of runtime resolutions and scoped
 members is revision-dependent.
 
-The registered resolver signatures compose into a static type graph:
+The registered query shapes compose into a static typed hypergraph:
 
 ```text
 Source -> Ast -> Hir -> ObjectCode -> Executable
@@ -1118,9 +1139,11 @@ instances vary with the rooted inputs. Input selection, traversal, tuple-relatio
 cardinality operations must preserve that resolver-specific scope; their exact API beyond the
 cardinality rules above remains to be designed.
 
-Execution is demand-driven. Requesting an artifact validates the relevant prior resolution memo,
-recursively validates only the artifact entities that resolution actually queried, and runs the
-resolver only when those dependencies no longer validate. A revision change does not eagerly run
+Execution is demand-driven. Evaluating a `Query<I, O>` over its scoped input validates the relevant
+prior resolution memo, recursively validates only the artifact entities that resolution actually
+queried, and runs that query's resolver only when those dependencies no longer validate. An output
+artifact type alone does not select a resolver: the request must supply, or its typed dependency
+context must determine, the complete input and output shape. A revision change does not eagerly run
 every resolver over every matching entity. Independent requested resolutions may later be batched,
 scheduled, or executed in parallel, but scheduling is an optimization over the same pull semantics
 and is not part of the correctness contract.
@@ -1128,8 +1151,9 @@ and is not part of the correctness contract.
 Resolver registration uses the inferred async-function adapter above. The selection and traversal
 API of `Input` remains open. The rejected opaque-return descriptor design is not an identity
 mechanism: distinct opaque return positions which hide the same concrete descriptor do not produce
-distinct runtime `TypeId` values. The core must not use that assumption for either resolver or
-artifact-family identity.
+distinct runtime `TypeId` values. Resolver routing is keyed by `Query<I, O>`, not by that opaque
+return type or the output artifact type alone. The exact durable encoding of query-shape identity
+remains a persistence decision.
 
 The compiler owns revisioned root-binding maps. A write phase has the shape
 `compiler.mutate(|mutation| -> Result<_, _> { ... })`: the callback creates or reuses immutable
@@ -1494,7 +1518,7 @@ Test:
 
 Review gate:
 
-- approve resolver identity, typed artifact access, artifact encoding, and storage ownership;
+- approve query-shape routing, typed artifact access, artifact encoding, and storage ownership;
 - verify that the compiler/artifact crate has no HIR or Excess dependency; and
 - defer concurrency until single-process semantics are stable.
 
