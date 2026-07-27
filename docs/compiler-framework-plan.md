@@ -1768,6 +1768,8 @@ observations, and editor integrations.
 File invalidation exists only on the mutation handle:
 
 ```rust
+use pulsars_fs::FileMutationExt;
+
 compiler
     .mutate(|mutation| {
         for path in changed_paths {
@@ -1778,15 +1780,15 @@ compiler
     .await?;
 ```
 
-The optional filesystem crate supplies `invalidate_file` through an explicitly imported extension
-trait for the mutation type; the exact trait name remains provisional. It translates the supplied
-path through the same canonicalization policy as `read_file` and invalidates the associated
-external key in the staged revision. The core mutation type retains only a generic external-key
-invalidation mechanism. Successful return from `mutate` atomically publishes one revision for all
-of the callback's invalidations, so a separate `invalidate_files` operation is unnecessary. An
-automatic watcher batches its changed paths into this same mutation flow; there is no
-compiler-level `invalidate_file` convenience and no watcher-only invalidation path. The extension
-trait is imported directly rather than through a prelude.
+The optional filesystem crate supplies `invalidate_file` through the explicitly imported
+`FileMutationExt` trait. It translates the supplied path through the same canonicalization policy
+as `read_file` and invalidates the associated external key in the staged revision. The core
+mutation type retains only a generic external-key invalidation mechanism. Successful return from
+`mutate` atomically publishes one revision for all of the callback's invalidations, so a separate
+`invalidate_files` operation is unnecessary. An automatic watcher batches its changed paths into
+this same mutation flow; there is no compiler-level `invalidate_file` convenience and no
+watcher-only invalidation path. The extension trait is imported directly rather than through a
+prelude.
 
 Only successful outputs create reusable resolution memos. Concurrent requests for the same
 in-flight query instance may share its eventual result; the `Arc`-backed `ResolveError` lets every
@@ -2281,7 +2283,7 @@ The following should not be inferred from the prototype or silently settled duri
 - whether any future named action belongs in structural lowering rather than a language-specific
   semantic query;
 - explicit provenance override API for named actions and HIR transformations;
-- watcher ownership and lifecycle, plus the exact filesystem extension-trait name;
+- watcher ownership and lifecycle;
 - incremental artifact and resolution-cache ownership and eviction policy;
 - whether the plan needs a stable serialized format or only deterministic inspection/codegen;
 - concurrency and SCC scheduling;
