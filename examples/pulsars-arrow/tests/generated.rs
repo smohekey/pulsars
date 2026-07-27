@@ -37,5 +37,5 @@ fn the_generated_language_is_unchanged() {
 
 #[test]
 fn the_generated_ast_is_unchanged() {
-	check("arrow_ast.rs", AST, "e70120c2c4739ed0");
+	check("arrow_ast.rs", AST, "1ff94cd9c98d1838");
 }

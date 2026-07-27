@@ -37,5 +37,5 @@ fn the_generated_language_is_unchanged() {
 
 #[test]
 fn the_generated_ast_is_unchanged() {
-	check("arithmetic_ast.rs", AST, "0bc73e0e3692a1ef");
+	check("arithmetic_ast.rs", AST, "8888e6863983ecaa");
 }
