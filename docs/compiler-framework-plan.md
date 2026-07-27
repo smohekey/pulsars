@@ -1109,6 +1109,28 @@ current session's revisioned root bindings before invocation. That lookup yields
 `Entity<T>`. Keeping root lookup separate also permits a caller to deliberately invoke the same
 query over a retained entity from an older revision.
 
+Module and source resolution are applications of the generic artifact model, not built-in compiler
+semantics. A language or compiler application may define an enrichment artifact such as:
+
+```rust
+struct ResolvedSource {
+    source: Entity<Source>,
+    resolved_path: Entity<ResolvedPath>,
+}
+```
+
+`ResolvedSource` is a semantic superset of `Source`, represented by composition rather than
+mutation or Rust inheritance. A `Query<Source, ResolvedSource>` resolver may invoke a
+language-defined `Query<ModuleId, ResolvedPath>` and return a new immutable enrichment entity.
+Changing only the path then creates a new `ResolvedPath` and `ResolvedSource` while retaining the
+same `Source`; changing the source creates a new enrichment without copying either child value.
+
+The compiler core supplies typed entity references, query composition, content identity, and
+incremental dependency tracking for this pattern. It does not define `Source`, `ModuleId`,
+`ResolvedPath`, `ResolvedSource`, filesystem lookup policy, virtual-file behavior, or path
+normalization. A reusable filesystem integration may be evaluated later as an optional crate after
+multiple languages demonstrate the same contract; it is not part of the language-neutral core.
+
 The general verb is deliberately `invoke`, rather than `query`, so call sites do not repeat
 `query::<Query<...>>` and the ambient mechanism is not needlessly named after its first descriptor
 family. `Query<I, O>` is the only accepted invocable descriptor initially. Supporting another
