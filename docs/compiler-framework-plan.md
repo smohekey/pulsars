@@ -1073,13 +1073,47 @@ compiler.resolver(link);
 
 Each `Query<I, O>` names one direct resolver edge. The engine does not interpret it as a request to
 search for and synthesize an arbitrary path from `I` to `O`. Composition occurs when a running
-resolver explicitly issues one or more other typed queries; those child resolvers may recursively
-issue queries of their own.
+resolver invokes one or more other typed queries; those child resolvers may recursively invoke
+queries of their own.
 
-`Input<I>` is the natural carrier for both the current scoped entities and the resolution context
-needed to issue those child queries. The exact method spelling remains open, but every child call
-names its complete `Query<ChildI, ChildO>` shape. No global context or untyped resolver lookup is
-introduced.
+`Input<I>` remains the materialized parameter of the current query; it does not also carry the
+engine. Query invocation instead follows the grammar builder's ambient-context style. A root call
+is made through the compiler, while a resolver uses the free `invoke` function established in its
+ambient resolution context:
+
+```rust
+compiler
+    .invoke::<Query<Source, Ast>>(source_id)
+    .await?;
+
+let hir = invoke::<Query<Ast, Hir>>(ast_id).await?;
+```
+
+Both forms name the complete direct-edge shape. The invocation argument identifies the scoped
+input entities, such as the typed `source_id` or `ast_id` above; the exact selector and returned
+artifact-handle types remain to be designed.
+
+The general verb is deliberately `invoke`, rather than `query`, so call sites do not repeat
+`query::<Query<...>>` and the ambient mechanism is not needlessly named after its first descriptor
+family. `Query<I, O>` is the only accepted invocable descriptor initially. Supporting another
+invocable kind requires its own contract rather than being inferred from the general name.
+
+The grammar builder's ambient scope is synchronous, but a resolver future may suspend and resume on
+another thread. The compiler must therefore install the resolution context around each poll of the
+resolver future, not hold an ordinary scoped thread-local context across `.await`. A nested
+`invoke` captures an owned handle to the current context before returning its child future:
+
+```text
+poll resolver future
+    -> install ambient resolution context
+    -> resolver calls invoke::<Query<...>>(...)
+    -> child invocation captures the context
+    -> remove ambient context before poll returns
+```
+
+This mechanism remains executor-neutral and does not require a Tokio task-local. Arbitrarily
+spawned tasks do not implicitly inherit the context; explicit propagation and concurrent
+scheduling remain deferred.
 
 How the compiler stores heterogeneous registered resolvers after extracting their static input
 and output shapes remains an implementation decision; `Resolver` itself need not prematurely
@@ -1125,7 +1159,7 @@ artifact kinds and resolver edges remain static while the number of runtime reso
 members is revision-dependent.
 
 The registered query shapes provide the static typed edges from which resolver bodies compose the
-compiler graph:
+compiler graph through `invoke`:
 
 ```text
 Source -> Ast -> Hir -> ObjectCode -> Executable
@@ -1167,11 +1201,11 @@ produces content-identical output entities, output cutoff therefore leaves the p
 valid.
 
 Resolver registration uses the inferred async-function adapter above. The selection and traversal
-API of `Input` remains open. The rejected opaque-return descriptor design is not an identity
-mechanism: distinct opaque return positions which hide the same concrete descriptor do not produce
-distinct runtime `TypeId` values. Resolver routing is keyed by `Query<I, O>`, not by that opaque
-return type or the output artifact type alone. The exact durable encoding of query-shape identity
-remains a persistence decision.
+API of `Input`, plus the exact invocation argument and returned-handle types, remain open. The
+rejected opaque-return descriptor design is not an identity mechanism: distinct opaque return
+positions which hide the same concrete descriptor do not produce distinct runtime `TypeId` values.
+Resolver routing is keyed by `Query<I, O>`, not by that opaque return type or the output artifact
+type alone. The exact durable encoding of query-shape identity remains a persistence decision.
 
 The compiler owns revisioned root-binding maps. A write phase has the shape
 `compiler.mutate(|mutation| -> Result<_, _> { ... })`: the callback creates or reuses immutable
@@ -1185,7 +1219,6 @@ Artifact production and retrieval are asynchronous from the initial API so resol
 durable entities without eager hydration or internal blocking. Resolutions are async,
 while generated parsing, lowering, and other CPU-bound phases remain ordinary synchronous calls
 made inside resolver bodies. This supports storage I/O and does not imply parallel scheduling.
-Exact request spelling remains open.
 
 `Compiler::mutate(...)` itself is awaited because publishing a successful revision may write
 durable state, but its user callback is synchronous and returns `Result`. A staged write
@@ -1527,6 +1560,7 @@ Test:
 
 - dependency discovery and recursive validation;
 - explicit nested-query composition;
+- ambient invocation across suspension and thread migration;
 - revision-root changes;
 - semantic output cutoff;
 - diagnostics-only changes;
