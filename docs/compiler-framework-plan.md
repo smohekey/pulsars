@@ -1614,8 +1614,9 @@ against its new `ContentId`; the reference itself need not be rewritten or copie
 A language or application then supplies `Query<ResolvedSource, LoadedSource>`. Its resolver loads
 the current resolved path and reads through an application-owned filesystem service. The singular
 `Entity<LoadedSource>` output retains the same entity identity across reads while its immutable
-content version changes with the file bytes. A filesystem watcher invalidates that output entity;
-it does not push file contents into a root binding.
+content version changes with the file bytes. A filesystem watcher invalidates the tracked external
+file key, which makes the load invocation and its output entity potentially dirty; it does not push
+file contents into a root binding.
 
 The compiler core supplies typed entity references, query composition, content identity, and
 incremental dependency tracking for this pattern. It does not define `Source`, `ModuleId`,
@@ -1631,6 +1632,14 @@ let bytes = pulsars_fs::read_file(path).await?;
 resolver invocation before returning the authoritative bytes. The optional crate owns path
 canonicalization, tracked-read race handling, watcher registration, and conservative recovery from
 watcher overflow; it does not define the language's source artifact types.
+
+Each compiler instance has one explicitly attached filesystem adapter, shared by its resolution
+and mutation contexts. Resolvers run during the pull phase against a pinned read revision; they do
+not run inside a mutation. Consequently, `read_file` adds its observation to the in-progress
+resolution memo without publishing a revision or opening a public mutation. `FileMutationExt`
+uses the same adapter when staging invalidation, ensuring that reads and invalidations derive the
+same canonical external key. The exact compiler-construction spelling for attaching the adapter
+remains to be designed.
 
 The general verb is deliberately `invoke`, rather than `query`, so call sites do not repeat
 `query::<Query<...>>` and the ambient mechanism is not needlessly named after its first descriptor
@@ -1792,11 +1801,11 @@ prelude.
 
 An automatic watcher is an application-owned RAII resource created by the optional filesystem
 crate. It owns its background execution and operating-system resources, retains only the
-capability needed to submit compiler mutations, and batches each event burst into the mutation
-flow above. The application keeps the watcher handle alive for as long as watching is required;
-dropping the handle stops watching and releases those resources. `Compiler` neither owns nor
-implicitly starts a watcher, so compiler use without filesystem watching has no watcher lifecycle
-or runtime requirements.
+shared filesystem adapter and the capability needed to submit compiler mutations, and batches each
+event burst into the mutation flow above. The application keeps the watcher handle alive for as
+long as watching is required; dropping the handle stops watching and releases those resources.
+`Compiler` neither owns nor implicitly starts a watcher, so compiler use without filesystem
+watching has no watcher lifecycle or runtime requirements.
 
 Only successful outputs create reusable resolution memos. Concurrent requests for the same
 in-flight query instance may share its eventual result; the `Arc`-backed `ResolveError` lets every
@@ -2291,6 +2300,7 @@ The following should not be inferred from the prototype or silently settled duri
 - whether any future named action belongs in structural lowering rather than a language-specific
   semantic query;
 - explicit provenance override API for named actions and HIR transformations;
+- exact compiler-construction API for attaching optional external adapters;
 - incremental artifact and resolution-cache ownership and eviction policy;
 - whether the plan needs a stable serialized format or only deterministic inspection/codegen;
 - concurrency and SCC scheduling;
