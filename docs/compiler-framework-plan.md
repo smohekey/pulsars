@@ -1634,6 +1634,14 @@ The public multi-operation read scope is an asynchronous callback rather than a 
 handle:
 
 ```rust
+async fn read<F, R>(&self, callback: F) -> R
+where
+    F: AsyncFnOnce() -> R;
+```
+
+For example:
+
+```rust
 let (symbols, diagnostics) = compiler
     .read(async || {
         let symbols =
@@ -1654,6 +1662,11 @@ completion. When the callback finishes, the context closes and releases its revi
 future cannot retain the revision and returns a scoped-context error if subsequently polled. For
 one root query, `compiler.invoke::<Query<I, O>>(input).await` remains a convenience whose internal
 scope stays open until that invocation finishes.
+
+`read` is transparent over the callback's output. Pinning the already-current revision and
+installing its ambient scope are infallible, so the method does not impose another error family.
+Callbacks commonly return `Result` because `invoke` and `load` are fallible, while an infallible
+inspection may return a plain value.
 
 Module and source resolution are applications of the generic artifact model, not built-in compiler
 semantics. A language commonly makes a source value a cheap immutable clone:
