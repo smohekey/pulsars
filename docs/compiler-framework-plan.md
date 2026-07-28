@@ -1638,8 +1638,40 @@ and mutation contexts. Resolvers run during the pull phase against a pinned read
 not run inside a mutation. Consequently, `read_file` adds its observation to the in-progress
 resolution memo without publishing a revision or opening a public mutation. `FileMutationExt`
 uses the same adapter when staging invalidation, ensuring that reads and invalidations derive the
-same canonical external key. The exact compiler-construction spelling for attaching the adapter
-remains to be designed.
+same canonical external key. The adapter is attached through the compiler's typed service model.
+
+`CompilerBuilder` records service definition types rather than requiring preconstructed runtime
+service instances:
+
+```rust
+let compiler = Compiler::builder()
+    .service::<Filesystem>()
+    .build()?;
+```
+
+The builder's `build` operation first creates an internal compiler shell, then invokes each
+registered service definition to construct the runtime service registry. A service has the
+provisional construction contract:
+
+```rust
+trait Service: Send + Sync + 'static {
+    type Error: std::error::Error + Send + Sync + 'static;
+
+    fn create(compiler: WeakCompiler) -> Result<Self, Self::Error>;
+}
+```
+
+`WeakCompiler` allows a service to retain access to its compiler without creating the strong
+ownership cycle that would result if the compiler-owned service retained an `Arc<Compiler>`.
+Invocation and mutation are unavailable until every service has been constructed and the service
+registry has been sealed. The completed registry is immutable for the compiler's lifetime, because
+replacing a service such as the filesystem could reinterpret the external identities recorded in
+existing resolution memos. Changing that identity policy requires building a new compiler.
+
+The registry's typed lookup may use Rust `TypeId` internally because service attachment is
+process-local configuration rather than durable artifact, query, or implementation identity. This
+service-builder decision does not yet move or otherwise change the accepted resolver-registration
+surface.
 
 The general verb is deliberately `invoke`, rather than `query`, so call sites do not repeat
 `query::<Query<...>>` and the ambient mechanism is not needlessly named after its first descriptor
@@ -2300,7 +2332,7 @@ The following should not be inferred from the prototype or silently settled duri
 - whether any future named action belongs in structural lowering rather than a language-specific
   semantic query;
 - explicit provenance override API for named actions and HIR transformations;
-- exact compiler-construction API for attaching optional external adapters;
+- service configuration values, construction dependencies, and their failure aggregation;
 - incremental artifact and resolution-cache ownership and eviction policy;
 - whether the plan needs a stable serialized format or only deterministic inspection/codegen;
 - concurrency and SCC scheduling;
