@@ -1063,6 +1063,13 @@ after a newer revision re-resolves the same entity identity. “Invalidate an en
 shorthand for invalidating its cached `EntityId -> ContentId` resolution; the `EntityId` itself
 remains stable and valid.
 
+`Compiler` strongly owns only its current revision. Each read session and in-progress operation
+retains an `Arc` to the immutable revision it observes. A successful mutation atomically replaces
+the compiler's current revision; the prior revision remains alive only while one of those pinned
+references exists and is otherwise reclaimed normally. The core keeps no unbounded in-memory
+revision history. Retaining or enumerating durable historical snapshots is a separate
+persistence-adapter policy and does not keep their revisions resident in the compiler.
+
 Output shape and resolved representation are related by `OutputValue`:
 
 ```rust
@@ -2385,7 +2392,7 @@ The following should not be inferred from the prototype or silently settled duri
 - whether any future named action belongs in structural lowering rather than a language-specific
   semantic query;
 - explicit provenance override API for named actions and HIR transformations;
-- incremental artifact and resolution-cache ownership and eviction policy;
+- content-allocation and resolution-memo ownership and eviction policy;
 - whether the plan needs a stable serialized format or only deterministic inspection/codegen;
 - concurrency and SCC scheduling;
 - durable cache format and compaction; and
