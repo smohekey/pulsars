@@ -3052,6 +3052,35 @@ Review gate:
 - publish only a fully stored revision through compare-and-swap; and
 - leave compaction and historical retention outside the first storage interface.
 
+#### Stage 7.2: scoped publication slot
+
+One attached storage value represents one compiler revision history and therefore one mutable
+publication slot. Core storage operations do not take a framework-defined root name, `RootId`,
+workspace key, or compiler-catalogue entry. The adapter's construction configuration selects that
+slot:
+
+- an in-memory attachment owns one current-revision cell;
+- a Gitana attachment selects one private ref; and
+- an application requiring several histories creates several scoped attachments.
+
+Several attachments may share an adapter-owned immutable object pool or repository without making
+that sharing visible in the compiler storage contract. Scoping changes only which current revision
+is read and compare-and-swap published; semantic artifact, memo, state, and revision identities
+remain globally self-describing within their declared domains.
+
+The publication slot is deployment configuration, not a compiler-graph entity. It is unrelated to
+caller-supplied root query inputs such as `BuildRequest`, and the core does not persist an
+additional binding from those inputs to named roots. This avoids reintroducing the compiler
+catalogue or arbitrary root-binding model rejected by the pull-based query design.
+
+Review gate:
+
+- expose current-revision read and publication without a root parameter;
+- configure the Gitana private ref outside the core trait;
+- permit multiple scoped attachments over one shared backend implementation;
+- keep root query inputs caller-supplied; and
+- add no durable identity whose only purpose is naming a compiler instance.
+
 Review gate:
 
 - accept its reachability, publication, corruption, and concurrent-update semantics independently
