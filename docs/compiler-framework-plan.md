@@ -879,7 +879,7 @@ Incrementality is a separate reusable layer from HIR lowering. Neither should re
 The core execution contract should support:
 
 - stable typed entity identities with immutable revisioned artifact values;
-- revisioned root bindings for externally supplied artifacts;
+- caller-supplied root query inputs and revisioned external-service observations;
 - typed resolvers which query artifact entities and return artifact entities;
 - automatic recording of the artifact reads made by each resolution;
 - recursive validation of prior dependencies;
@@ -951,10 +951,11 @@ reconstruction, but that object identity is a storage detail. Resolvers cannot q
 memos as artifacts. Artifact content does not embed its resolution memo or producer identity, and
 the core does not require a content-address cycle or public resolution-memo identity.
 
-There is therefore no separate key/value input family for externally supplied values. A
-resolver's `Input<I>` parameter selects source entities through the same artifact mechanism used
-for AST, HIR, or other derived entities. "External" describes who may establish a revision root,
-not a second kind of stored value or dependency edge.
+There is therefore no separate key/value input family or compiler-owned root-binding map for
+externally supplied values. The root caller passes the exact `InputValue` required by its query.
+Mutable external state is observed through typed services and tracked dependency keys; resolvers
+turn those observations into ordinary artifact entities. This keeps external state in the same
+dependency model without introducing another stored-value or dependency-edge family.
 
 Incremental identity and persistence are separate typed capabilities. Every artifact value
 provides the content identity used to address its immutable value version and for output cutoff. A
@@ -1045,8 +1046,8 @@ impl<T: Artifact> ValueIdentity for Entity<T> {
 ```
 
 `Entity<T>` contains neither `T` nor a `ContentId`; it is cheap to copy or clone. Resolution memos,
-root bindings, invocation arguments, and durable references between artifacts store these handles.
-The active compiler context resolves an entity in the current read revision:
+invocation arguments, and durable references between artifacts store these handles. The active
+compiler context resolves an entity in the current read revision:
 
 ```text
 entity state:
@@ -1323,11 +1324,6 @@ motivating case: their structural identity comes from the AST layer and
 serialized. Generated HIR and later artifacts may opt into deterministic persistence independently.
 The prototype's `CanonicalValue` combines these responsibilities and therefore is not the accepted
 contract.
-
-Root-binding keys follow the same capability split. Every key supports typed in-memory lookup
-through ordinary equality and hashing. Deterministic encoding and decoding are required only when
-a root binding must survive process restart. Key persistence and artifact persistence remain
-independent.
 
 A query is identified by its complete input and output shape:
 
@@ -1624,11 +1620,12 @@ while `Many` and `Set` expose iteration on their resolved collection values. Spe
 conveniences such as `Input<T>::entity()` for `T: Artifact` can be added later without changing
 this contract.
 
-A stable key such as a module ID, source-unit ID, or project-relative path is resolved through the
-current session's revisioned root bindings before invocation. That lookup yields the current
-`Entity<T>`. The handle retains the same logical identity across revisions; the read session
-determines which revisioned content is observed. Keeping root lookup separate permits old and new
-read sessions to resolve the same entity identity against their respective immutable snapshots.
+A root caller passes a stable scalar key such as a module ID, source-unit ID, or project-relative
+path directly when invoking the query which resolves it. It may instead pass an `Entity<T>` returned
+by an earlier query. The supplied input set determines the query instances to pull; the compiler
+does not discover them through a global root map. When an entity is passed, its handle retains the
+same logical identity across revisions while the read scope determines which revisioned content is
+observed.
 
 The public multi-operation read scope is an asynchronous callback rather than a retained session
 handle:
@@ -1711,7 +1708,7 @@ the current resolved path and reads through an application-owned filesystem serv
 `Entity<LoadedSource>` output retains the same entity identity across reads while its immutable
 content version changes with the file bytes. A filesystem watcher invalidates the tracked external
 file key, which makes the load invocation and its output entity potentially dirty; it does not push
-file contents into a root binding.
+file contents directly into compiler-owned artifact state.
 
 The compiler core supplies typed entity references, query composition, content identity, and
 incremental dependency tracking for this pattern. It does not define `Source`, `ModuleId`,
@@ -1904,7 +1901,7 @@ Distinct entity branches may additionally resolve to the same `ContentId`, shari
 value allocation without collapsing their logical graph identities.
 
 The available resolver-edge shapes are static even though resolver bodies choose which instances
-of those edges to invoke and the runtime number and sharing pattern vary with the rooted inputs.
+of those edges to invoke and the runtime number and sharing pattern vary with the root query inputs.
 Input construction, traversal, tuple-relation, nested-query, and output-cardinality operations
 must preserve those explicit relationships; their exact API beyond the cardinality rules above
 remains to be designed.
@@ -2019,15 +2016,16 @@ distinct runtime `TypeId` values. Resolver routing is keyed by `Query<I, O>`, no
 return type or the output artifact type alone. Persisted routing uses the shape-derived `QueryId`,
 not either opaque or concrete Rust type identity.
 
-The compiler owns revisioned root-binding maps. A write phase has the shape
-`compiler.mutate(|mutation| -> Result<_, _> { ... })`: the callback establishes or updates
-revisioned content for externally owned entity identities and applies a delta to the current roots.
-This path is for genuinely pushed state such as editor overlays, virtual artifacts, and explicit
-configuration; ordinary filesystem source loading remains a pulled resolver. Successful return
-atomically publishes one new revision, and error leaves the prior revision visible. There is no
-separate public publish or commit operation. The engine retains prior resolution memos and
-validates their recorded `(EntityId, ContentId)` dependencies; it does not rebuild every binding or
-artifact for each revision.
+A write phase has the shape `compiler.mutate(|mutation| -> Result<_, _> { ... })`. The callback
+stages service-defined external-state changes and invalidates their tracked keys. An editor service,
+for example, may stage new buffer contents and invalidate the corresponding document key in one
+mutation; a later resolver pull reads that service and produces the new immutable source artifact.
+Build requests and other per-invocation values are passed directly as root query inputs rather than
+published into compiler state. The initial core has no operation for binding arbitrary artifact
+content without a producer. Successful return atomically publishes one new revision, and error
+leaves the prior revision visible. There is no separate public publish or commit operation. The
+engine retains prior resolution memos and validates their recorded dependencies; it does not
+rebuild every artifact for each revision.
 
 Artifact production and retrieval are asynchronous from the initial API so resolvers can query
 durable entities without eager hydration or internal blocking. Resolutions are async,
@@ -2145,7 +2143,7 @@ Crate names are intentionally provisional; ownership matters more than the names
 | `pulsars-syntax-builder` | grammar compilation plus generation of runtime AST, symbolic role traits, canonical syntax-role identities, schema fingerprint, and location traversal |
 | lowering builder crate | `LoweringPlan`, `Hir`, `Lowering`, combinators, validation, inspection, and code generation |
 | HIR runtime crate | conventional generated HIR support, content identity, HIR paths, origins, lowered values, and structured lowering diagnostics; depends on the syntax runtime but contains no tree or interner |
-| compiler/artifact crate | stable typed entities, immutable revisioned artifact content, incremental resolution, revision roots, and storage abstraction, independent of HIR |
+| compiler/artifact crate | stable typed entities, immutable revisioned artifact content, incremental resolution, scoped reads, service-backed mutations, and storage abstraction, independent of HIR |
 | optional external-integration crates | ambient tracked reads and compiler extension methods for services such as filesystems, including watcher-driven invalidation, without defining language source types |
 | optional persistence crates | Gitana or other durable implementations of the accepted storage abstraction |
 | optional presentation crates | adapters such as `miette`, resolving current spans without changing cached diagnostic artifacts |
