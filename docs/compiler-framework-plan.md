@@ -3022,7 +3022,7 @@ Define persistence in terms of compiler records rather than the object model of 
 
 - immutable artifact payloads addressed by `(SchemaId, ContentId)`;
 - immutable persistable service-state payloads referenced by a revision manifest;
-- immutable resolution memos selected by exact invocation and implementation identity;
+- immutable resolution-memo payloads behind a replaceable cache selector;
 - canonical revision manifests addressed by `RevisionId`; and
 - compare-and-swap publication of the current semantic revision.
 
@@ -3361,6 +3361,56 @@ Review gate:
 - distinguish optional absence from a missing required reference;
 - validate every loaded record against its semantic identity; and
 - expose structured corruption without defining backend-specific error variants.
+
+#### Stage 7.10: durable memo candidate selection
+
+`(InvocationId, ImplementationId)` is not an immutable memo-record key. The same resolver
+invocation and implementation may observe changed dependencies and produce a different valid memo
+in another semantic revision. Persistence therefore separates an immutable encoded memo payload
+from the replaceable cache entry which selects one candidate:
+
+```rust
+fn load_memo_candidate(
+    &self,
+    invocation: InvocationId,
+    implementation: ImplementationId,
+) -> impl Future<Output = Result<Option<EncodedMemo>, Self::Error>> + Send;
+
+fn store_memo_candidate(
+    &self,
+    invocation: InvocationId,
+    implementation: ImplementationId,
+    memo: EncodedMemo,
+) -> impl Future<Output = Result<(), Self::Error>> + Send;
+```
+
+The backend may content-address and share the encoded payload internally, but that object identity
+does not enter the compiler model. Storing a new candidate may replace the selector's prior value;
+different bytes at this selector are not an immutable-key conflict. Revision manifests do not
+reference memo candidates, candidate changes do not affect `RevisionId`, and a missing candidate
+is an ordinary cache miss.
+
+Every loaded candidate is decoded and validated against the requesting compiler revision,
+including its query, implementation, input and output identities, entity contents, nested
+invocations, service generations, and required persistable records. A stale but well-formed
+candidate is ignored and the resolver runs. Malformed or identity-inconsistent bytes are
+corruption. The first implementation retains at most one candidate per selector; a measured need
+may later introduce a bounded candidate set without changing memo semantics.
+
+Because candidate selection is derived cache state, concurrent writers may replace one valid
+candidate with another without affecting correctness. No revision-predecessor chain or
+history-dependent `RevisionId` is required: any candidate which validates against the current
+revision is reusable, regardless of which history originally produced it.
+
+Review gate:
+
+- permit the same invocation and implementation to produce different memos across revisions;
+- keep memo payload immutability separate from selector replacement;
+- validate a candidate fully before installing any output binding;
+- treat a stale candidate as a cache miss and malformed bytes as corruption;
+- keep candidates outside revision identity and semantic publication;
+- start with one candidate per selector; and
+- require no durable predecessor chain for cross-revision reuse.
 
 Review gate:
 
