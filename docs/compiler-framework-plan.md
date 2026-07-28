@@ -1449,11 +1449,13 @@ rules by constraining `I`, `O`, and the function result's `E`. It is inferred at
 rather than written by a compiler author:
 
 ```rust
-compiler.resolver(parse);
-compiler.resolver(lower);
-compiler.resolver(imports);
-compiler.resolver(codegen);
-compiler.resolver(link);
+let mut builder = Compiler::builder();
+
+builder.resolver(parse);
+builder.resolver(lower);
+builder.resolver(imports);
+builder.resolver(codegen);
+builder.resolver(link);
 ```
 
 An unqualified registration receives an ephemeral implementation identity. Its successful memos
@@ -1462,12 +1464,17 @@ storage after restart. To opt a resolver into durable reuse, the application use
 instead of that resolver's unqualified call:
 
 ```rust
-compiler.resolver(parse).version(3);
+builder.resolver(parse).version(3);
 
-compiler
+builder
     .resolver(lower)
     .fingerprint(generated_lowering::FINGERPRINT);
 ```
+
+Resolver registration exists only on `CompilerBuilder`. `build` freezes both the typed service
+registry and the resolver registry before returning a fully usable `Compiler`. The resulting
+compiler exposes runtime operations such as `invoke` and `mutate`, but no configuration methods;
+there is no partially configured compiler phase after `build`.
 
 Both forms produce an internal `ImplementationId`. A numeric version is domain-separated by the
 query identity:
@@ -1681,9 +1688,7 @@ replacing a service such as the filesystem could reinterpret the external identi
 existing resolution memos. Changing that identity policy requires building a new compiler.
 
 The registry's typed lookup may use Rust `TypeId` internally because service attachment is
-process-local configuration rather than durable artifact, query, or implementation identity. This
-service-builder decision does not yet move or otherwise change the accepted resolver-registration
-surface.
+process-local configuration rather than durable artifact, query, or implementation identity.
 
 Service construction is initially order-independent. A service constructor cannot inspect another
 service or invoke queries and mutations while `build` is assembling the registry; it may only
