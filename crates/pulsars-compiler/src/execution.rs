@@ -1,6 +1,6 @@
 use std::any::{type_name, Any, TypeId};
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::error::Error;
 use std::fmt;
 use std::future::{poll_fn, Future};
@@ -8,14 +8,14 @@ use std::marker::PhantomData;
 use std::ops::AsyncFnOnce;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock, Weak};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::task::{Context, Poll};
 
 use thiserror::Error;
 
 use crate::{
 	Artifact, Compiler, ContentId, Entity, EntityId, Input, InputValue, InvocationId, OutputValue,
-	QueryId, QueryShape, Resolver, SchemaId, ValueId, ValueIdentity,
+	QueryId, QueryShape, Resolver, ResolverImplementation, SchemaId, ValueId, ValueIdentity,
 };
 
 pub(crate) type ErasedValue = dyn Any + Send + Sync + 'static;
@@ -149,6 +149,14 @@ pub enum EngineError {
 	/// A panic poisoned the authoritative in-memory artifact store.
 	#[error("the in-memory artifact store was poisoned")]
 	ArtifactStorePoisoned,
+
+	/// A panic poisoned the completed in-memory resolution memo store.
+	#[error("the in-memory resolution memo store was poisoned")]
+	MemoStorePoisoned,
+
+	/// A panic poisoned dependency capture for an active resolver.
+	#[error("dependency capture for an active resolver was poisoned")]
+	DependencyCapturePoisoned,
 }
 
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]
@@ -169,26 +177,73 @@ struct StoredContent {
 	type_name: &'static str,
 }
 
+#[derive(Clone, Copy)]
+struct EntityBinding {
+	#[expect(
+		dead_code,
+		reason = "producer traversal begins with recursive memo validation"
+	)]
+	producer: InvocationId,
+	content: ContentId,
+}
+
 #[derive(Default)]
 struct ArtifactStore {
 	schema_types: HashMap<SchemaId, (TypeId, &'static str)>,
-	entities: HashMap<EntityKey, ContentId>,
+	entities: HashMap<EntityKey, EntityBinding>,
 	contents: HashMap<ContentKey, StoredContent>,
 }
 
 pub(crate) struct StagedArtifact {
 	schema: SchemaId,
 	entity: EntityId,
+	producer: InvocationId,
 	content: ContentId,
 	value: Arc<ErasedValue>,
 	type_id: TypeId,
 	type_name: &'static str,
 }
 
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+struct EntityObservation {
+	schema: SchemaId,
+	entity: EntityId,
+	content: ContentId,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum ResolutionDependency {
+	Entity(EntityObservation),
+	Invocation {
+		invocation: InvocationId,
+		output: ValueId,
+	},
+}
+
+#[derive(Clone)]
+pub(crate) struct ResolvedInvocation {
+	output: Arc<ErasedValue>,
+	output_id: ValueId,
+	artifacts: Arc<[EntityObservation]>,
+}
+
+#[derive(Clone)]
+struct ResolutionMemo {
+	query: QueryId,
+	implementation: ResolverImplementation,
+	#[allow(
+		dead_code,
+		reason = "captured dependencies are consumed by the next revision-validation slice"
+	)]
+	dependencies: Arc<[ResolutionDependency]>,
+	resolution: ResolvedInvocation,
+}
+
 /// Authoritative in-memory content and entity bindings for the current static shell.
 #[derive(Default)]
 pub(crate) struct ExecutionState {
 	artifacts: RwLock<ArtifactStore>,
+	memos: RwLock<HashMap<InvocationId, ResolutionMemo>>,
 }
 
 impl ExecutionState {
@@ -254,19 +309,22 @@ impl ExecutionState {
 					schema: artifact.schema,
 					entity: artifact.entity,
 				},
-				artifact.content,
+				EntityBinding {
+					producer: artifact.producer,
+					content: artifact.content,
+				},
 			);
 		}
 		Ok(())
 	}
 
-	fn load<T: Artifact>(&self, entity: Entity<T>) -> Result<T, ResolveError> {
+	fn load<T: Artifact>(&self, entity: Entity<T>) -> Result<(T, EntityObservation), ResolveError> {
 		let store = self
 			.artifacts
 			.read()
 			.map_err(|_| ResolveError::engine(EngineError::ArtifactStorePoisoned))?;
 		let entity_id = entity.id();
-		let content = store
+		let binding = store
 			.entities
 			.get(&EntityKey {
 				schema: T::SCHEMA_ID,
@@ -283,12 +341,12 @@ impl ExecutionState {
 			.contents
 			.get(&ContentKey {
 				schema: T::SCHEMA_ID,
-				content,
+				content: binding.content,
 			})
 			.ok_or_else(|| {
 				ResolveError::engine(EngineError::MissingContent {
 					entity: entity_id,
-					content,
+					content: binding.content,
 				})
 			})?;
 		let value = stored
@@ -296,7 +354,45 @@ impl ExecutionState {
 			.clone()
 			.downcast::<T>()
 			.map_err(|_| schema_type_conflict(T::SCHEMA_ID, stored.type_name, type_name::<T>()))?;
-		Ok(value.as_ref().clone())
+		Ok((
+			value.as_ref().clone(),
+			EntityObservation {
+				schema: T::SCHEMA_ID,
+				entity: entity_id,
+				content: binding.content,
+			},
+		))
+	}
+
+	fn memo(
+		&self,
+		invocation: InvocationId,
+		query: QueryId,
+		implementation: ResolverImplementation,
+	) -> Result<Option<ResolutionMemo>, ResolveError> {
+		let memos = self
+			.memos
+			.read()
+			.map_err(|_| ResolveError::engine(EngineError::MemoStorePoisoned))?;
+		Ok(
+			memos
+				.get(&invocation)
+				.filter(|memo| memo.query == query && memo.implementation == implementation)
+				.cloned(),
+		)
+	}
+
+	fn insert_memo(
+		&self,
+		invocation: InvocationId,
+		memo: ResolutionMemo,
+	) -> Result<(), ResolveError> {
+		self
+			.memos
+			.write()
+			.map_err(|_| ResolveError::engine(EngineError::MemoStorePoisoned))?
+			.insert(invocation, memo);
+		Ok(())
 	}
 }
 
@@ -342,6 +438,7 @@ impl<'a> OutputMaterializer<'a> {
 		self.staged.push(StagedArtifact {
 			schema: T::SCHEMA_ID,
 			entity,
+			producer: self.invocation,
 			content,
 			value: Arc::new(value),
 			type_id: TypeId::of::<T>(),
@@ -387,7 +484,7 @@ pub(crate) trait ErasedResolver: Send + Sync + 'static {
 		frame: AmbientFrame,
 		invocation: InvocationId,
 		input: BoxValue,
-	) -> BoxFuture<Result<BoxValue, ResolveError>>;
+	) -> BoxFuture<Result<ResolvedInvocation, ResolveError>>;
 }
 
 pub(crate) struct TypedResolver<R, Q> {
@@ -415,7 +512,7 @@ where
 		frame: AmbientFrame,
 		invocation: InvocationId,
 		input: BoxValue,
-	) -> BoxFuture<Result<BoxValue, ResolveError>> {
+	) -> BoxFuture<Result<ResolvedInvocation, ResolveError>> {
 		let input = match input.downcast::<<Q::Input as InputValue>::Resolved>() {
 			Ok(input) => *input,
 			Err(_) => {
@@ -436,8 +533,21 @@ where
 			let mut materializer =
 				OutputMaterializer::root(&compiler.inner.execution, invocation, &mut staged);
 			let resolved = output.into_inner().materialize(&mut materializer)?;
+			let output_id = resolved.value_id();
+			let artifacts: Arc<[EntityObservation]> = staged
+				.iter()
+				.map(|artifact| EntityObservation {
+					schema: artifact.schema,
+					entity: artifact.entity,
+					content: artifact.content,
+				})
+				.collect();
 			compiler.inner.execution.commit(staged)?;
-			Ok(Box::new(resolved) as BoxValue)
+			Ok(ResolvedInvocation {
+				output: Arc::new(resolved),
+				output_id,
+				artifacts,
+			})
 		})
 	}
 }
@@ -507,8 +617,49 @@ impl AmbientFrame {
 			invocation: Some(Arc::new(InvocationFrame {
 				id: invocation,
 				parent: self.invocation.clone(),
+				dependencies: Mutex::new(BTreeSet::new()),
 			})),
 		})
+	}
+
+	fn observe(&self, dependency: ResolutionDependency) -> Result<(), ResolveError> {
+		if let Some(invocation) = &self.invocation {
+			invocation
+				.dependencies
+				.lock()
+				.map_err(|_| ResolveError::engine(EngineError::DependencyCapturePoisoned))?
+				.insert(dependency);
+		}
+		Ok(())
+	}
+
+	fn observe_resolution(
+		&self,
+		invocation: InvocationId,
+		resolution: &ResolvedInvocation,
+	) -> Result<(), ResolveError> {
+		self.observe(ResolutionDependency::Invocation {
+			invocation,
+			output: resolution.output_id,
+		})?;
+		for artifact in resolution.artifacts.iter().copied() {
+			self.observe(ResolutionDependency::Entity(artifact))?;
+		}
+		Ok(())
+	}
+
+	fn dependencies(&self) -> Result<Arc<[ResolutionDependency]>, ResolveError> {
+		let Some(invocation) = &self.invocation else {
+			return Ok(Arc::from([]));
+		};
+		let dependencies = invocation
+			.dependencies
+			.lock()
+			.map_err(|_| ResolveError::engine(EngineError::DependencyCapturePoisoned))?
+			.iter()
+			.copied()
+			.collect::<Vec<_>>();
+		Ok(dependencies.into())
 	}
 
 	fn install(&self) -> AmbientGuard {
@@ -520,6 +671,7 @@ impl AmbientFrame {
 struct InvocationFrame {
 	id: InvocationId,
 	parent: Option<Arc<InvocationFrame>>,
+	dependencies: Mutex<BTreeSet<ResolutionDependency>>,
 }
 
 struct AmbientGuard;
@@ -614,21 +766,45 @@ where
 			.inner
 			.resolvers
 			.get(&Q::QUERY_ID)
-			.ok_or_else(|| ResolveError::engine(EngineError::MissingResolver(Q::QUERY_ID)))?
-			.resolver
-			.clone();
-		let output = resolver
-			.resolve(compiler, child, invocation, Box::new(input))
-			.await?;
-		output
+			.ok_or_else(|| ResolveError::engine(EngineError::MissingResolver(Q::QUERY_ID)))?;
+		let implementation = resolver.implementation;
+		let resolution = match compiler
+			.inner
+			.execution
+			.memo(invocation, Q::QUERY_ID, implementation)?
+		{
+			Some(memo) => memo.resolution,
+			None => {
+				let resolution = resolver
+					.resolver
+					.clone()
+					.resolve(compiler.clone(), child.clone(), invocation, Box::new(input))
+					.await?;
+				let dependencies = child.dependencies()?;
+				compiler.inner.execution.insert_memo(
+					invocation,
+					ResolutionMemo {
+						query: Q::QUERY_ID,
+						implementation,
+						dependencies,
+						resolution: resolution.clone(),
+					},
+				)?;
+				resolution
+			}
+		};
+		let output = resolution
+			.output
+			.clone()
 			.downcast::<<Q::Output as OutputValue>::Resolved>()
-			.map(|output| *output)
 			.map_err(|_| {
 				ResolveError::engine(EngineError::QueryTypeMismatch {
 					query: Q::QUERY_ID,
 					position: "output",
 				})
-			})
+			})?;
+		frame.observe_resolution(invocation, &resolution)?;
+		Ok(output.as_ref().clone())
 	}
 }
 
@@ -642,7 +818,9 @@ pub fn load<T: Artifact>(
 		let scope = frame.scope()?;
 		let compiler = scope.compiler.clone();
 		drop(scope);
-		compiler.inner.execution.load(entity)
+		let (value, observation) = compiler.inner.execution.load(entity)?;
+		frame.observe(ResolutionDependency::Entity(observation))?;
+		Ok(value)
 	}
 }
 
@@ -652,13 +830,18 @@ mod tests {
 	use std::fmt;
 	use std::future::Future;
 	use std::pin::{pin, Pin};
+	use std::sync::atomic::{AtomicUsize, Ordering};
 	use std::sync::Arc;
 	use std::task::{Context, Poll, Waker};
 
-	use super::{invoke, load, EngineError, OutputMaterializer, ResolveError};
+	use super::{
+		invoke, load, EngineError, EntityObservation, OutputMaterializer, ResolutionDependency,
+		ResolveError,
+	};
 	use crate::{
-		Artifact, Compiler, ContentId, Entity, EntityId, Input, InputValue, Many, Output, OutputValue,
-		Query, SchemaId, Set, ShapeId, ValueId, ValueIdentity,
+		Artifact, Compiler, ContentId, Entity, EntityId, Input, InputValue, InvocationId, Many, Output,
+		OutputValue, Query, QueryShape, ResolverImplementation, SchemaId, Set, ShapeId, ValueId,
+		ValueIdentity,
 	};
 
 	fn block_on<F: Future>(future: F) -> F::Output {
@@ -980,5 +1163,143 @@ mod tests {
 		.expect("migrated query should resolve");
 
 		assert_eq!(output, "42");
+	}
+
+	#[test]
+	fn completed_successful_invocations_are_reused_by_exact_input_identity() {
+		let runs = Arc::new(AtomicUsize::new(0));
+		let resolver_runs = runs.clone();
+		let resolver = move |input: Input<u32>| {
+			let resolver_runs = resolver_runs.clone();
+			async move {
+				resolver_runs.fetch_add(1, Ordering::SeqCst);
+				Ok::<_, Infallible>(Output::new(input.into_inner().to_string()))
+			}
+		};
+		let mut builder = Compiler::builder();
+		builder.resolver(resolver);
+		let compiler = builder.build().expect("compiler should build");
+
+		let (first, repeated, other) = block_on(compiler.read(async || {
+			let first = invoke::<Query<u32, String>>(7).await?;
+			let repeated = invoke::<Query<u32, String>>(7).await?;
+			let other = invoke::<Query<u32, String>>(8).await?;
+			Ok::<_, ResolveError>((first, repeated, other))
+		}))
+		.expect("queries should resolve");
+
+		assert_eq!(first, "7");
+		assert_eq!(first, repeated);
+		assert_eq!(other, "8");
+		assert_eq!(runs.load(Ordering::SeqCst), 2);
+	}
+
+	#[test]
+	fn failed_invocations_are_not_memoized_and_retry() {
+		let runs = Arc::new(AtomicUsize::new(0));
+		let resolver_runs = runs.clone();
+		let resolver = move |_: Input<u32>| {
+			let resolver_runs = resolver_runs.clone();
+			async move {
+				resolver_runs.fetch_add(1, Ordering::SeqCst);
+				Err::<Output<String>, _>(ResolverFailure)
+			}
+		};
+		let mut builder = Compiler::builder();
+		builder.resolver(resolver);
+		let compiler = builder.build().expect("compiler should build");
+
+		for _ in 0..2 {
+			let error = block_on(compiler.invoke::<Query<u32, String>>(7))
+				.expect_err("resolver should fail on every attempt");
+			assert!(error.is::<ResolverFailure>());
+		}
+
+		let invocation = InvocationId::of(Query::<u32, String>::QUERY_ID, 7_u32.value_id());
+		assert!(compiler
+			.inner
+			.execution
+			.memo(
+				invocation,
+				Query::<u32, String>::QUERY_ID,
+				ResolverImplementation::Ephemeral,
+			)
+			.expect("memo store should remain available")
+			.is_none());
+		assert_eq!(runs.load(Ordering::SeqCst), 2);
+	}
+
+	#[test]
+	fn parent_memo_captures_deduplicated_child_and_entity_observations() {
+		let child_runs = Arc::new(AtomicUsize::new(0));
+		let child_resolver_runs = child_runs.clone();
+		let child = move |input: Input<u32>| {
+			let child_resolver_runs = child_resolver_runs.clone();
+			async move {
+				child_resolver_runs.fetch_add(1, Ordering::SeqCst);
+				Ok::<_, Infallible>(Output::new(Source(
+					format!("module {}", input.into_inner()).into(),
+				)))
+			}
+		};
+		let parent_runs = Arc::new(AtomicUsize::new(0));
+		let parent_resolver_runs = parent_runs.clone();
+		let parent = move |input: Input<u64>| {
+			let parent_resolver_runs = parent_resolver_runs.clone();
+			async move {
+				parent_resolver_runs.fetch_add(1, Ordering::SeqCst);
+				let source = invoke::<Query<u32, Source>>(input.into_inner() as u32).await?;
+				let loaded = load(source).await?;
+				Ok::<_, ResolveError>(Output::new(loaded.0.to_string()))
+			}
+		};
+		let mut builder = Compiler::builder();
+		builder.resolver(child);
+		builder.resolver(parent);
+		let compiler = builder.build().expect("compiler should build");
+
+		let first =
+			block_on(compiler.invoke::<Query<u64, String>>(7)).expect("pipeline should resolve");
+		let repeated = block_on(compiler.invoke::<Query<u64, String>>(7))
+			.expect("completed parent memo should resolve");
+		let child_again = block_on(compiler.invoke::<Query<u32, Source>>(7))
+			.expect("completed child memo should resolve independently");
+		let child_value = block_on(compiler.read(async || load(child_again).await))
+			.expect("memoized child artifact should remain loadable");
+		assert_eq!(first, "module 7");
+		assert_eq!(first, repeated);
+		assert_eq!(child_value.0.as_ref(), "module 7");
+		assert_eq!(child_runs.load(Ordering::SeqCst), 1);
+		assert_eq!(parent_runs.load(Ordering::SeqCst), 1);
+
+		let child_invocation = InvocationId::of(Query::<u32, Source>::QUERY_ID, 7_u32.value_id());
+		let child_entity = EntityId::output(child_invocation, &[]);
+		let child_content = ContentId::of_bytes(b"module 7");
+		let parent_invocation = InvocationId::of(Query::<u64, String>::QUERY_ID, 7_u64.value_id());
+		let memo = compiler
+			.inner
+			.execution
+			.memo(
+				parent_invocation,
+				Query::<u64, String>::QUERY_ID,
+				ResolverImplementation::Ephemeral,
+			)
+			.expect("memo store should remain available")
+			.expect("successful parent should have a memo");
+
+		assert_eq!(
+			&*memo.dependencies,
+			&[
+				ResolutionDependency::Entity(EntityObservation {
+					schema: Source::SCHEMA_ID,
+					entity: child_entity,
+					content: child_content,
+				}),
+				ResolutionDependency::Invocation {
+					invocation: child_invocation,
+					output: Entity::<Source>::new(child_entity).value_id(),
+				},
+			],
+		);
 	}
 }

@@ -2654,9 +2654,49 @@ Review gate:
   invocation; and
 - verify that the compiler crate remains language-neutral.
 
+#### Stage 6.3: completed in-memory resolution memos
+
+Add the first reusable DAG layer while the compiler still has one immutable, non-revisioned state:
+
+- retain one completed in-memory memo by exact `InvocationId`;
+- store the exact `QueryId`, registered `ResolverImplementation`, resolved output identity,
+  type-erased cloneable output value, produced artifact observations, and canonical direct
+  dependencies;
+- record every observed artifact dependency as `(SchemaId, EntityId, ContentId)`;
+- record a nested invocation's resolved `ValueId` so inline scalar values and composite
+  cardinality remain observable without making its memo an artifact dependency;
+- retain the producer `InvocationId` on each authoritative entity binding for later recursive
+  validation;
+- deduplicate direct dependencies independently of observation order;
+- reuse a completed memo without rerunning its resolver; and
+- publish a memo only after its resolver output has materialized and its complete artifact shape
+  has committed successfully.
+
+This slice captures the information later validation needs but does not validate it yet. The
+compiler registries and authoritative artifact state are immutable for the lifetime of this
+single-revision shell, so an exact completed memo is immediately reusable. Resolver failures and
+engine failures do not create memos, and a later call retries them.
+
+Concurrent misses for the same invocation are not coalesced in this slice. Runtime-neutral
+in-flight sharing needs explicit waiter wake-up, owner cancellation, and failure-removal semantics,
+so it remains part of the later scheduling work rather than being implicit in the completed-memo
+store. Revision snapshots, invalidation, recursive validation, output cutoff, persistence, and
+memo eviction also remain deferred.
+
+Review gate:
+
+- prove that an exact successful invocation runs once while a different input identity runs
+  independently;
+- prove that nested parent and child invocations are both reused;
+- inspect canonical parent dependencies containing the nested result identity and exact artifact
+  content observation;
+- prove that duplicate observations of one artifact are stored once;
+- prove that failed invocations retry and leave no completed memo; and
+- keep resolution memos and dependency records internal to the compiler engine.
+
 Later Stage 6 slices must test:
 
-- dependency discovery and recursive validation;
+- recursive dependency validation across revisions;
 - caller-supplied root input identity and cardinality;
 - revisioned service-state updates published atomically with typed dependency-key invalidation;
 - concurrent snapshot reads and serialized mutation publication;

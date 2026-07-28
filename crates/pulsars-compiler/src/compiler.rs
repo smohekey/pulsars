@@ -304,7 +304,7 @@ pub(crate) struct CompilerInner {
 }
 
 pub(crate) struct ResolverEntry {
-	implementation: ResolverImplementation,
+	pub(crate) implementation: ResolverImplementation,
 	pub(crate) resolver: Arc<dyn ErasedResolver>,
 }
 
