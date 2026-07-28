@@ -1921,6 +1921,23 @@ dependents remains meaningful because a durable memo may still contain the earli
 Service-specific extensions perform fallible domain work such as path canonicalization before
 calling this primitive. `ServiceUpdate::invalidate` delegates to the same staged operation.
 
+Dependency generations are opaque values with the semantic components:
+
+```text
+DependencyGeneration {
+    external-observation epoch,
+    compiler revision,
+}
+```
+
+A fresh compiler run uses a new epoch by default, because mutable external state may have changed
+while no watcher was active. A durable memo which directly observed an earlier service or
+filesystem generation therefore fails validation and reruns its leaf resolver. If that resolver
+reproduces the same artifact `ContentId`, persisted downstream memos remain green and can still be
+reused. A service may preserve an epoch only when it can prove observation continuity. Watcher
+overflow or any other loss of continuity conservatively rotates the affected observation domain's
+epoch.
+
 Service construction is initially order-independent. A service constructor cannot inspect another
 service or invoke queries and mutations while `build` is assembling the registry; it may only
 retain its `WeakCompiler` for use after construction completes. Registration order therefore has no
