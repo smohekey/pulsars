@@ -1696,6 +1696,11 @@ existing resolution memos. Changing that identity policy requires building a new
 
 The registry's typed lookup may use Rust `TypeId` internally because service attachment is
 process-local configuration rather than durable artifact, query, or implementation identity.
+Each constructed service is stored as an `Arc<S>`, and typed lookup returns a cloned `Arc<S>`
+rather than a borrow tied to the compiler. Resolver futures, mutation extensions, and
+application-owned resources such as watchers may therefore retain a service across `.await`
+without introducing registry lifetimes. The reverse link remains `WeakCompiler`, so the
+compiler-owned service cannot create a strong ownership cycle.
 
 Service construction is initially order-independent. A service constructor cannot inspect another
 service or invoke queries and mutations while `build` is assembling the registry; it may only
