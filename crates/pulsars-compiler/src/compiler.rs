@@ -1,4 +1,4 @@
-use std::any::{type_name, Any, TypeId};
+use std::any::{type_name, TypeId};
 use std::collections::HashMap;
 use std::error::Error;
 use std::marker::PhantomData;
@@ -8,11 +8,11 @@ use std::sync::{Arc, OnceLock, Weak};
 use thiserror::Error;
 
 use crate::{
+	execution::{ErasedResolver, ErasedValue, ExecutionState, TypedResolver},
 	ImplementationId, InputValue, OutputValue, Query, QueryId, QueryShape, Resolver, Service,
 };
 
 type BoxError = Box<dyn Error + Send + Sync + 'static>;
-type ErasedValue = dyn Any + Send + Sync + 'static;
 
 /// Durable resolver implementation declaration.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -102,19 +102,18 @@ impl CompilerBuilder {
 	}
 
 	/// Registers one ordinary async function as the resolver for its inferred shape.
-	pub fn resolver<I, O, E, R>(&mut self, resolver: R) -> ResolverRegistration<'_, I, O>
+	pub fn resolver<I, O, R>(&mut self, resolver: R) -> ResolverRegistration<'_, I, O>
 	where
 		I: InputValue,
 		O: OutputValue,
-		E: Error + Send + Sync + 'static,
-		R: Resolver<Query<I, O>, Error = E>,
+		R: Resolver<Query<I, O>>,
 	{
 		let definitions = &mut self.state_mut().resolvers;
 		definitions.push(ResolverDefinition {
 			query_id: Query::<I, O>::QUERY_ID,
 			resolver_name: type_name::<R>(),
 			implementation: ResolverImplementation::Ephemeral,
-			resolver: Arc::new(resolver),
+			resolver: Arc::new(TypedResolver::<R, Query<I, O>>::new(resolver)),
 		});
 		ResolverRegistration {
 			definition: definitions.last_mut().expect("resolver was just appended"),
@@ -135,7 +134,7 @@ impl CompilerBuilder {
 					definition.query_id,
 					ResolverEntry {
 						implementation: definition.implementation,
-						_resolver: definition.resolver,
+						resolver: definition.resolver,
 					},
 				)
 			})
@@ -146,6 +145,7 @@ impl CompilerBuilder {
 			services: OnceLock::new(),
 			service_states: OnceLock::new(),
 			resolvers,
+			execution: ExecutionState::default(),
 		});
 		let weak = WeakCompiler {
 			inner: Arc::downgrade(&inner),
@@ -213,7 +213,7 @@ impl<I: InputValue, O: OutputValue> ResolverRegistration<'_, I, O> {
 /// Immutable, shareable compiler configuration shell.
 #[derive(Clone)]
 pub struct Compiler {
-	inner: Arc<CompilerInner>,
+	pub(crate) inner: Arc<CompilerInner>,
 }
 
 impl Compiler {
@@ -295,16 +295,17 @@ impl WeakCompiler {
 	}
 }
 
-struct CompilerInner {
+pub(crate) struct CompilerInner {
 	ready: AtomicBool,
 	services: OnceLock<HashMap<TypeId, Arc<ErasedValue>>>,
 	service_states: OnceLock<HashMap<TypeId, Arc<ErasedValue>>>,
-	resolvers: HashMap<QueryId, ResolverEntry>,
+	pub(crate) resolvers: HashMap<QueryId, ResolverEntry>,
+	pub(crate) execution: ExecutionState,
 }
 
-struct ResolverEntry {
+pub(crate) struct ResolverEntry {
 	implementation: ResolverImplementation,
-	_resolver: Arc<ErasedValue>,
+	pub(crate) resolver: Arc<dyn ErasedResolver>,
 }
 
 #[derive(Default)]
@@ -345,7 +346,7 @@ struct ResolverDefinition {
 	query_id: QueryId,
 	resolver_name: &'static str,
 	implementation: ResolverImplementation,
-	resolver: Arc<ErasedValue>,
+	resolver: Arc<dyn ErasedResolver>,
 }
 
 trait ErasedServiceFactory {
@@ -392,8 +393,9 @@ mod tests {
 
 	use super::{BuildError, Compiler, ResolverImplementation};
 	use crate::{
-		Artifact, ContentId, Entity, EntityId, Input, InputValue, Many, Output, OutputValue, Query,
-		SchemaId, Service, Set, ShapeId, ValueId, ValueIdentity, WeakCompiler,
+		Artifact, ContentId, Entity, EntityId, Input, InputValue, Many, Output, OutputMaterializer,
+		OutputValue, Query, ResolveError, SchemaId, Service, Set, ShapeId, ValueId, ValueIdentity,
+		WeakCompiler,
 	};
 
 	#[derive(Clone)]
@@ -421,6 +423,13 @@ mod tests {
 	impl OutputValue for Source {
 		const SHAPE_ID: ShapeId = ShapeId::artifact(Self::SCHEMA_ID);
 		type Resolved = Entity<Self>;
+
+		fn materialize(
+			self,
+			materializer: &mut OutputMaterializer<'_>,
+		) -> Result<Self::Resolved, ResolveError> {
+			materializer.artifact(self)
+		}
 	}
 
 	#[derive(Clone)]
@@ -448,6 +457,13 @@ mod tests {
 	impl OutputValue for Ast {
 		const SHAPE_ID: ShapeId = ShapeId::artifact(Self::SCHEMA_ID);
 		type Resolved = Entity<Self>;
+
+		fn materialize(
+			self,
+			materializer: &mut OutputMaterializer<'_>,
+		) -> Result<Self::Resolved, ResolveError> {
+			materializer.artifact(self)
+		}
 	}
 
 	async fn parse(_: Input<Source>) -> Result<Output<Ast>, Infallible> {

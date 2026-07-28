@@ -1113,7 +1113,11 @@ trait OutputValue: ValueIdentity + Clone + Send + Sync + 'static {
 
     type Resolved: ValueIdentity + Clone + Send + Sync + 'static;
 
-    // Engine-materialization hooks are omitted here.
+    #[doc(hidden)]
+    fn materialize(
+        self,
+        materializer: &mut OutputMaterializer<'_>,
+    ) -> Result<Self::Resolved, ResolveError>;
 }
 
 struct Output<O: OutputValue> {
@@ -1136,12 +1140,26 @@ impl OutputValue for Ast {
     const SHAPE_ID: ShapeId = ShapeId::artifact(Self::SCHEMA_ID);
 
     type Resolved = Entity<Self>;
+
+    fn materialize(
+        self,
+        materializer: &mut OutputMaterializer<'_>,
+    ) -> Result<Self::Resolved, ResolveError> {
+        materializer.artifact(self)
+    }
 }
 
 impl OutputValue for bool {
     const SHAPE_ID: ShapeId = ShapeId::BOOL;
 
     type Resolved = bool;
+
+    fn materialize(
+        self,
+        _: &mut OutputMaterializer<'_>,
+    ) -> Result<Self::Resolved, ResolveError> {
+        Ok(self)
+    }
 }
 
 impl OutputValue for u32 {
@@ -1452,10 +1470,14 @@ does not repeat them as associated types. It contributes only its concrete opera
 trait Resolver<Q: QueryShape> {
     type Error: std::error::Error + Send + Sync + 'static;
 
-    async fn resolve(
+    type Future: std::future::Future<
+        Output = Result<Output<Q::Output>, Self::Error>,
+    > + Send + 'static;
+
+    fn resolve(
         &self,
         input: Input<Q::Input>,
-    ) -> Result<Output<Q::Output>, Self::Error>;
+    ) -> Self::Future;
 }
 ```
 
@@ -1463,23 +1485,30 @@ Ordinary async functions with the accepted fallible shape implement `Resolver` t
 adapter:
 
 ```rust
-impl<F, I, O, E> Resolver<Query<I, O>> for F
+impl<F, Fut, I, O, E> Resolver<Query<I, O>> for F
 where
     I: InputValue,
     O: OutputValue,
     E: std::error::Error + Send + Sync + 'static,
-    F: AsyncFn(Input<I>) -> Result<Output<O>, E>,
+    F: Fn(Input<I>) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<
+        Output = Result<Output<O>, E>,
+    > + Send + 'static,
 {
     type Error = E;
+    type Future = Fut;
 
-    async fn resolve(
-        &self,
-        input: Input<I>,
-    ) -> Result<Output<O>, Self::Error> {
-        self(input).await
+    fn resolve(&self, input: Input<I>) -> Self::Future {
+        self(input)
     }
 }
 ```
+
+The explicit future type preserves the ordinary `async fn` authoring form while allowing the
+registry to require thread-migratable resolver futures on stable Rust. Stable `AsyncFn` bounds
+cannot yet name their call-future associated type to add the required `Send` bound. Resolver
+closures which retain state clone owned state into their returned async block; lending async
+closures are not part of the initial registration contract.
 
 The query parameter gives the resolver its semantic routing key and also satisfies Rust's coherence
 rules by constraining `I`, `O`, and the function result's `E`. It is inferred at registration
@@ -2580,26 +2609,66 @@ Test:
 
 - typed service and resolver registration, duplicate rejection, service construction failure, and
   immutable post-build registries;
-- separation of stable `EntityId` from immutable `ContentId`;
+- separation of stable `EntityId` from immutable `ContentId`.
+
+#### Stage 6.2: non-incremental read and invocation kernel
+
+Implement the smallest executable query graph before introducing revisions:
+
+- `InvocationId` derived from the exact `QueryId` and complete resolved input identity;
+- type-erased dispatch which preserves concrete resolver errors through `ResolveError`;
+- `Compiler::read`, root `Compiler::invoke`, and ambient `invoke` and `load`;
+- an ambient context installed around each future poll rather than held in a thread local across
+  suspension;
+- structured read-scope closure which prevents an escaped invocation from retaining compiler
+  scope state;
+- recursive output materialization for fixed, optional, tuple, `Many`, and `Set` paths;
+- deterministic artifact `EntityId` assignment from invocation identity and structural output
+  path;
+- atomic publication of a complete output shape into an authoritative in-memory artifact store;
+  and
+- allocation sharing for equal `(SchemaId, ContentId)` values across distinct entity identities.
+
+`OutputValue::materialize` is a hidden derive-facing hook. Framework scalar and composite
+implementations supply it directly; generated and handwritten artifact implementations delegate
+their leaf to `OutputMaterializer::artifact`. Resolver authors continue to construct only
+`Output<O>`.
+
+This slice deliberately reruns every invocation. It contains no dependency recording, resolution
+memo, output cutoff, revision publication, invalidation, mutation, persistence adapter, hydration
+cache, or concurrent scheduling policy. Repeated resolution of the same invocation reuses its
+deterministic entity identities, while the in-memory store supplies only the current authoritative
+binding until revision snapshots are introduced.
+
+Review gate:
+
+- invoke an ordinary registered async function through its exact input/output shape;
+- compose nested queries through the ambient free function;
+- load typed immutable artifact values explicitly;
+- preserve downcasting of resolver failures and structured engine failures;
+- verify fixed, optional, positional-`Many`, and value-keyed-`Set` entity paths;
+- share equal content without conflating distinct entity identities;
+- reject missing resolvers, unknown entities, cycles, ambient calls outside a read scope, and work
+  which escapes a closed read scope;
+- suspend a resolver on one thread and resume it on another while retaining nested ambient
+  invocation; and
+- verify that the compiler crate remains language-neutral.
+
+Later Stage 6 slices must test:
+
 - dependency discovery and recursive validation;
-- explicit nested-query composition;
-- ambient invocation across suspension and thread migration inside a structured read callback;
-- rejection of ambient work which escapes its read scope;
 - caller-supplied root input identity and cardinality;
 - revisioned service-state updates published atomically with typed dependency-key invalidation;
 - concurrent snapshot reads and serialized mutation publication;
 - external-observation epoch changes across restart and watcher-continuity loss;
 - invalidated leaf resolvers which return equal and changed content;
 - old and new read callbacks observing their pinned entity and service-state revisions;
-- equal content shared across distinct entity identities;
-- fixed, optional, positional-`Many`, and value-keyed-`Set` output entity identities;
 - semantic output cutoff;
 - diagnostics-only changes;
 - implementation-version changes;
 - in-memory memo eviction, validated durable memo reload, and non-persistable re-resolution;
 - authoritative content retention plus weak-interner and hydration-LRU behavior;
 - missing and corrupt cached memos and artifacts;
-- resolution cycles; and
 - deterministic behavior across fresh engine instances.
 
 Review gate:

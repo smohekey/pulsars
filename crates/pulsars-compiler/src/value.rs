@@ -4,7 +4,7 @@ use std::marker::PhantomData;
 use std::ops::Deref;
 use std::sync::Arc;
 
-use crate::{ContentId, EntityId, SchemaId, ShapeId, ValueId};
+use crate::{ContentId, EntityId, OutputMaterializer, ResolveError, SchemaId, ShapeId, ValueId};
 
 /// Stable incremental identity shared by values, entities, and composites.
 pub trait ValueIdentity {
@@ -125,6 +125,13 @@ pub trait OutputValue: ValueIdentity + Clone + Send + Sync + 'static {
 
 	/// Representation returned after engine materialization.
 	type Resolved: ValueIdentity + Clone + Send + Sync + 'static;
+
+	/// Recursively materializes this raw output into its resolved representation.
+	#[doc(hidden)]
+	fn materialize(
+		self,
+		materializer: &mut OutputMaterializer<'_>,
+	) -> Result<Self::Resolved, ResolveError>;
 }
 
 /// Ordered, multiplicity-preserving collection shape.
@@ -204,6 +211,18 @@ impl<T: InputValue> InputValue for Many<T> {
 impl<T: OutputValue> OutputValue for Many<T> {
 	const SHAPE_ID: ShapeId = ShapeId::composite("many", &[T::SHAPE_ID]);
 	type Resolved = Many<T::Resolved>;
+
+	fn materialize(
+		self,
+		materializer: &mut OutputMaterializer<'_>,
+	) -> Result<Self::Resolved, ResolveError> {
+		let mut resolved = Vec::with_capacity(self.len());
+		for (index, value) in self.iter().cloned().enumerate() {
+			let mut child = materializer.position(index);
+			resolved.push(value.materialize(&mut child)?);
+		}
+		Ok(Many::new(resolved))
+	}
 }
 
 /// Canonically ordered, identity-deduplicated collection shape.
@@ -296,6 +315,19 @@ impl<T: InputValue> InputValue for Set<T> {
 impl<T: OutputValue> OutputValue for Set<T> {
 	const SHAPE_ID: ShapeId = ShapeId::composite("set", &[T::SHAPE_ID]);
 	type Resolved = Set<T::Resolved>;
+
+	fn materialize(
+		self,
+		materializer: &mut OutputMaterializer<'_>,
+	) -> Result<Self::Resolved, ResolveError> {
+		let mut resolved = Vec::with_capacity(self.len());
+		for value in self.iter().cloned() {
+			let identity = value.value_id();
+			let mut child = materializer.member(identity);
+			resolved.push(value.materialize(&mut child)?);
+		}
+		Ok(Set::new(resolved))
+	}
 }
 
 impl<T: ValueIdentity> ValueIdentity for Option<T> {
@@ -317,6 +349,19 @@ impl<T: InputValue> InputValue for Option<T> {
 impl<T: OutputValue> OutputValue for Option<T> {
 	const SHAPE_ID: ShapeId = ShapeId::composite("option", &[T::SHAPE_ID]);
 	type Resolved = Option<T::Resolved>;
+
+	fn materialize(
+		self,
+		materializer: &mut OutputMaterializer<'_>,
+	) -> Result<Self::Resolved, ResolveError> {
+		match self {
+			Some(value) => {
+				let mut child = materializer.optional();
+				value.materialize(&mut child).map(Some)
+			}
+			None => Ok(None),
+		}
+	}
 }
 
 impl<T: ValueIdentity> ValueIdentity for Arc<T> {
@@ -342,6 +387,10 @@ macro_rules! scalar_value {
 		impl OutputValue for $type {
 			const SHAPE_ID: ShapeId = ShapeId::named($shape);
 			type Resolved = Self;
+
+			fn materialize(self, _: &mut OutputMaterializer<'_>) -> Result<Self::Resolved, ResolveError> {
+				Ok(self)
+			}
 		}
 	};
 }
@@ -394,6 +443,10 @@ impl InputValue for String {
 impl OutputValue for String {
 	const SHAPE_ID: ShapeId = ShapeId::named("pulsars/compiler/shape/string/v1");
 	type Resolved = Self;
+
+	fn materialize(self, _: &mut OutputMaterializer<'_>) -> Result<Self::Resolved, ResolveError> {
+		Ok(self)
+	}
 }
 
 impl ValueIdentity for Arc<str> {
@@ -410,6 +463,10 @@ impl InputValue for Arc<str> {
 impl OutputValue for Arc<str> {
 	const SHAPE_ID: ShapeId = ShapeId::named("pulsars/compiler/shape/string/v1");
 	type Resolved = Self;
+
+	fn materialize(self, _: &mut OutputMaterializer<'_>) -> Result<Self::Resolved, ResolveError> {
+		Ok(self)
+	}
 }
 
 impl ValueIdentity for Arc<[u8]> {
@@ -426,6 +483,10 @@ impl InputValue for Arc<[u8]> {
 impl OutputValue for Arc<[u8]> {
 	const SHAPE_ID: ShapeId = ShapeId::named("pulsars/compiler/shape/bytes/v1");
 	type Resolved = Self;
+
+	fn materialize(self, _: &mut OutputMaterializer<'_>) -> Result<Self::Resolved, ResolveError> {
+		Ok(self)
+	}
 }
 
 macro_rules! tuple_value {
@@ -453,6 +514,16 @@ macro_rules! tuple_value {
 				&[$($type::SHAPE_ID),+],
 			);
 			type Resolved = ($($type::Resolved,)+);
+
+			fn materialize(
+				self,
+				materializer: &mut OutputMaterializer<'_>,
+			) -> Result<Self::Resolved, ResolveError> {
+				Ok(($({
+					let mut child = materializer.field($index);
+					self.$index.materialize(&mut child)?
+				},)+))
+			}
 		}
 	};
 }

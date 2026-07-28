@@ -1,11 +1,17 @@
 use std::error::Error;
+use std::future::Future;
 use std::marker::PhantomData;
-use std::ops::AsyncFn;
 
 use crate::{InputValue, OutputValue, QueryId};
 
+mod sealed {
+	pub trait QueryShape {}
+}
+
 /// Static description of one exact invocable query shape.
-pub trait QueryShape: Send + Sync + 'static {
+///
+/// The initial framework seals this contract to [`Query`].
+pub trait QueryShape: sealed::QueryShape + Send + Sync + 'static {
 	/// Durable routing identity derived from input and output shapes.
 	const QUERY_ID: QueryId;
 
@@ -18,6 +24,8 @@ pub trait QueryShape: Send + Sync + 'static {
 
 /// Exact query descriptor keyed by both input and output shape.
 pub struct Query<I: InputValue, O: OutputValue>(PhantomData<fn(I) -> O>);
+
+impl<I: InputValue, O: OutputValue> sealed::QueryShape for Query<I, O> {}
 
 impl<I: InputValue, O: OutputValue> QueryShape for Query<I, O> {
 	const QUERY_ID: QueryId = QueryId::of(I::SHAPE_ID, O::SHAPE_ID);
@@ -76,25 +84,29 @@ impl<O: OutputValue> Output<O> {
 }
 
 /// Fallible implementation of one exact query shape.
-#[allow(async_fn_in_trait)]
 pub trait Resolver<Q: QueryShape>: Send + Sync + 'static {
 	/// Concrete error produced by this resolver implementation.
 	type Error: Error + Send + Sync + 'static;
 
+	/// Sendable future returned by this resolver.
+	type Future: Future<Output = Result<Output<Q::Output>, Self::Error>> + Send + 'static;
+
 	/// Resolves one invocation.
-	async fn resolve(&self, input: Input<Q::Input>) -> Result<Output<Q::Output>, Self::Error>;
+	fn resolve(&self, input: Input<Q::Input>) -> Self::Future;
 }
 
-impl<F, I, O, E> Resolver<Query<I, O>> for F
+impl<F, Fut, I, O, E> Resolver<Query<I, O>> for F
 where
 	I: InputValue,
 	O: OutputValue,
 	E: Error + Send + Sync + 'static,
-	F: AsyncFn(Input<I>) -> Result<Output<O>, E> + Send + Sync + 'static,
+	F: Fn(Input<I>) -> Fut + Send + Sync + 'static,
+	Fut: Future<Output = Result<Output<O>, E>> + Send + 'static,
 {
 	type Error = E;
+	type Future = Fut;
 
-	async fn resolve(&self, input: Input<I>) -> Result<Output<O>, Self::Error> {
-		self(input).await
+	fn resolve(&self, input: Input<I>) -> Self::Future {
+		self(input)
 	}
 }

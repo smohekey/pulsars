@@ -1,11 +1,12 @@
 //! Language-neutral incremental compiler infrastructure.
 //!
-//! This first implementation slice defines stable value and query shapes, typed
-//! resolvers and services, and the immutable compiler shell assembled by
-//! [`CompilerBuilder`]. Query execution, revision publication, mutation, and
+//! The current implementation defines stable value and query shapes, typed
+//! resolvers and services, immutable compiler construction, and structured
+//! in-memory query invocation. Revision publication, mutation, memoization, and
 //! persistence are introduced by later slices.
 
 mod compiler;
+mod execution;
 mod identity;
 mod query;
 mod service;
@@ -16,7 +17,10 @@ pub use self::{
 		BuildError, Compiler, CompilerBuilder, ResolverImplementation, ResolverRegistration,
 		WeakCompiler,
 	},
-	identity::{ContentId, EntityId, ImplementationId, QueryId, SchemaId, ShapeId, ValueId},
+	execution::{invoke, load, EngineError, OutputMaterializer, ResolveError},
+	identity::{
+		ContentId, EntityId, ImplementationId, InvocationId, QueryId, SchemaId, ShapeId, ValueId,
+	},
 	query::{Input, Output, Query, QueryShape, Resolver},
 	service::Service,
 	value::{

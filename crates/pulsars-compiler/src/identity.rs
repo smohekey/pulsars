@@ -51,6 +51,10 @@ identity_type!(
 	QueryId
 );
 identity_type!(
+	/// Stable identity of one concrete query invocation.
+	InvocationId
+);
+identity_type!(
 	/// Stable identity of one resolver implementation declaration.
 	ImplementationId
 );
@@ -122,6 +126,17 @@ impl QueryId {
 	}
 }
 
+impl InvocationId {
+	/// Constructs an invocation identity from its query and complete resolved input.
+	#[must_use]
+	pub fn of(query: QueryId, input: ValueId) -> Self {
+		Self(hash_parts(
+			b"pulsars/compiler/invocation/v1",
+			[query.as_bytes().as_slice(), input.as_bytes().as_slice()],
+		))
+	}
+}
+
 impl ImplementationId {
 	/// Constructs a durable identity from a query and numeric implementation version.
 	#[must_use]
@@ -139,6 +154,15 @@ impl ImplementationId {
 		Self(hash_parts(
 			b"pulsars/compiler/implementation/fingerprint/v1",
 			[query.as_bytes().as_slice(), fingerprint.as_slice()],
+		))
+	}
+}
+
+impl EntityId {
+	pub(crate) fn output(invocation: InvocationId, path: &[u8]) -> Self {
+		Self(hash_parts(
+			b"pulsars/compiler/output-entity/v1",
+			[invocation.as_bytes().as_slice(), path],
 		))
 	}
 }
