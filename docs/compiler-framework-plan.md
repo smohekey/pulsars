@@ -2039,6 +2039,13 @@ durable state, but its user callback is synchronous and returns `Result`. A stag
 transaction therefore cannot be retained across an arbitrary user-controlled await. The callback's
 successful return is the single publish boundary; failure discards the staged delta.
 
+Mutation transactions are serialized per compiler. A call acquires the writer permit before
+selecting its base, so its synchronous callback always stages changes against the latest published
+revision. The permit remains held through any asynchronous durable publication; another mutation
+waits, while read scopes continue against their independently pinned revisions. Callback failure
+discards the staged delta, and the compiler never replays a user callback automatically. This
+prevents lost updates without introducing callback retry or revision-merge semantics.
+
 Each compiler chooses one structured diagnostic type `D`; the compiler core does not define a
 message-and-span diagnostic model. A resolver may return a recovered semantic artifact and one or
 more diagnostic entities. Engine or resolver failures which prevent producing the required
