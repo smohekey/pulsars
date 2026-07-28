@@ -3197,6 +3197,42 @@ Review gate:
 - retain compare-and-swap for races after preflight; and
 - preserve the synchronous `FnOnce` callback contract.
 
+#### Stage 7.6: explicit read-side refresh
+
+Ordinary `Compiler::read`, root `Compiler::invoke`, and ambient resolver operations use the
+compiler's already installed local revision and perform no publication-slot read. Durable
+freshness is requested explicitly:
+
+```rust
+let outcome = compiler.refresh().await?;
+```
+
+`refresh` acquires the same local writer permit as mutation, reads the scoped storage attachment's
+current revision, and returns `Unchanged` without loading records when it matches the local
+revision. When it differs, `refresh` loads and validates the complete semantic revision before
+atomically installing it and returning an `Updated` outcome containing the previous and current
+revision identities.
+
+Existing read scopes retain their pinned `Arc<Revision>` and are unaffected. Reads begun after a
+successful update pin the installed revision. A failed load or validation leaves the prior local
+revision current and returns a storage-refresh error. Refresh performs no query resolution,
+mutation callback, merge, or durable publication.
+
+This makes freshness an application policy rather than hidden I/O on every query. An application
+may refresh before a build, from a polling loop, or after an adapter-specific backend notification.
+Mutation still performs Stage 7.5's mandatory preflight because write correctness cannot rely on
+the application having refreshed recently.
+
+Review gate:
+
+- keep ordinary reads and invocations free of publication-slot I/O;
+- serialize refresh with local mutation;
+- avoid record loading when the revision identity is unchanged;
+- install only a completely loaded and validated revision;
+- preserve already-pinned snapshots;
+- leave the current revision untouched on refresh failure; and
+- let applications choose their durable freshness policy.
+
 Review gate:
 
 - accept its reachability, publication, corruption, and concurrent-update semantics independently
