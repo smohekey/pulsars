@@ -1476,6 +1476,13 @@ registry and the resolver registry before returning a fully usable `Compiler`. T
 compiler exposes runtime operations such as `invoke` and `mutate`, but no configuration methods;
 there is no partially configured compiler phase after `build`.
 
+`build` rejects duplicate registrations rather than applying order-dependent replacement. At most
+one service registration may exist for each concrete service type, and at most one resolver may
+exist for each exact `Query<I, O>` shape. A service's configuration belongs to its single
+registration; selecting different resolver behavior requires a different query shape. Duplicate
+type names may appear in diagnostics, while typed service identity and the shape-derived `QueryId`
+remain the actual routing keys.
+
 Both forms produce an internal `ImplementationId`. A numeric version is domain-separated by the
 query identity:
 
