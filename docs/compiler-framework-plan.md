@@ -1906,6 +1906,22 @@ After a failed invocation completes, the engine removes that in-flight entry rat
 the failure as a memo. A later invocation therefore retries transient resolver, storage, and
 environment failures. Language diagnostics are successful outputs and are unaffected by this rule.
 
+Completed resolution memos are derived cache state rather than authoritative compiler state. A
+memo may be evicted whenever no in-flight or pinned evaluation is using it; a later pull remains
+correct by rerunning the resolver. Eviction does not remove stable entity identities, live
+revision bindings, immutable artifact content required by live revisions, or external invalidation
+generations.
+
+When a durable backend contains a memo for the exact `InvocationId` and `ImplementationId`, a pull
+may reload it instead of rerunning the resolver. The engine validates the memo's input identity,
+observed entity/content dependencies, nested scalar-invocation dependencies, external dependency
+generations, and output identities against the pinned revision. If those observations remain
+green and the output content is available, the engine hydrates and reuses the outputs. A missing
+memo or missing cached output is a cache miss and permits re-resolution; malformed or
+identity-inconsistent durable data is corruption. Cross-process reuse is available only when every
+required output and dependency representation is persistable. An evicted non-persistable scalar
+result must be produced again.
+
 A parent resolution records each returned artifact entity together with the `ContentId` it
 observed, not the child resolution memo object. The stable entity record knows its producer. If the
 child entity is invalidated and its producer reruns to the same content, output cutoff therefore
@@ -2392,7 +2408,7 @@ The following should not be inferred from the prototype or silently settled duri
 - whether any future named action belongs in structural lowering rather than a language-specific
   semantic query;
 - explicit provenance override API for named actions and HIR transformations;
-- content-allocation and resolution-memo ownership and eviction policy;
+- content-allocation ownership and the default bounded in-memory memo retention policy;
 - whether the plan needs a stable serialized format or only deterministic inspection/codegen;
 - concurrency and SCC scheduling;
 - durable cache format and compaction; and
