@@ -366,6 +366,80 @@ mod tests {
 		})
 	}
 
+	fn pipeline(leaf_runs: Arc<AtomicUsize>, parent_runs: Arc<AtomicUsize>) -> Compiler {
+		let leaf = move |input: Input<u64>| {
+			let leaf_runs = leaf_runs.clone();
+			async move {
+				leaf_runs.fetch_add(1, Ordering::SeqCst);
+				let key = DocumentKey(input.into_inner());
+				let text = observe::<Editor, _, _, _>(key, |_, state| state.0.clone())?;
+				Ok::<_, ServiceAccessError>(Output::new(Source(text)))
+			}
+		};
+		let parent = move |input: Input<u32>| {
+			let parent_runs = parent_runs.clone();
+			async move {
+				parent_runs.fetch_add(1, Ordering::SeqCst);
+				let source = crate::invoke::<Query<u64, Source>>(u64::from(input.into_inner())).await?;
+				let source = load(source).await?;
+				Ok::<_, ResolveError>(Output::new(source.0.to_string()))
+			}
+		};
+		let mut builder = Compiler::builder();
+		builder.service::<Editor>(None);
+		builder.resolver(leaf);
+		builder.resolver(parent);
+		builder.build().expect("pipeline compiler should build")
+	}
+
+	#[derive(Debug, thiserror::Error)]
+	enum ConditionalFailure {
+		#[error("leaf is unavailable in the current service state")]
+		LeafUnavailable,
+
+		#[error(transparent)]
+		Resolve(#[from] ResolveError),
+
+		#[error(transparent)]
+		Service(#[from] ServiceAccessError),
+	}
+
+	fn conditional_pipeline(leaf_runs: Arc<AtomicUsize>, parent_runs: Arc<AtomicUsize>) -> Compiler {
+		let leaf = move |input: Input<u64>| {
+			let leaf_runs = leaf_runs.clone();
+			async move {
+				leaf_runs.fetch_add(1, Ordering::SeqCst);
+				let key = DocumentKey(input.into_inner());
+				let text = observe::<Editor, _, _, _>(key, |_, state| state.0.clone())?;
+				if text.as_ref() == "skip" {
+					return Err(ConditionalFailure::LeafUnavailable);
+				}
+				Ok(Output::new(Source(text)))
+			}
+		};
+		let parent = move |input: Input<u32>| {
+			let parent_runs = parent_runs.clone();
+			async move {
+				parent_runs.fetch_add(1, Ordering::SeqCst);
+				let key = DocumentKey(u64::from(input.into_inner()));
+				let mode = observe::<Editor, _, _, _>(key.clone(), |_, state| state.0.clone())?;
+				if mode.as_ref() == "skip" {
+					return Ok::<_, ConditionalFailure>(Output::new(String::from("skipped")));
+				}
+				let source = crate::invoke::<Query<u64, Source>>(key.0).await?;
+				let source = load(source).await?;
+				Ok(Output::new(source.0.to_string()))
+			}
+		};
+		let mut builder = Compiler::builder();
+		builder.service::<Editor>(None);
+		builder.resolver(leaf);
+		builder.resolver(parent);
+		builder
+			.build()
+			.expect("conditional pipeline compiler should build")
+	}
+
 	#[test]
 	fn no_op_mutation_preserves_revision_identity() {
 		let compiler = compiler(Arc::new(AtomicUsize::new(0)));
@@ -473,6 +547,138 @@ mod tests {
 			.expect("new revision source should load");
 		assert_eq!(current_entity, first_entity);
 		assert_eq!(current.0.as_ref(), "after");
+		assert_eq!(runs.load(Ordering::SeqCst), 2);
+	}
+
+	#[test]
+	fn unrelated_invalidation_promotes_memo_and_entity_binding_without_rerunning() {
+		let runs = Arc::new(AtomicUsize::new(0));
+		let compiler = compiler(runs.clone());
+		let initial =
+			block_on(compiler.invoke::<Query<u64, Source>>(1)).expect("initial source should resolve");
+
+		block_on(compiler.mutate(|mutation| {
+			mutation.invalidate::<Editor, _>(DocumentKey(2));
+			Ok::<_, Infallible>(())
+		}))
+		.expect("unrelated invalidation should publish");
+
+		let promoted =
+			block_on(compiler.invoke::<Query<u64, Source>>(1)).expect("unchanged source should promote");
+		let loaded = block_on(compiler.read(async || load(promoted).await))
+			.expect("promoted entity binding should be loadable");
+
+		assert_eq!(promoted, initial);
+		assert_eq!(loaded.0.as_ref(), "before");
+		assert_eq!(runs.load(Ordering::SeqCst), 1);
+	}
+
+	#[test]
+	fn work_completed_late_by_a_pinned_predecessor_becomes_a_candidate() {
+		let runs = Arc::new(AtomicUsize::new(0));
+		let compiler = compiler(runs.clone());
+
+		let predecessor = block_on(compiler.read(async || {
+			compiler
+				.mutate(|mutation| {
+					mutation.invalidate::<Editor, _>(DocumentKey(2));
+					Ok::<_, Infallible>(())
+				})
+				.await
+				.expect("unrelated invalidation should publish");
+			crate::invoke::<Query<u64, Source>>(1)
+				.await
+				.expect("pinned predecessor should finish its source")
+		}));
+		let promoted = block_on(compiler.invoke::<Query<u64, Source>>(1))
+			.expect("late predecessor result should validate in the successor");
+
+		assert_eq!(promoted, predecessor);
+		assert_eq!(runs.load(Ordering::SeqCst), 1);
+	}
+
+	#[test]
+	fn equal_leaf_output_cuts_off_parent_reexecution() {
+		let leaf_runs = Arc::new(AtomicUsize::new(0));
+		let parent_runs = Arc::new(AtomicUsize::new(0));
+		let compiler = pipeline(leaf_runs.clone(), parent_runs.clone());
+
+		let first =
+			block_on(compiler.invoke::<Query<u32, String>>(1)).expect("initial pipeline should resolve");
+		block_on(compiler.mutate(|mutation| {
+			set_text(mutation, "before").expect("equal state should still invalidate the leaf");
+			Ok::<_, Infallible>(())
+		}))
+		.expect("equal-output mutation should publish");
+		let second = block_on(compiler.invoke::<Query<u32, String>>(1))
+			.expect("pipeline should validate after equal leaf output");
+
+		assert_eq!(first, "before");
+		assert_eq!(second, first);
+		assert_eq!(leaf_runs.load(Ordering::SeqCst), 2);
+		assert_eq!(parent_runs.load(Ordering::SeqCst), 1);
+	}
+
+	#[test]
+	fn changed_leaf_output_reexecutes_its_parent() {
+		let leaf_runs = Arc::new(AtomicUsize::new(0));
+		let parent_runs = Arc::new(AtomicUsize::new(0));
+		let compiler = pipeline(leaf_runs.clone(), parent_runs.clone());
+
+		let first =
+			block_on(compiler.invoke::<Query<u32, String>>(1)).expect("initial pipeline should resolve");
+		block_on(compiler.mutate(|mutation| {
+			set_text(mutation, "after").expect("changed state should invalidate the leaf");
+			Ok::<_, Infallible>(())
+		}))
+		.expect("changed-output mutation should publish");
+		let second =
+			block_on(compiler.invoke::<Query<u32, String>>(1)).expect("changed pipeline should resolve");
+
+		assert_eq!(first, "before");
+		assert_eq!(second, "after");
+		assert_eq!(leaf_runs.load(Ordering::SeqCst), 2);
+		assert_eq!(parent_runs.load(Ordering::SeqCst), 2);
+	}
+
+	#[test]
+	fn failed_dependency_validation_reruns_parent_from_scratch() {
+		let leaf_runs = Arc::new(AtomicUsize::new(0));
+		let parent_runs = Arc::new(AtomicUsize::new(0));
+		let compiler = conditional_pipeline(leaf_runs.clone(), parent_runs.clone());
+
+		let first = block_on(compiler.invoke::<Query<u32, String>>(1))
+			.expect("initial conditional pipeline should resolve");
+		block_on(compiler.mutate(|mutation| {
+			set_text(mutation, "skip").expect("skip state should invalidate the pipeline");
+			Ok::<_, Infallible>(())
+		}))
+		.expect("skip mutation should publish");
+		let second = block_on(compiler.invoke::<Query<u32, String>>(1))
+			.expect("parent should rerun and avoid the failed child");
+
+		assert_eq!(first, "before");
+		assert_eq!(second, "skipped");
+		assert_eq!(leaf_runs.load(Ordering::SeqCst), 2);
+		assert_eq!(parent_runs.load(Ordering::SeqCst), 2);
+	}
+
+	#[test]
+	fn validation_candidates_are_limited_to_the_immediate_predecessor_layer() {
+		let runs = Arc::new(AtomicUsize::new(0));
+		let compiler = compiler(runs.clone());
+		block_on(compiler.invoke::<Query<u64, Source>>(1)).expect("initial source should resolve");
+
+		for key in [2, 3] {
+			block_on(compiler.mutate(|mutation| {
+				mutation.invalidate::<Editor, _>(DocumentKey(key));
+				Ok::<_, Infallible>(())
+			}))
+			.expect("unrelated invalidation should publish");
+		}
+		block_on(compiler.invoke::<Query<u64, Source>>(1))
+			.expect("source should rerun after skipping one candidate layer");
+
 		assert_eq!(runs.load(Ordering::SeqCst), 2);
 	}
 

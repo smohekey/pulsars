@@ -2775,13 +2775,64 @@ Review gate:
   the entity identity while changing its revisioned content; and
 - keep the compiler core language-neutral and independent of Gitana.
 
+#### Stage 6.5: recursive validation and semantic output cutoff
+
+Make completed work from the immediately preceding revision available as lazy validation
+candidates:
+
+- split revision execution state into a fresh local `DerivedState` and an optional predecessor
+  candidate layer;
+- retain only the predecessor revision's local layer, never its own candidate, so semantic
+  revisions do not form a retention chain;
+- let successful work completed later by a pinned predecessor read become visible through the
+  shared candidate layer;
+- check the current local memo first, validate a predecessor candidate second, and run the resolver
+  only when no valid completed result is available;
+- compare service dependencies by exact `(ServiceId, ValueId, DependencyGeneration)`;
+- recursively bring invocation dependencies current and compare their semantic `ValueId`;
+- bring entity producers current and compare their exact `ContentId`;
+- treat ordinary resolver failure while validating a dependency as a stale parent candidate, then
+  rerun the parent from scratch;
+- propagate compiler-engine failures instead of hiding them behind parent re-execution;
+- install promoted entity bindings before publishing the promoted memo as the completion marker;
+- retain the candidate's canonical dependency record after every recorded identity validates
+  unchanged; and
+- detect incompatible concurrent entity bindings or completed memos as engine conflicts.
+
+Validation remains pull-driven. Publishing a revision does not traverse the compiler graph, and a
+query touches only the candidate subgraph reachable from that invocation. If an invalid leaf
+reruns but returns the same semantic output identity, its caller's invocation and entity
+observations still compare equal, so the caller promotes without rerunning. A changed output
+propagates only until it reaches an equal semantic boundary.
+
+`ResolverImplementation::Ephemeral` is valid for candidates retained by the same frozen compiler
+registry. It has no durable identity and therefore cannot be reloaded after a process boundary.
+`Version` and `Fingerprint` declarations remain the only durable implementation identities.
+Loading persisted candidates is deferred to the storage work.
+
+Concurrent misses are still not coalesced. Competing executions may both validate or rerun, but
+only equivalent entity bindings and memo records can converge successfully. This slice also
+deliberately retains only one predecessor layer: if an invocation is not reached in the intervening
+revision, an older candidate is not carried through it.
+
+Review gate:
+
+- prove an unrelated invalidation promotes both a memo and its entity bindings without rerunning
+  an ephemeral resolver;
+- prove work completed by a pinned predecessor after successor publication becomes a validation
+  candidate;
+- prove an invalidated leaf returning equal output reruns only that leaf;
+- prove changed leaf output reruns its dependent parent;
+- prove ordinary dependency failure invalidates the parent candidate and permits new parent
+  control flow to succeed;
+- prove candidate retention stops at the immediately preceding local layer;
+- retain snapshot isolation for pinned predecessor reads; and
+- keep durable candidate hydration and in-flight coalescing out of this slice.
+
 Later Stage 6 slices must test:
 
-- recursive dependency validation across revisions;
 - caller-supplied root input identity and cardinality;
 - external-observation epoch changes across restart and watcher-continuity loss;
-- invalidated leaf resolvers which return equal and changed content;
-- semantic output cutoff;
 - diagnostics-only changes;
 - implementation-version changes;
 - in-memory memo eviction, validated durable memo reload, and non-persistable re-resolution;

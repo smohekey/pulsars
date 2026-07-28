@@ -3,9 +3,9 @@
 //! The current implementation defines stable value and query shapes, typed
 //! resolvers and services, immutable compiler construction, structured
 //! in-memory query invocation, successful resolution memo reuse, immutable
-//! semantic revisions, and atomic service-backed mutation. Cross-revision memo
-//! validation, output cutoff, and durable storage are introduced by later
-//! slices.
+//! semantic revisions, atomic service-backed mutation, lazy cross-revision
+//! validation, and semantic output cutoff. Durable storage is introduced by a
+//! later slice.
 
 mod compiler;
 mod execution;

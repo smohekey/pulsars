@@ -192,6 +192,40 @@ pub enum EngineError {
 		/// Conflicting resolved input type.
 		incoming: &'static str,
 	},
+
+	/// A recorded dependency named an invocation without a stable producer recipe.
+	#[error("query invocation {0} has no registered producer recipe")]
+	MissingInvocationRecipe(InvocationId),
+
+	/// A recorded dependency named a service absent from the semantic revision.
+	#[error("compiler service {0} has no observation generation in this revision")]
+	MissingServiceObservation(ServiceId),
+
+	/// Concurrent executions assigned different content to one revision-local entity.
+	#[error(
+		"artifact entity {entity} with schema {schema} resolved to both {existing} and {incoming}"
+	)]
+	EntityBindingConflict {
+		/// Artifact schema of the conflicting entity.
+		schema: SchemaId,
+		/// Stable logical entity identity.
+		entity: EntityId,
+		/// Content installed by the first completed execution.
+		existing: ContentId,
+		/// Incompatible content produced by the competing execution.
+		incoming: ContentId,
+	},
+
+	/// Concurrent executions produced incompatible memos for one invocation.
+	#[error("query invocation {invocation} resolved to both {existing} and {incoming}")]
+	MemoConflict {
+		/// Stable invocation identity.
+		invocation: InvocationId,
+		/// Semantic output installed by the first completed execution.
+		existing: ValueId,
+		/// Incompatible semantic output produced by the competing execution.
+		incoming: ValueId,
+	},
 }
 
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]
@@ -214,10 +248,6 @@ struct StoredContent {
 
 #[derive(Clone, Copy)]
 struct EntityBinding {
-	#[expect(
-		dead_code,
-		reason = "producer traversal begins with recursive memo validation"
-	)]
 	producer: InvocationId,
 	content: ContentId,
 }
@@ -348,22 +378,40 @@ pub(crate) struct ResolvedInvocation {
 pub(crate) struct ResolutionMemo {
 	pub(crate) query: QueryId,
 	pub(crate) implementation: ResolverImplementation,
-	#[allow(
-		dead_code,
-		reason = "captured dependencies are consumed by cross-revision validation"
-	)]
 	pub(crate) dependencies: Arc<[ResolutionDependency]>,
 	pub(crate) resolution: ResolvedInvocation,
 }
 
-/// Lazily populated derived state belonging to one immutable semantic revision.
 #[derive(Default)]
-pub(crate) struct ExecutionState {
+struct DerivedState {
 	entities: RwLock<HashMap<EntityKey, EntityBinding>>,
 	memos: RwLock<HashMap<InvocationId, ResolutionMemo>>,
 }
 
+/// Lazily populated derived state belonging to one immutable semantic revision.
+pub(crate) struct ExecutionState {
+	current: Arc<DerivedState>,
+	candidate: Option<Arc<DerivedState>>,
+}
+
+impl Default for ExecutionState {
+	fn default() -> Self {
+		Self {
+			current: Arc::new(DerivedState::default()),
+			candidate: None,
+		}
+	}
+}
+
 impl ExecutionState {
+	/// Starts a fresh local layer with only this revision's local results as candidates.
+	pub(crate) fn successor(&self) -> Self {
+		Self {
+			current: Arc::new(DerivedState::default()),
+			candidate: Some(self.current.clone()),
+		}
+	}
+
 	fn commit(
 		&self,
 		content_store: &ContentStore,
@@ -374,6 +422,7 @@ impl ExecutionState {
 			.write()
 			.map_err(|_| ResolveError::engine(EngineError::ContentStorePoisoned))?;
 		let mut entities = self
+			.current
 			.entities
 			.write()
 			.map_err(|_| ResolveError::engine(EngineError::EntityStorePoisoned))?;
@@ -427,6 +476,16 @@ impl ExecutionState {
 					incoming: artifact.producer,
 				}));
 			}
+			if let Some(existing) = entities.get(&entity_key)
+				&& existing.content != artifact.content
+			{
+				return Err(ResolveError::engine(EngineError::EntityBindingConflict {
+					schema: artifact.schema,
+					entity: artifact.entity,
+					existing: existing.content,
+					incoming: artifact.content,
+				}));
+			}
 		}
 
 		for artifact in staged {
@@ -472,6 +531,7 @@ impl ExecutionState {
 	) -> Result<(T, EntityObservation), ResolveError> {
 		let entity_id = entity.id();
 		let binding = self
+			.current
 			.entities
 			.read()
 			.map_err(|_| ResolveError::engine(EngineError::EntityStorePoisoned))?
@@ -517,36 +577,160 @@ impl ExecutionState {
 		))
 	}
 
+	fn observation(
+		&self,
+		schema: SchemaId,
+		entity: EntityId,
+	) -> Result<EntityObservation, ResolveError> {
+		let binding = self
+			.current
+			.entities
+			.read()
+			.map_err(|_| ResolveError::engine(EngineError::EntityStorePoisoned))?
+			.get(&EntityKey { schema, entity })
+			.copied()
+			.ok_or_else(|| ResolveError::engine(EngineError::UnknownEntity { schema, entity }))?;
+		Ok(EntityObservation {
+			schema,
+			entity,
+			content: binding.content,
+		})
+	}
+
 	pub(crate) fn memo(
 		&self,
 		invocation: InvocationId,
 		query: QueryId,
 		implementation: ResolverImplementation,
 	) -> Result<Option<ResolutionMemo>, ResolveError> {
-		let memos = self
-			.memos
+		memo(&self.current, invocation, query, implementation)
+	}
+
+	fn candidate_memo(
+		&self,
+		invocation: InvocationId,
+		query: QueryId,
+		implementation: ResolverImplementation,
+	) -> Result<Option<ResolutionMemo>, ResolveError> {
+		let Some(candidate) = &self.candidate else {
+			return Ok(None);
+		};
+		memo(candidate, invocation, query, implementation)
+	}
+
+	fn promote(
+		&self,
+		invocation: InvocationId,
+		memo: ResolutionMemo,
+	) -> Result<ResolvedInvocation, ResolveError> {
+		let candidate = self
+			.candidate
+			.as_ref()
+			.expect("a candidate memo came from a candidate derived-state layer");
+		let candidate_entities = candidate
+			.entities
 			.read()
-			.map_err(|_| ResolveError::engine(EngineError::MemoStorePoisoned))?;
-		Ok(
-			memos
-				.get(&invocation)
-				.filter(|memo| memo.query == query && memo.implementation == implementation)
-				.cloned(),
-		)
+			.map_err(|_| ResolveError::engine(EngineError::EntityStorePoisoned))?;
+		let mut current_entities = self
+			.current
+			.entities
+			.write()
+			.map_err(|_| ResolveError::engine(EngineError::EntityStorePoisoned))?;
+
+		for artifact in memo.resolution.artifacts.iter().copied() {
+			let key = EntityKey {
+				schema: artifact.schema,
+				entity: artifact.entity,
+			};
+			let binding = candidate_entities.get(&key).copied().ok_or_else(|| {
+				ResolveError::engine(EngineError::UnknownEntity {
+					schema: artifact.schema,
+					entity: artifact.entity,
+				})
+			})?;
+			if binding.producer != invocation || binding.content != artifact.content {
+				return Err(ResolveError::engine(EngineError::EntityBindingConflict {
+					schema: artifact.schema,
+					entity: artifact.entity,
+					existing: binding.content,
+					incoming: artifact.content,
+				}));
+			}
+			if let Some(existing) = current_entities.get(&key)
+				&& existing.content != binding.content
+			{
+				return Err(ResolveError::engine(EngineError::EntityBindingConflict {
+					schema: artifact.schema,
+					entity: artifact.entity,
+					existing: existing.content,
+					incoming: binding.content,
+				}));
+			}
+		}
+		for artifact in memo.resolution.artifacts.iter().copied() {
+			let key = EntityKey {
+				schema: artifact.schema,
+				entity: artifact.entity,
+			};
+			let binding = candidate_entities
+				.get(&key)
+				.copied()
+				.expect("candidate bindings were validated before promotion");
+			current_entities.insert(key, binding);
+		}
+		drop(current_entities);
+		drop(candidate_entities);
+
+		self.insert_memo(invocation, memo)
 	}
 
 	fn insert_memo(
 		&self,
 		invocation: InvocationId,
 		memo: ResolutionMemo,
-	) -> Result<(), ResolveError> {
-		self
+	) -> Result<ResolvedInvocation, ResolveError> {
+		let mut memos = self
+			.current
 			.memos
 			.write()
-			.map_err(|_| ResolveError::engine(EngineError::MemoStorePoisoned))?
-			.insert(invocation, memo);
-		Ok(())
+			.map_err(|_| ResolveError::engine(EngineError::MemoStorePoisoned))?;
+		if let Some(existing) = memos.get(&invocation) {
+			if existing.query != memo.query
+				|| existing.implementation != memo.implementation
+				|| existing.dependencies != memo.dependencies
+				|| existing.resolution.output_id != memo.resolution.output_id
+				|| existing.resolution.artifacts != memo.resolution.artifacts
+			{
+				return Err(ResolveError::engine(EngineError::MemoConflict {
+					invocation,
+					existing: existing.resolution.output_id,
+					incoming: memo.resolution.output_id,
+				}));
+			}
+			return Ok(existing.resolution.clone());
+		}
+		let resolution = memo.resolution.clone();
+		memos.insert(invocation, memo);
+		Ok(resolution)
 	}
+}
+
+fn memo(
+	state: &DerivedState,
+	invocation: InvocationId,
+	query: QueryId,
+	implementation: ResolverImplementation,
+) -> Result<Option<ResolutionMemo>, ResolveError> {
+	let memos = state
+		.memos
+		.read()
+		.map_err(|_| ResolveError::engine(EngineError::MemoStorePoisoned))?;
+	Ok(
+		memos
+			.get(&invocation)
+			.filter(|memo| memo.query == query && memo.implementation == implementation)
+			.cloned(),
+	)
 }
 
 fn schema_type_conflict(
@@ -897,6 +1081,80 @@ impl Compiler {
 	}
 }
 
+fn validate_candidate(
+	compiler: Compiler,
+	frame: AmbientFrame,
+	revision: Arc<Revision>,
+	invocation: InvocationId,
+	memo: ResolutionMemo,
+) -> BoxFuture<Result<Option<ResolvedInvocation>, ResolveError>> {
+	Box::pin(async move {
+		for dependency in memo.dependencies.iter().copied() {
+			match dependency {
+				ResolutionDependency::Service {
+					service,
+					key,
+					generation,
+				} => {
+					let current = revision
+						.generation_for(service, key)
+						.ok_or_else(|| ResolveError::engine(EngineError::MissingServiceObservation(service)))?;
+					if current != generation {
+						return Ok(None);
+					}
+				}
+				ResolutionDependency::Invocation { invocation, output } => {
+					let recipe = compiler
+						.inner
+						.contents
+						.invocation(invocation)?
+						.ok_or_else(|| {
+							ResolveError::engine(EngineError::MissingInvocationRecipe(invocation))
+						})?;
+					let resolution = match resolve_invocation(&compiler, &frame, invocation, recipe).await {
+						Ok(resolution) => resolution,
+						Err(error) if error.is::<EngineError>() => return Err(error),
+						Err(_) => return Ok(None),
+					};
+					if resolution.output_id != output {
+						return Ok(None);
+					}
+				}
+				ResolutionDependency::Entity(expected) => {
+					let producer = compiler
+						.inner
+						.contents
+						.producer(expected.schema, expected.entity)?
+						.ok_or_else(|| {
+							ResolveError::engine(EngineError::UnknownEntity {
+								schema: expected.schema,
+								entity: expected.entity,
+							})
+						})?;
+					let recipe = compiler
+						.inner
+						.contents
+						.invocation(producer)?
+						.ok_or_else(|| ResolveError::engine(EngineError::MissingInvocationRecipe(producer)))?;
+					match resolve_invocation(&compiler, &frame, producer, recipe).await {
+						Ok(_) => {}
+						Err(error) if error.is::<EngineError>() => return Err(error),
+						Err(_) => return Ok(None),
+					}
+					let current = revision
+						.execution
+						.observation(expected.schema, expected.entity)?;
+					if current != expected {
+						return Ok(None);
+					}
+				}
+			}
+		}
+
+		revision.execution.promote(invocation, memo).map(Some)
+	})
+}
+
 async fn resolve_invocation(
 	compiler: &Compiler,
 	frame: &AmbientFrame,
@@ -918,7 +1176,20 @@ async fn resolve_invocation(
 	{
 		return Ok(memo.resolution);
 	}
-	drop(revision);
+	if let Some(memo) = revision
+		.execution
+		.candidate_memo(invocation, recipe.query, implementation)?
+		&& let Some(resolution) = validate_candidate(
+			compiler.clone(),
+			child.clone(),
+			revision.clone(),
+			invocation,
+			memo,
+		)
+		.await?
+	{
+		return Ok(resolution);
+	}
 
 	let resolution = resolver
 		.resolve(compiler.clone(), child.clone(), invocation, recipe.input)
@@ -931,10 +1202,9 @@ async fn resolve_invocation(
 			query: recipe.query,
 			implementation,
 			dependencies,
-			resolution: resolution.clone(),
+			resolution,
 		},
-	)?;
-	Ok(resolution)
+	)
 }
 
 /// Invokes a typed query through the current ambient read scope.

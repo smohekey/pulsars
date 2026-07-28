@@ -114,6 +114,7 @@ impl Revision {
 			RevisionSequence::default(),
 			services,
 			service_types,
+			ExecutionState::default(),
 		))
 	}
 
@@ -149,7 +150,16 @@ impl Revision {
 	}
 
 	pub(crate) fn generation<S: Service>(&self, key: ValueId) -> Option<DependencyGeneration> {
-		let service = self.services.get(&TypeId::of::<S>())?;
+		self.generation_for(S::SERVICE_ID, key)
+	}
+
+	pub(crate) fn generation_for(
+		&self,
+		service: ServiceId,
+		key: ValueId,
+	) -> Option<DependencyGeneration> {
+		let service_type = self.service_types.get(&service)?;
+		let service = self.services.get(service_type)?;
 		let revision = service.generations.get(&key).copied().unwrap_or_default();
 		Some(DependencyGeneration::new(service.epoch, revision))
 	}
@@ -202,6 +212,7 @@ impl Revision {
 			sequence,
 			services,
 			self.service_types.clone(),
+			self.execution.successor(),
 		))))
 	}
 
@@ -209,6 +220,7 @@ impl Revision {
 		sequence: RevisionSequence,
 		services: HashMap<TypeId, ServiceRevision>,
 		service_types: HashMap<ServiceId, TypeId>,
+		execution: ExecutionState,
 	) -> Self {
 		let manifest = encode_manifest(sequence, &services);
 		let id = RevisionId::of_manifest(&manifest);
@@ -218,7 +230,7 @@ impl Revision {
 			manifest: manifest.into(),
 			services,
 			service_types,
-			execution: ExecutionState::default(),
+			execution,
 		}
 	}
 }
