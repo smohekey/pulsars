@@ -980,10 +980,12 @@ impl ValueIdentity for Source {
     }
 }
 
-trait PersistableArtifact: Artifact {
+trait PersistableValue: ValueIdentity + Clone + Send + Sync + 'static {
     fn encode(&self) -> Vec<u8>;
     fn decode(bytes: &[u8]) -> Result<Self, DecodeError>;
 }
+
+trait PersistableArtifact: Artifact + PersistableValue {}
 ```
 
 Rust coherence does not permit these artifact implementations to be blanket implementations: they
@@ -1337,7 +1339,8 @@ language-independent field families, including primitives, ordered collections, 
 `Entity<T>`. `Arc<T>` hashes the structural value of `T`, never the allocation address;
 `Entity<T>` hashes its typed entity identity, never the loaded `T`. Custom fields can implement
 `ValueIdentity` explicitly. Identity support does not imply a persistence codec:
-`PersistableArtifact` remains a separate opt-in capability.
+`PersistableValue` remains a separate opt-in capability for ordinary values, and
+`PersistableArtifact` marks values which have both artifact and persistence semantics.
 
 The in-memory core accepts either kind. On a fresh engine, a non-persistable dependency must be
 regenerated to recover its current immutable value and `ContentId`; if that content identity is
@@ -1782,8 +1785,10 @@ provisional construction contract:
 
 ```rust
 trait Service: Send + Sync + Sized + 'static {
+    const SERVICE_ID: ServiceId;
+
     type Config: Default;
-    type State: Clone + Send + Sync + 'static;
+    type State: PersistableValue;
     type Error: std::error::Error + Send + Sync + 'static;
 
     fn create(
@@ -1803,7 +1808,9 @@ builder. There is no separate service-registration configurator.
 The returned `Self` is stored as `Arc<S>` in the immutable runtime registry, while the returned
 `Self::State` is stored as `Arc<S::State>` in the initial compiler revision. A service without
 owned revisioned data uses `State = ()`; a stateful service may use an immutable persistent
-collection so revisions share unchanged structure.
+collection so revisions share unchanged structure. Runtime resources need not be persistable, but
+revisioned state must encode deterministically so a durable revision tree can reconstruct every
+semantic leaf.
 
 `WeakCompiler` allows a service to retain access to its compiler without creating the strong
 ownership cycle that would result if the compiler-owned service retained an `Arc<Compiler>`.
@@ -1819,6 +1826,11 @@ rather than a borrow tied to the compiler. Resolver futures, mutation extensions
 application-owned resources such as watchers may therefore retain a service across `.await`
 without introducing registry lifetimes. The reverse link remains `WeakCompiler`, so the
 compiler-owned service cannot create a strong ownership cycle.
+
+`ServiceId` separately names the service's durable state and observation namespace. It is derived
+from an explicit stable declaration, never `TypeId`, `type_name`, or builder order. Builder
+validation rejects duplicate Rust service types and duplicate `ServiceId` declarations before
+constructing any runtime service.
 
 ```rust
 fn service<S: Service>(&self) -> Option<std::sync::Arc<S>>;
@@ -1941,19 +1953,20 @@ Service-specific methods such as `mutation.set_buffer(...)` hide this lower-leve
 Invalidation without an owned state change uses the same staged dependency-key mechanism:
 
 ```rust
-fn invalidate<K: DependencyKey>(
+fn invalidate<S: Service, K: DependencyKey>(
     &mut self,
     key: K,
 );
 ```
 
-`Mutation::invalidate` is infallible and has no immediate effect. Repeated invalidation of the same
-key within one mutation is deduplicated. Successful publication assigns that key the new revision
-generation, making memos which observed an earlier generation dirty; callback or publication
-failure leaves its prior generation unchanged. Invalidating a key with no current in-memory
-dependents remains meaningful because a durable memo may still contain the earlier observation.
-Service-specific extensions perform fallible domain work such as path canonicalization before
-calling this primitive. `ServiceUpdate::invalidate` delegates to the same staged operation.
+`Mutation::invalidate::<S, K>` is infallible and has no immediate effect. `S::SERVICE_ID`
+names the durable observation namespace. Repeated invalidation of the same service and key within
+one mutation is deduplicated. Successful publication assigns that key the new revision generation,
+making memos which observed an earlier generation dirty; callback or publication failure leaves
+its prior generation unchanged. Invalidating a key with no current in-memory dependents remains
+meaningful because a durable memo may still contain the earlier observation. Service-specific
+extensions perform fallible domain work such as path canonicalization before calling this
+primitive. `ServiceUpdate<S>::invalidate` delegates to the same staged operation.
 
 Dependency generations are opaque values with the semantic components:
 
@@ -2694,15 +2707,80 @@ Review gate:
 - prove that failed invocations retry and leave no completed memo; and
 - keep resolution memos and dependency records internal to the compiler engine.
 
+#### Stage 6.4: immutable revisions and atomic mutation
+
+Introduce snapshot isolation without attempting cross-revision memo validation:
+
+- generalize deterministic value encoding from `PersistableArtifact` to `PersistableValue`, with
+  `PersistableArtifact` retained as the artifact-specific marker;
+- require every service to declare an explicit stable `ServiceId`;
+- require `Service::State` to be a persistable immutable value, while keeping process resources on
+  the runtime `Arc<S>`;
+- represent a semantic revision with a canonical manifest containing service-state identities,
+  service-scoped observation epochs, dependency-key generations, and one publication sequence;
+- derive a storage-neutral `RevisionId` from the canonical manifest rather than from a storage
+  backend's object encoding;
+- let `Compiler` strongly own one current `Arc<Revision>` while every read scope pins its selected
+  revision;
+- keep immutable artifact content and stable producer recipes compiler-global, but move entity
+  bindings and completed memos into each revision's lazily populated derived state;
+- record service dependencies as `(ServiceId, ValueId, DependencyGeneration)`;
+- allow an entity handle retained from an older revision to pull its stable producer recipe in a
+  newer revision;
+- serialize mutation callbacks before selecting their base revision;
+- stage nested service-state candidates and invalidations with nested rollback;
+- give every successful non-empty mutation one shared publication sequence, deduplicating repeated
+  invalidations;
+- atomically publish the new revision only after a successful synchronous callback;
+- preserve the prior revision on callback or publication failure; and
+- retain the exact current revision for a callback-based read even when that callback awaits a
+  successful mutation.
+
+Obtaining mutable service state marks the nested candidate as changed and requires at least one
+affected dependency key. A read-only nested service callback is a no-op, while invalidation without
+owned state change remains available directly on `Mutation`. A mutation with no staged state or
+invalidations retains the same `RevisionId` and consumes no publication sequence.
+
+Each service owns an observation epoch. Keys not previously invalidated observe revision sequence
+zero in that epoch. One mutation assigns its successor sequence to every invalidated key. Rotating
+an epoch to represent lost external continuity remains a later service-facing operation, but the
+manifest and dependency representation include the epoch now.
+
+The first revisioned execution policy is deliberately conservative: a new revision begins with
+empty entity bindings and completed memos, so every reached producer reruns once in that revision.
+Compiler-global invocation recipes preserve enough typed, in-process information to pull stable
+entity producers on demand. Prior revision memos remain pinned only by prior reads; Stage 6.5 will
+make them validation candidates for selective cross-revision reuse and output cutoff.
+
+The durable representation remains deferred to Stage 7, but the accepted mapping is explicit. A
+Gitana adapter writes a canonical `revision.manifest` plus referenced state and observation trees,
+then compare-and-swap updates a private ref directly to that tree. The compiler `RevisionId` is the
+domain-separated hash of the manifest bytes; the Git tree object ID is the address of that backend
+encoding. No commit wrapper or mandatory durable history is required. A publication conflict is
+surfaced and never replays the `FnOnce` mutation callback automatically.
+
+Review gate:
+
+- reject duplicate Rust service types and duplicate durable `ServiceId` declarations before
+  constructing services;
+- round-trip framework persistable values and retain concrete decode errors;
+- prove no-op mutation identity, callback rollback, nested update rollback, and missing-invalidation
+  rejection;
+- prove one mutation batches and deduplicates service-scoped generations;
+- prove concurrent mutation calls serialize before selecting their base revision;
+- prove service observations record the pinned generation in their resolution memo;
+- prove a read scope sees its old service state, memo, entity binding, and artifact content after a
+  newer revision publishes;
+- prove loading an old entity handle in the new revision reruns its stable producer and preserves
+  the entity identity while changing its revisioned content; and
+- keep the compiler core language-neutral and independent of Gitana.
+
 Later Stage 6 slices must test:
 
 - recursive dependency validation across revisions;
 - caller-supplied root input identity and cardinality;
-- revisioned service-state updates published atomically with typed dependency-key invalidation;
-- concurrent snapshot reads and serialized mutation publication;
 - external-observation epoch changes across restart and watcher-continuity loss;
 - invalidated leaf resolvers which return equal and changed content;
-- old and new read callbacks observing their pinned entity and service-state revisions;
 - semantic output cutoff;
 - diagnostics-only changes;
 - implementation-version changes;

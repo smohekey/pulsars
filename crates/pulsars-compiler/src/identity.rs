@@ -1,4 +1,6 @@
 use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
 
@@ -43,6 +45,10 @@ identity_type!(
 	SchemaId
 );
 identity_type!(
+	/// Stable identity of one compiler service and its revisioned state namespace.
+	ServiceId
+);
+identity_type!(
 	/// Stable identity of one input or output value shape.
 	ShapeId
 );
@@ -59,6 +65,14 @@ identity_type!(
 	ImplementationId
 );
 identity_type!(
+	/// Storage-neutral content identity of one semantic compiler revision.
+	RevisionId
+);
+identity_type!(
+	/// Continuity identity of one service's external observations.
+	ObservationEpoch
+);
+identity_type!(
 	/// Stable logical identity of one entity in the compiler graph.
 	EntityId
 );
@@ -71,11 +85,72 @@ identity_type!(
 	ValueId
 );
 
+/// Monotonic publication number within one compiler revision history.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct RevisionSequence(u64);
+
+impl RevisionSequence {
+	/// Constructs a sequence from its durable numeric representation.
+	#[must_use]
+	pub const fn new(value: u64) -> Self {
+		Self(value)
+	}
+
+	/// Returns the durable numeric representation.
+	#[must_use]
+	pub const fn get(self) -> u64 {
+		self.0
+	}
+
+	pub(crate) fn next(self) -> Option<Self> {
+		self.0.checked_add(1).map(Self)
+	}
+}
+
+/// Generation observed for one service-scoped dependency key.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct DependencyGeneration {
+	epoch: ObservationEpoch,
+	revision: RevisionSequence,
+}
+
+impl DependencyGeneration {
+	/// Constructs a generation from its service epoch and publication sequence.
+	#[must_use]
+	pub const fn new(epoch: ObservationEpoch, revision: RevisionSequence) -> Self {
+		Self { epoch, revision }
+	}
+
+	/// Returns the observation-continuity epoch.
+	#[must_use]
+	pub const fn epoch(self) -> ObservationEpoch {
+		self.epoch
+	}
+
+	/// Returns the publication sequence at which the key was invalidated.
+	#[must_use]
+	pub const fn revision(self) -> RevisionSequence {
+		self.revision
+	}
+}
+
 impl SchemaId {
 	/// Constructs a handwritten schema identity from its stable declaration.
 	#[must_use]
 	pub const fn declared(name: &str, version: u64, structure: [u8; 32]) -> Self {
 		let mut hasher = StableHasher::new(b"pulsars/compiler/schema/v1");
+		hasher.write_str(name);
+		hasher.write_u64(version);
+		hasher.write_bytes(&structure);
+		Self(hasher.finish())
+	}
+}
+
+impl ServiceId {
+	/// Constructs a stable service identity from an explicit versioned declaration.
+	#[must_use]
+	pub const fn declared(name: &str, version: u64, structure: [u8; 32]) -> Self {
+		let mut hasher = StableHasher::new(b"pulsars/compiler/service/v1");
 		hasher.write_str(name);
 		hasher.write_u64(version);
 		hasher.write_bytes(&structure);
@@ -154,6 +229,38 @@ impl ImplementationId {
 		Self(hash_parts(
 			b"pulsars/compiler/implementation/fingerprint/v1",
 			[query.as_bytes().as_slice(), fingerprint.as_slice()],
+		))
+	}
+}
+
+impl RevisionId {
+	pub(crate) fn of_manifest(bytes: &[u8]) -> Self {
+		Self(hash_parts(
+			b"pulsars/compiler/revision-manifest/v1",
+			[bytes],
+		))
+	}
+}
+
+impl ObservationEpoch {
+	pub(crate) fn fresh(service: ServiceId) -> Self {
+		static NEXT_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+		let counter = NEXT_EPOCH.fetch_add(1, Ordering::Relaxed).to_le_bytes();
+		let process = std::process::id().to_le_bytes();
+		let time = SystemTime::now()
+			.duration_since(UNIX_EPOCH)
+			.unwrap_or_default()
+			.as_nanos()
+			.to_le_bytes();
+		Self(hash_parts(
+			b"pulsars/compiler/observation-epoch/v1",
+			[
+				service.as_bytes().as_slice(),
+				process.as_slice(),
+				time.as_slice(),
+				counter.as_slice(),
+			],
 		))
 	}
 }

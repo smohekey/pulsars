@@ -13,13 +13,14 @@ use std::task::{Context, Poll};
 
 use thiserror::Error;
 
+use crate::revision::Revision;
 use crate::{
-	Artifact, Compiler, ContentId, Entity, EntityId, Input, InputValue, InvocationId, OutputValue,
-	QueryId, QueryShape, Resolver, ResolverImplementation, SchemaId, ValueId, ValueIdentity,
+	Artifact, Compiler, ContentId, DependencyGeneration, DependencyKey, Entity, EntityId, Input,
+	InputValue, InvocationId, OutputValue, QueryId, QueryShape, Resolver, ResolverImplementation,
+	SchemaId, Service, ServiceAccessError, ServiceId, ValueId, ValueIdentity,
 };
 
 pub(crate) type ErasedValue = dyn Any + Send + Sync + 'static;
-type BoxValue = Box<ErasedValue>;
 type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send + 'static>>;
 
 thread_local! {
@@ -146,9 +147,13 @@ pub enum EngineError {
 		incoming: &'static str,
 	},
 
-	/// A panic poisoned the authoritative in-memory artifact store.
-	#[error("the in-memory artifact store was poisoned")]
-	ArtifactStorePoisoned,
+	/// A panic poisoned the immutable artifact content store.
+	#[error("the immutable artifact content store was poisoned")]
+	ContentStorePoisoned,
+
+	/// A panic poisoned one revision's entity bindings.
+	#[error("the revision's entity bindings were poisoned")]
+	EntityStorePoisoned,
 
 	/// A panic poisoned the completed in-memory resolution memo store.
 	#[error("the in-memory resolution memo store was poisoned")]
@@ -157,6 +162,36 @@ pub enum EngineError {
 	/// A panic poisoned dependency capture for an active resolver.
 	#[error("dependency capture for an active resolver was poisoned")]
 	DependencyCapturePoisoned,
+
+	/// A panic poisoned the stable invocation-recipe store.
+	#[error("the stable invocation-recipe store was poisoned")]
+	InvocationStorePoisoned,
+
+	/// One stable entity identity was assigned to two producer invocations.
+	#[error("artifact entity {entity} with schema {schema} has producers {existing} and {incoming}")]
+	EntityProducerConflict {
+		/// Artifact schema of the conflicting entity.
+		schema: SchemaId,
+		/// Stable entity identity.
+		entity: EntityId,
+		/// Previously registered producer invocation.
+		existing: InvocationId,
+		/// Conflicting producer invocation.
+		incoming: InvocationId,
+	},
+
+	/// One invocation identity was registered with incompatible erased input types.
+	#[error(
+		"query invocation {invocation} was registered with both `{existing}` and `{incoming}` inputs"
+	)]
+	InvocationTypeConflict {
+		/// Stable invocation identity.
+		invocation: InvocationId,
+		/// Previously registered resolved input type.
+		existing: &'static str,
+		/// Conflicting resolved input type.
+		incoming: &'static str,
+	},
 }
 
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]
@@ -188,10 +223,87 @@ struct EntityBinding {
 }
 
 #[derive(Default)]
-struct ArtifactStore {
+struct StoredContents {
 	schema_types: HashMap<SchemaId, (TypeId, &'static str)>,
-	entities: HashMap<EntityKey, EntityBinding>,
 	contents: HashMap<ContentKey, StoredContent>,
+	producers: HashMap<EntityKey, InvocationId>,
+}
+
+#[derive(Clone)]
+struct InvocationRecipe {
+	query: QueryId,
+	input: Arc<ErasedValue>,
+	input_type: TypeId,
+	input_name: &'static str,
+}
+
+/// Immutable artifact contents shared by every live compiler revision.
+#[derive(Default)]
+pub(crate) struct ContentStore {
+	contents: RwLock<StoredContents>,
+	invocations: RwLock<HashMap<InvocationId, InvocationRecipe>>,
+}
+
+impl ContentStore {
+	fn register_invocation<I>(
+		&self,
+		invocation: InvocationId,
+		query: QueryId,
+		input: I,
+	) -> Result<InvocationRecipe, ResolveError>
+	where
+		I: ValueIdentity + Clone + Send + Sync + 'static,
+	{
+		let mut invocations = self
+			.invocations
+			.write()
+			.map_err(|_| ResolveError::engine(EngineError::InvocationStorePoisoned))?;
+		if let Some(existing) = invocations.get(&invocation) {
+			if existing.query != query || existing.input_type != TypeId::of::<I>() {
+				return Err(ResolveError::engine(EngineError::InvocationTypeConflict {
+					invocation,
+					existing: existing.input_name,
+					incoming: type_name::<I>(),
+				}));
+			}
+			return Ok(existing.clone());
+		}
+		let recipe = InvocationRecipe {
+			query,
+			input: Arc::new(input),
+			input_type: TypeId::of::<I>(),
+			input_name: type_name::<I>(),
+		};
+		invocations.insert(invocation, recipe.clone());
+		Ok(recipe)
+	}
+
+	fn invocation(&self, invocation: InvocationId) -> Result<Option<InvocationRecipe>, ResolveError> {
+		Ok(
+			self
+				.invocations
+				.read()
+				.map_err(|_| ResolveError::engine(EngineError::InvocationStorePoisoned))?
+				.get(&invocation)
+				.cloned(),
+		)
+	}
+
+	fn producer(
+		&self,
+		schema: SchemaId,
+		entity: EntityId,
+	) -> Result<Option<InvocationId>, ResolveError> {
+		Ok(
+			self
+				.contents
+				.read()
+				.map_err(|_| ResolveError::engine(EngineError::ContentStorePoisoned))?
+				.producers
+				.get(&EntityKey { schema, entity })
+				.copied(),
+		)
+	}
 }
 
 pub(crate) struct StagedArtifact {
@@ -205,18 +317,23 @@ pub(crate) struct StagedArtifact {
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-struct EntityObservation {
-	schema: SchemaId,
-	entity: EntityId,
-	content: ContentId,
+pub(crate) struct EntityObservation {
+	pub(crate) schema: SchemaId,
+	pub(crate) entity: EntityId,
+	pub(crate) content: ContentId,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-enum ResolutionDependency {
+pub(crate) enum ResolutionDependency {
 	Entity(EntityObservation),
 	Invocation {
 		invocation: InvocationId,
 		output: ValueId,
+	},
+	Service {
+		service: ServiceId,
+		key: ValueId,
+		generation: DependencyGeneration,
 	},
 }
 
@@ -228,34 +345,42 @@ pub(crate) struct ResolvedInvocation {
 }
 
 #[derive(Clone)]
-struct ResolutionMemo {
-	query: QueryId,
-	implementation: ResolverImplementation,
+pub(crate) struct ResolutionMemo {
+	pub(crate) query: QueryId,
+	pub(crate) implementation: ResolverImplementation,
 	#[allow(
 		dead_code,
-		reason = "captured dependencies are consumed by the next revision-validation slice"
+		reason = "captured dependencies are consumed by cross-revision validation"
 	)]
-	dependencies: Arc<[ResolutionDependency]>,
-	resolution: ResolvedInvocation,
+	pub(crate) dependencies: Arc<[ResolutionDependency]>,
+	pub(crate) resolution: ResolvedInvocation,
 }
 
-/// Authoritative in-memory content and entity bindings for the current static shell.
+/// Lazily populated derived state belonging to one immutable semantic revision.
 #[derive(Default)]
 pub(crate) struct ExecutionState {
-	artifacts: RwLock<ArtifactStore>,
+	entities: RwLock<HashMap<EntityKey, EntityBinding>>,
 	memos: RwLock<HashMap<InvocationId, ResolutionMemo>>,
 }
 
 impl ExecutionState {
-	fn commit(&self, staged: Vec<StagedArtifact>) -> Result<(), ResolveError> {
-		let mut store = self
-			.artifacts
+	fn commit(
+		&self,
+		content_store: &ContentStore,
+		staged: Vec<StagedArtifact>,
+	) -> Result<(), ResolveError> {
+		let mut contents = content_store
+			.contents
 			.write()
-			.map_err(|_| ResolveError::engine(EngineError::ArtifactStorePoisoned))?;
+			.map_err(|_| ResolveError::engine(EngineError::ContentStorePoisoned))?;
+		let mut entities = self
+			.entities
+			.write()
+			.map_err(|_| ResolveError::engine(EngineError::EntityStorePoisoned))?;
 
 		let mut staged_types = HashMap::new();
 		for artifact in &staged {
-			if let Some((existing_type, existing_name)) = store.schema_types.get(&artifact.schema)
+			if let Some((existing_type, existing_name)) = contents.schema_types.get(&artifact.schema)
 				&& *existing_type != artifact.type_id
 			{
 				return Err(schema_type_conflict(
@@ -279,7 +404,7 @@ impl ExecutionState {
 				schema: artifact.schema,
 				content: artifact.content,
 			};
-			if let Some(existing) = store.contents.get(&content_key)
+			if let Some(existing) = contents.contents.get(&content_key)
 				&& existing.type_id != artifact.type_id
 			{
 				return Err(schema_type_conflict(
@@ -288,6 +413,20 @@ impl ExecutionState {
 					artifact.type_name,
 				));
 			}
+			let entity_key = EntityKey {
+				schema: artifact.schema,
+				entity: artifact.entity,
+			};
+			if let Some(existing) = contents.producers.get(&entity_key)
+				&& *existing != artifact.producer
+			{
+				return Err(ResolveError::engine(EngineError::EntityProducerConflict {
+					schema: artifact.schema,
+					entity: artifact.entity,
+					existing: *existing,
+					incoming: artifact.producer,
+				}));
+			}
 		}
 
 		for artifact in staged {
@@ -295,20 +434,28 @@ impl ExecutionState {
 				schema: artifact.schema,
 				content: artifact.content,
 			};
-			store
+			contents
 				.schema_types
 				.entry(artifact.schema)
 				.or_insert((artifact.type_id, artifact.type_name));
-			store.contents.entry(content_key).or_insert(StoredContent {
-				value: artifact.value,
-				type_id: artifact.type_id,
-				type_name: artifact.type_name,
-			});
-			store.entities.insert(
-				EntityKey {
-					schema: artifact.schema,
-					entity: artifact.entity,
-				},
+			contents
+				.contents
+				.entry(content_key)
+				.or_insert(StoredContent {
+					value: artifact.value,
+					type_id: artifact.type_id,
+					type_name: artifact.type_name,
+				});
+			let entity_key = EntityKey {
+				schema: artifact.schema,
+				entity: artifact.entity,
+			};
+			contents
+				.producers
+				.entry(entity_key)
+				.or_insert(artifact.producer);
+			entities.insert(
+				entity_key,
 				EntityBinding {
 					producer: artifact.producer,
 					content: artifact.content,
@@ -318,14 +465,16 @@ impl ExecutionState {
 		Ok(())
 	}
 
-	fn load<T: Artifact>(&self, entity: Entity<T>) -> Result<(T, EntityObservation), ResolveError> {
-		let store = self
-			.artifacts
-			.read()
-			.map_err(|_| ResolveError::engine(EngineError::ArtifactStorePoisoned))?;
+	fn load<T: Artifact>(
+		&self,
+		content_store: &ContentStore,
+		entity: Entity<T>,
+	) -> Result<(T, EntityObservation), ResolveError> {
 		let entity_id = entity.id();
-		let binding = store
+		let binding = self
 			.entities
+			.read()
+			.map_err(|_| ResolveError::engine(EngineError::EntityStorePoisoned))?
 			.get(&EntityKey {
 				schema: T::SCHEMA_ID,
 				entity: entity_id,
@@ -337,7 +486,11 @@ impl ExecutionState {
 					entity: entity_id,
 				})
 			})?;
-		let stored = store
+		let contents = content_store
+			.contents
+			.read()
+			.map_err(|_| ResolveError::engine(EngineError::ContentStorePoisoned))?;
+		let stored = contents
 			.contents
 			.get(&ContentKey {
 				schema: T::SCHEMA_ID,
@@ -364,7 +517,7 @@ impl ExecutionState {
 		))
 	}
 
-	fn memo(
+	pub(crate) fn memo(
 		&self,
 		invocation: InvocationId,
 		query: QueryId,
@@ -411,20 +564,14 @@ fn schema_type_conflict(
 /// Internal recursive output materializer used by [`OutputValue`] implementations.
 #[doc(hidden)]
 pub struct OutputMaterializer<'a> {
-	execution: &'a ExecutionState,
 	invocation: InvocationId,
 	path: Vec<u8>,
 	staged: &'a mut Vec<StagedArtifact>,
 }
 
 impl<'a> OutputMaterializer<'a> {
-	fn root(
-		execution: &'a ExecutionState,
-		invocation: InvocationId,
-		staged: &'a mut Vec<StagedArtifact>,
-	) -> Self {
+	fn root(invocation: InvocationId, staged: &'a mut Vec<StagedArtifact>) -> Self {
 		Self {
-			execution,
 			invocation,
 			path: Vec::new(),
 			staged,
@@ -469,7 +616,6 @@ impl<'a> OutputMaterializer<'a> {
 		path.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
 		path.extend_from_slice(bytes);
 		OutputMaterializer {
-			execution: self.execution,
 			invocation: self.invocation,
 			path,
 			staged: self.staged,
@@ -483,7 +629,7 @@ pub(crate) trait ErasedResolver: Send + Sync + 'static {
 		compiler: Compiler,
 		frame: AmbientFrame,
 		invocation: InvocationId,
-		input: BoxValue,
+		input: Arc<ErasedValue>,
 	) -> BoxFuture<Result<ResolvedInvocation, ResolveError>>;
 }
 
@@ -511,10 +657,10 @@ where
 		compiler: Compiler,
 		frame: AmbientFrame,
 		invocation: InvocationId,
-		input: BoxValue,
+		input: Arc<ErasedValue>,
 	) -> BoxFuture<Result<ResolvedInvocation, ResolveError>> {
 		let input = match input.downcast::<<Q::Input as InputValue>::Resolved>() {
-			Ok(input) => *input,
+			Ok(input) => input.as_ref().clone(),
 			Err(_) => {
 				return Box::pin(async {
 					Err(ResolveError::engine(EngineError::QueryTypeMismatch {
@@ -525,13 +671,14 @@ where
 			}
 		};
 		let future = self.resolver.resolve(Input::new(input));
+		let resolver_frame = frame.clone();
 
 		Box::pin(async move {
-			let output = ScopedResolverFuture::new(future, frame).await?;
+			let output = ScopedResolverFuture::new(future, resolver_frame).await?;
 			let output = output.map_err(|error| ResolveError::resolver(Q::QUERY_ID, error))?;
+			let revision = frame.scope()?.revision.clone();
 			let mut staged = Vec::new();
-			let mut materializer =
-				OutputMaterializer::root(&compiler.inner.execution, invocation, &mut staged);
+			let mut materializer = OutputMaterializer::root(invocation, &mut staged);
 			let resolved = output.into_inner().materialize(&mut materializer)?;
 			let output_id = resolved.value_id();
 			let artifacts: Arc<[EntityObservation]> = staged
@@ -542,7 +689,9 @@ where
 					content: artifact.content,
 				})
 				.collect();
-			compiler.inner.execution.commit(staged)?;
+			revision
+				.execution
+				.commit(&compiler.inner.contents, staged)?;
 			Ok(ResolvedInvocation {
 				output: Arc::new(resolved),
 				output_id,
@@ -554,6 +703,7 @@ where
 
 struct ReadScope {
 	compiler: Compiler,
+	revision: Arc<Revision>,
 	open: AtomicBool,
 }
 
@@ -722,6 +872,7 @@ impl Compiler {
 	{
 		let scope = Arc::new(ReadScope {
 			compiler: self.clone(),
+			revision: self.current_revision(),
 			open: AtomicBool::new(true),
 		});
 		let _lifetime = ScopeLifetime(scope.clone());
@@ -746,6 +897,46 @@ impl Compiler {
 	}
 }
 
+async fn resolve_invocation(
+	compiler: &Compiler,
+	frame: &AmbientFrame,
+	invocation: InvocationId,
+	recipe: InvocationRecipe,
+) -> Result<ResolvedInvocation, ResolveError> {
+	let child = frame.child(invocation)?;
+	let resolver = compiler
+		.inner
+		.resolvers
+		.get(&recipe.query)
+		.ok_or_else(|| ResolveError::engine(EngineError::MissingResolver(recipe.query)))?;
+	let implementation = resolver.implementation;
+	let resolver = resolver.resolver.clone();
+	let revision = frame.scope()?.revision.clone();
+	if let Some(memo) = revision
+		.execution
+		.memo(invocation, recipe.query, implementation)?
+	{
+		return Ok(memo.resolution);
+	}
+	drop(revision);
+
+	let resolution = resolver
+		.resolve(compiler.clone(), child.clone(), invocation, recipe.input)
+		.await?;
+	let dependencies = child.dependencies()?;
+	let revision = frame.scope()?.revision.clone();
+	revision.execution.insert_memo(
+		invocation,
+		ResolutionMemo {
+			query: recipe.query,
+			implementation,
+			dependencies,
+			resolution: resolution.clone(),
+		},
+	)?;
+	Ok(resolution)
+}
+
 /// Invokes a typed query through the current ambient read scope.
 pub fn invoke<Q>(
 	input: <Q::Input as InputValue>::Resolved,
@@ -761,38 +952,11 @@ where
 		drop(scope);
 
 		let invocation = InvocationId::of(Q::QUERY_ID, input.value_id());
-		let child = frame.child(invocation)?;
-		let resolver = compiler
+		let recipe = compiler
 			.inner
-			.resolvers
-			.get(&Q::QUERY_ID)
-			.ok_or_else(|| ResolveError::engine(EngineError::MissingResolver(Q::QUERY_ID)))?;
-		let implementation = resolver.implementation;
-		let resolution = match compiler
-			.inner
-			.execution
-			.memo(invocation, Q::QUERY_ID, implementation)?
-		{
-			Some(memo) => memo.resolution,
-			None => {
-				let resolution = resolver
-					.resolver
-					.clone()
-					.resolve(compiler.clone(), child.clone(), invocation, Box::new(input))
-					.await?;
-				let dependencies = child.dependencies()?;
-				compiler.inner.execution.insert_memo(
-					invocation,
-					ResolutionMemo {
-						query: Q::QUERY_ID,
-						implementation,
-						dependencies,
-						resolution: resolution.clone(),
-					},
-				)?;
-				resolution
-			}
-		};
+			.contents
+			.register_invocation(invocation, Q::QUERY_ID, input)?;
+		let resolution = resolve_invocation(&compiler, &frame, invocation, recipe).await?;
 		let output = resolution
 			.output
 			.clone()
@@ -817,11 +981,75 @@ pub fn load<T: Artifact>(
 		let frame = frame?;
 		let scope = frame.scope()?;
 		let compiler = scope.compiler.clone();
+		let loaded = scope
+			.revision
+			.execution
+			.load(&compiler.inner.contents, entity);
 		drop(scope);
-		let (value, observation) = compiler.inner.execution.load(entity)?;
+		let (value, observation) = match loaded {
+			Ok(loaded) => loaded,
+			Err(error)
+				if matches!(
+					error.downcast_ref::<EngineError>(),
+					Some(EngineError::UnknownEntity { .. }),
+				) =>
+			{
+				let Some(producer) = compiler
+					.inner
+					.contents
+					.producer(T::SCHEMA_ID, entity.id())?
+				else {
+					return Err(error);
+				};
+				let Some(recipe) = compiler.inner.contents.invocation(producer)? else {
+					return Err(error);
+				};
+				resolve_invocation(&compiler, &frame, producer, recipe).await?;
+				let scope = frame.scope()?;
+				scope
+					.revision
+					.execution
+					.load(&compiler.inner.contents, entity)?
+			}
+			Err(error) => return Err(error),
+		};
 		frame.observe(ResolutionDependency::Entity(observation))?;
 		Ok(value)
 	}
+}
+
+/// Reads one service observation from the current ambient revision.
+pub fn observe<S, K, F, R>(key: K, callback: F) -> Result<R, ServiceAccessError>
+where
+	S: Service,
+	K: DependencyKey,
+	F: FnOnce(&S, &S::State) -> R,
+{
+	let frame = AmbientFrame::capture()?;
+	let scope = frame.scope()?;
+	let service = scope
+		.compiler
+		.service::<S>()
+		.ok_or(ServiceAccessError::MissingService(S::SERVICE_ID))?;
+	let state_entry = scope
+		.revision
+		.state_entry::<S>()
+		.ok_or(ServiceAccessError::MissingService(S::SERVICE_ID))?;
+	let state = state_entry
+		.typed::<S>()
+		.ok_or(ServiceAccessError::StateTypeMismatch(S::SERVICE_ID))?;
+	let generation = scope
+		.revision
+		.generation::<S>(key.value_id())
+		.ok_or(ServiceAccessError::MissingService(S::SERVICE_ID))?;
+	drop(scope);
+
+	frame.observe(ResolutionDependency::Service {
+		service: S::SERVICE_ID,
+		key: key.value_id(),
+		generation,
+	})?;
+	Ok(callback(service.as_ref(), state.as_ref()))
 }
 
 #[cfg(test)]
@@ -1217,7 +1445,7 @@ mod tests {
 
 		let invocation = InvocationId::of(Query::<u32, String>::QUERY_ID, 7_u32.value_id());
 		assert!(compiler
-			.inner
+			.current_revision()
 			.execution
 			.memo(
 				invocation,
@@ -1277,7 +1505,7 @@ mod tests {
 		let child_content = ContentId::of_bytes(b"module 7");
 		let parent_invocation = InvocationId::of(Query::<u64, String>::QUERY_ID, 7_u64.value_id());
 		let memo = compiler
-			.inner
+			.current_revision()
 			.execution
 			.memo(
 				parent_invocation,

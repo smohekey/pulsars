@@ -3,13 +3,15 @@ use std::collections::HashMap;
 use std::error::Error;
 use std::marker::PhantomData;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 
 use thiserror::Error;
 
 use crate::{
-	execution::{ErasedResolver, ErasedValue, ExecutionState, TypedResolver},
-	ImplementationId, InputValue, OutputValue, Query, QueryId, QueryShape, Resolver, Service,
+	execution::{ContentStore, ErasedResolver, ErasedValue, TypedResolver},
+	revision::{ErasedServiceState, Revision},
+	ImplementationId, InputValue, OutputValue, Query, QueryId, QueryShape, Resolver, RevisionId,
+	Service, ServiceId,
 };
 
 type BoxError = Box<dyn Error + Send + Sync + 'static>;
@@ -49,6 +51,17 @@ pub enum BuildError {
 	DuplicateService {
 		/// Diagnostic-only Rust service type name.
 		service: &'static str,
+	},
+
+	/// Two concrete service types declared the same durable service identity.
+	#[error("service identity {service_id} is declared by both `{first}` and `{duplicate}`")]
+	DuplicateServiceId {
+		/// Conflicting durable service identity.
+		service_id: ServiceId,
+		/// First process-local Rust service type name.
+		first: &'static str,
+		/// Duplicate process-local Rust service type name.
+		duplicate: &'static str,
 	},
 
 	/// More than one resolver was registered for an exact query shape.
@@ -143,16 +156,17 @@ impl CompilerBuilder {
 		let inner = Arc::new(CompilerInner {
 			ready: AtomicBool::new(false),
 			services: OnceLock::new(),
-			service_states: OnceLock::new(),
+			current: OnceLock::new(),
+			writer: Mutex::new(()),
 			resolvers,
-			execution: ExecutionState::default(),
+			contents: ContentStore::default(),
 		});
 		let weak = WeakCompiler {
 			inner: Arc::downgrade(&inner),
 		};
 
 		let mut services = HashMap::new();
-		let mut service_states = HashMap::new();
+		let mut service_states = Vec::new();
 		for factory in state.services {
 			let service_name = factory.service_name();
 			let created = factory
@@ -162,7 +176,7 @@ impl CompilerBuilder {
 					source,
 				})?;
 			services.insert(created.service_type, created.runtime);
-			service_states.insert(created.service_type, created.state);
+			service_states.push(created.state);
 		}
 
 		assert!(
@@ -170,8 +184,11 @@ impl CompilerBuilder {
 			"service registry is initialized exactly once",
 		);
 		assert!(
-			inner.service_states.set(service_states).is_ok(),
-			"service state registry is initialized exactly once",
+			inner
+				.current
+				.set(RwLock::new(Revision::initial(service_states)))
+				.is_ok(),
+			"initial compiler revision is initialized exactly once",
 		);
 		inner.ready.store(true, Ordering::Release);
 
@@ -264,16 +281,26 @@ impl Compiler {
 		self.inner.resolvers.len()
 	}
 
-	#[cfg(test)]
-	fn service_state<S: Service>(&self) -> Option<Arc<S::State>> {
+	/// Returns the storage-neutral identity of the current semantic revision.
+	#[must_use]
+	pub fn revision_id(&self) -> RevisionId {
+		self.current_revision().id()
+	}
+
+	pub(crate) fn current_revision(&self) -> Arc<Revision> {
 		self
 			.inner
-			.service_states
-			.get()?
-			.get(&TypeId::of::<S>())?
+			.current
+			.get()
+			.expect("a completed compiler has an initial revision")
+			.read()
+			.unwrap_or_else(std::sync::PoisonError::into_inner)
 			.clone()
-			.downcast()
-			.ok()
+	}
+
+	#[cfg(test)]
+	fn service_state<S: Service>(&self) -> Option<Arc<S::State>> {
+		self.current_revision().state::<S>()
 	}
 }
 
@@ -298,9 +325,10 @@ impl WeakCompiler {
 pub(crate) struct CompilerInner {
 	ready: AtomicBool,
 	services: OnceLock<HashMap<TypeId, Arc<ErasedValue>>>,
-	service_states: OnceLock<HashMap<TypeId, Arc<ErasedValue>>>,
+	pub(crate) current: OnceLock<RwLock<Arc<Revision>>>,
+	pub(crate) writer: Mutex<()>,
 	pub(crate) resolvers: HashMap<QueryId, ResolverEntry>,
-	pub(crate) execution: ExecutionState,
+	pub(crate) contents: ContentStore,
 }
 
 pub(crate) struct ResolverEntry {
@@ -317,6 +345,7 @@ struct BuilderState {
 impl BuilderState {
 	fn validate(&self) -> Result<(), BuildError> {
 		let mut services = HashMap::new();
+		let mut service_ids = HashMap::new();
 		for service in &self.services {
 			if services
 				.insert(service.service_type(), service.service_name())
@@ -324,6 +353,13 @@ impl BuilderState {
 			{
 				return Err(BuildError::DuplicateService {
 					service: service.service_name(),
+				});
+			}
+			if let Some(first) = service_ids.insert(service.service_id(), service.service_name()) {
+				return Err(BuildError::DuplicateServiceId {
+					service_id: service.service_id(),
+					first,
+					duplicate: service.service_name(),
 				});
 			}
 		}
@@ -351,6 +387,7 @@ struct ResolverDefinition {
 
 trait ErasedServiceFactory {
 	fn service_type(&self) -> TypeId;
+	fn service_id(&self) -> ServiceId;
 	fn service_name(&self) -> &'static str;
 	fn create(self: Box<Self>, compiler: WeakCompiler) -> Result<CreatedService, BoxError>;
 }
@@ -364,6 +401,10 @@ impl<S: Service> ErasedServiceFactory for ServiceFactory<S> {
 		TypeId::of::<S>()
 	}
 
+	fn service_id(&self) -> ServiceId {
+		S::SERVICE_ID
+	}
+
 	fn service_name(&self) -> &'static str {
 		type_name::<S>()
 	}
@@ -374,7 +415,7 @@ impl<S: Service> ErasedServiceFactory for ServiceFactory<S> {
 		Ok(CreatedService {
 			service_type: TypeId::of::<S>(),
 			runtime: Arc::new(runtime),
-			state: Arc::new(state),
+			state: ErasedServiceState::new::<S>(state),
 		})
 	}
 }
@@ -382,7 +423,7 @@ impl<S: Service> ErasedServiceFactory for ServiceFactory<S> {
 struct CreatedService {
 	service_type: TypeId,
 	runtime: Arc<ErasedValue>,
-	state: Arc<ErasedValue>,
+	state: ErasedServiceState,
 }
 
 #[cfg(test)]
@@ -394,8 +435,8 @@ mod tests {
 	use super::{BuildError, Compiler, ResolverImplementation};
 	use crate::{
 		Artifact, ContentId, Entity, EntityId, Input, InputValue, Many, Output, OutputMaterializer,
-		OutputValue, Query, ResolveError, SchemaId, Service, Set, ShapeId, ValueId, ValueIdentity,
-		WeakCompiler,
+		OutputValue, Query, ResolveError, RevisionId, SchemaId, Service, ServiceId, Set, ShapeId,
+		ValueId, ValueIdentity, WeakCompiler,
 	};
 
 	#[derive(Clone)]
@@ -492,8 +533,10 @@ mod tests {
 	}
 
 	impl Service for TestService {
+		const SERVICE_ID: ServiceId = ServiceId::new([41; 32]);
+
 		type Config = Config;
-		type State = Vec<String>;
+		type State = String;
 		type Error = Infallible;
 
 		fn create(
@@ -506,7 +549,7 @@ mod tests {
 					value: config.value,
 					compiler,
 				},
-				vec![String::from("initial")],
+				String::from("initial"),
 			))
 		}
 	}
@@ -527,8 +570,8 @@ mod tests {
 			compiler
 				.service_state::<TestService>()
 				.expect("state should exist")
-				.as_slice(),
-			["initial"],
+				.as_str(),
+			"initial",
 		);
 		assert!(compiler.has_resolver::<Query<Source, Ast>>());
 		assert_eq!(
@@ -537,6 +580,8 @@ mod tests {
 		);
 		assert_eq!(compiler.service_count(), 1);
 		assert_eq!(compiler.resolver_count(), 1);
+		let revision = compiler.current_revision();
+		assert_eq!(revision.id(), RevisionId::of_manifest(revision.manifest()));
 	}
 
 	#[test]
@@ -578,6 +623,8 @@ mod tests {
 		struct CountedService;
 
 		impl Service for CountedService {
+			const SERVICE_ID: ServiceId = ServiceId::new([42; 32]);
+
 			type Config = ();
 			type State = ();
 			type Error = Infallible;
@@ -597,6 +644,48 @@ mod tests {
 			Err(BuildError::DuplicateService { .. })
 		));
 		assert_eq!(CONSTRUCTIONS.load(Ordering::SeqCst), 0);
+	}
+
+	#[test]
+	fn duplicate_durable_service_identity_is_rejected() {
+		struct FirstService;
+		struct SecondService;
+
+		impl Service for FirstService {
+			const SERVICE_ID: ServiceId = ServiceId::new([44; 32]);
+
+			type Config = ();
+			type State = ();
+			type Error = Infallible;
+
+			fn create((): Self::Config, _: WeakCompiler) -> Result<(Self, Self::State), Self::Error> {
+				Ok((Self, ()))
+			}
+		}
+
+		impl Service for SecondService {
+			const SERVICE_ID: ServiceId = ServiceId::new([44; 32]);
+
+			type Config = ();
+			type State = ();
+			type Error = Infallible;
+
+			fn create((): Self::Config, _: WeakCompiler) -> Result<(Self, Self::State), Self::Error> {
+				Ok((Self, ()))
+			}
+		}
+
+		let mut builder = Compiler::builder();
+		builder
+			.service::<FirstService>(None)
+			.service::<SecondService>(None);
+		assert!(matches!(
+			builder.build(),
+			Err(BuildError::DuplicateServiceId {
+				service_id: FirstService::SERVICE_ID,
+				..
+			}),
+		));
 	}
 
 	#[test]
@@ -636,6 +725,8 @@ mod tests {
 	struct FailingService;
 
 	impl Service for FailingService {
+		const SERVICE_ID: ServiceId = ServiceId::new([43; 32]);
+
 		type Config = ();
 		type State = ();
 		type Error = ConstructionError;

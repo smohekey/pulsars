@@ -4,12 +4,26 @@ use std::marker::PhantomData;
 use std::ops::Deref;
 use std::sync::Arc;
 
+use thiserror::Error;
+
 use crate::{ContentId, EntityId, OutputMaterializer, ResolveError, SchemaId, ShapeId, ValueId};
 
 /// Stable incremental identity shared by values, entities, and composites.
 pub trait ValueIdentity {
 	/// Returns this value's domain-separated incremental identity.
 	fn value_id(&self) -> ValueId;
+}
+
+/// Immutable value which can be reconstructed from deterministic bytes.
+pub trait PersistableValue: ValueIdentity + Clone + Send + Sync + 'static {
+	/// Decode error produced by this value's codec.
+	type DecodeError: std::error::Error + Send + Sync + 'static;
+
+	/// Encodes this value deterministically.
+	fn encode(&self) -> Vec<u8>;
+
+	/// Reconstructs this value from deterministic bytes.
+	fn decode(bytes: &[u8]) -> Result<Self, Self::DecodeError>;
 }
 
 /// Immutable compiler artifact with schema-scoped content identity.
@@ -25,15 +39,17 @@ pub trait Artifact: ValueIdentity + Clone + Send + Sync + 'static {
 }
 
 /// Artifact which can be reconstructed from deterministic bytes.
-pub trait PersistableArtifact: Artifact {
-	/// Decode error produced by this artifact codec.
-	type DecodeError: std::error::Error + Send + Sync + 'static;
+pub trait PersistableArtifact: Artifact + PersistableValue {}
 
-	/// Encodes this artifact deterministically.
-	fn encode(&self) -> Vec<u8>;
+impl<T> PersistableArtifact for T where T: Artifact + PersistableValue {}
 
-	/// Reconstructs this artifact from deterministic bytes.
-	fn decode(bytes: &[u8]) -> Result<Self, Self::DecodeError>;
+/// Decode failure for framework-defined persistable scalar values.
+#[derive(Debug, Error)]
+#[non_exhaustive]
+pub enum ValueDecodeError {
+	/// A unit value was encoded with unexpected payload bytes.
+	#[error("unit value encoding must be empty")]
+	NonEmptyUnit,
 }
 
 /// Stable typed handle to one logical artifact entity.
@@ -401,6 +417,22 @@ scalar_value!(
 	b"pulsars/compiler/value/unit/v1",
 	|_: &()| []
 );
+
+impl PersistableValue for () {
+	type DecodeError = ValueDecodeError;
+
+	fn encode(&self) -> Vec<u8> {
+		Vec::new()
+	}
+
+	fn decode(bytes: &[u8]) -> Result<Self, Self::DecodeError> {
+		if bytes.is_empty() {
+			Ok(())
+		} else {
+			Err(ValueDecodeError::NonEmptyUnit)
+		}
+	}
+}
 scalar_value!(
 	bool,
 	"pulsars/compiler/shape/bool/v1",
@@ -449,6 +481,18 @@ impl OutputValue for String {
 	}
 }
 
+impl PersistableValue for String {
+	type DecodeError = std::string::FromUtf8Error;
+
+	fn encode(&self) -> Vec<u8> {
+		self.as_bytes().to_vec()
+	}
+
+	fn decode(bytes: &[u8]) -> Result<Self, Self::DecodeError> {
+		Self::from_utf8(bytes.to_vec())
+	}
+}
+
 impl ValueIdentity for Arc<str> {
 	fn value_id(&self) -> ValueId {
 		ValueId::scalar(b"pulsars/compiler/value/string/v1", self.as_bytes())
@@ -469,6 +513,18 @@ impl OutputValue for Arc<str> {
 	}
 }
 
+impl PersistableValue for Arc<str> {
+	type DecodeError = std::string::FromUtf8Error;
+
+	fn encode(&self) -> Vec<u8> {
+		self.as_bytes().to_vec()
+	}
+
+	fn decode(bytes: &[u8]) -> Result<Self, Self::DecodeError> {
+		String::from_utf8(bytes.to_vec()).map(Arc::from)
+	}
+}
+
 impl ValueIdentity for Arc<[u8]> {
 	fn value_id(&self) -> ValueId {
 		ValueId::scalar(b"pulsars/compiler/value/bytes/v1", self.as_ref())
@@ -486,6 +542,18 @@ impl OutputValue for Arc<[u8]> {
 
 	fn materialize(self, _: &mut OutputMaterializer<'_>) -> Result<Self::Resolved, ResolveError> {
 		Ok(self)
+	}
+}
+
+impl PersistableValue for Arc<[u8]> {
+	type DecodeError = std::convert::Infallible;
+
+	fn encode(&self) -> Vec<u8> {
+		self.to_vec()
+	}
+
+	fn decode(bytes: &[u8]) -> Result<Self, Self::DecodeError> {
+		Ok(Arc::from(bytes))
 	}
 }
 
@@ -540,7 +608,7 @@ tuple_value!("8"; A 0, B 1, C 2, D 3, E 4, F 5, G 6, H 7);
 mod tests {
 	use std::sync::Arc;
 
-	use super::{Many, Set, ValueIdentity};
+	use super::{Many, PersistableValue, Set, ValueDecodeError, ValueIdentity};
 
 	#[test]
 	fn many_preserves_order_and_multiplicity() {
@@ -562,5 +630,26 @@ mod tests {
 		let owned = String::from("hello");
 		let shared: Arc<str> = Arc::from("hello");
 		assert_eq!(owned.value_id(), shared.value_id());
+	}
+
+	#[test]
+	fn framework_persistable_values_round_trip_deterministically() {
+		let text = String::from("hello");
+		assert_eq!(
+			String::decode(&text.encode()).expect("string should decode"),
+			text,
+		);
+
+		let bytes: Arc<[u8]> = Arc::from([1, 2, 3]);
+		assert_eq!(
+			Arc::<[u8]>::decode(&bytes.encode()).expect("bytes should decode"),
+			bytes,
+		);
+
+		assert_eq!(<()>::decode(&[]).expect("empty unit should decode"), ());
+		assert!(matches!(
+			<()>::decode(&[1]),
+			Err(ValueDecodeError::NonEmptyUnit),
+		));
 	}
 }
