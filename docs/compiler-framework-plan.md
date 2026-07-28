@@ -2545,6 +2545,32 @@ Review gate:
 Review the current query prototype against the required contract, then implement or retain the
 smallest language-independent core.
 
+#### Stage 6.1: static compiler shell
+
+Implement only the type and construction boundary:
+
+- stable identity and artifact traits;
+- `InputValue`, `OutputValue`, and `Query<I, O>`;
+- ordinary async-function adaptation to `Resolver<Query<I, O>>`;
+- `Service`, its configuration and initial revision state;
+- `CompilerBuilder` service and resolver registration;
+- duplicate registration and fail-fast service-construction diagnostics; and
+- immutable service and resolver registries in the completed `Compiler`.
+
+This slice contains no query execution, revision publication, mutation, persistence, resolution
+memo, or content cache. Rust `TypeId` may be used only for process-local registry routing; all
+durable identities in the shell follow the explicit schema and shape contracts above.
+
+Review gate:
+
+- compile representative scalar, artifact, tuple, `Option`, `Many`, and `Set` shapes;
+- infer query shapes and resolver errors from ordinary async functions;
+- construct default and explicitly configured services with initial state;
+- reject duplicate service types and duplicate exact query shapes;
+- fail service construction without exposing a partial compiler;
+- prove completed compiler registries cannot be mutated; and
+- inspect every persisted-capable identity for accidental `TypeId` or `type_name` input.
+
 Test:
 
 - typed service and resolver registration, duplicate rejection, service construction failure, and
