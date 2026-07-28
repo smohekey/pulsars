@@ -1809,6 +1809,32 @@ uses tracked generation reads and invalidation rather than pretending to snapsho
 system. An editor-buffer service, by contrast, owns its buffer values and therefore stores them in
 revisioned service state.
 
+Resolver and application code do not receive a generic raw `S::State` accessor. Such an accessor
+would either permit untracked reads or force every read to depend on the service's entire state.
+Instead, each service exposes domain-specific ambient operations which read its pinned snapshot and
+record the precise typed key observed:
+
+```rust
+let source = read_buffer(document_id).await?;
+```
+
+The service also exposes an explicitly imported mutation extension which stages state and
+invalidation together:
+
+```rust
+use editor_service::EditorMutationExt;
+
+compiler
+    .mutate(|mutation| {
+        mutation.set_buffer(document_id, new_text)?;
+        Ok(())
+    })
+    .await?;
+```
+
+The compiler core provides lower-level typed state and dependency-key machinery to service
+implementors, while ordinary compiler and language code use these service-specific operations.
+
 Service construction is initially order-independent. A service constructor cannot inspect another
 service or invoke queries and mutations while `build` is assembling the registry; it may only
 retain its `WeakCompiler` for use after construction completes. Registration order therefore has no
@@ -2536,7 +2562,7 @@ The following should not be inferred from the prototype or silently settled duri
 - whether any future named action belongs in structural lowering rather than a language-specific
   semantic query;
 - explicit provenance override API for named actions and HIR transformations;
-- exact ambient service-state access and mutation-staging API;
+- exact core typed service-state and dependency-key machinery;
 - whether the plan needs a stable serialized format or only deterministic inspection/codegen;
 - concurrency and SCC scheduling;
 - durable cache format and compaction; and
