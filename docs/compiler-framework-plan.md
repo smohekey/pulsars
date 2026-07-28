@@ -3485,6 +3485,44 @@ Review gate:
 - keep replaceable memo selectors and publication outside this API; and
 - add no listing or deletion surface before retention policy is accepted.
 
+#### Stage 7.12: strict persistence failure propagation
+
+The initial compiler does not silently degrade an attached storage failure into an uncached
+success. Optional absence remains a cache miss, but an adapter error during an attempted load or
+store fails the affected compiler operation and remains visible through `StorageError`.
+
+After a resolver returns successfully, durable and local installation proceeds in this order:
+
+1. materialize the complete output into private staged bindings and immutable values;
+2. store every persistable artifact payload required by the resolution;
+3. when the complete resolution is persistable, store its fully encoded memo candidate last;
+4. install the local entity bindings; and
+5. publish the completed local in-memory memo.
+
+Only after all attempted durable writes succeed does the invocation return its resolved output.
+Failure leaves no successful local resolution or returned entity handle. Immutable records stored
+before a later failure may remain unreachable and are safe; retrying the invocation may encounter
+them as `StoreOutcome::Unchanged`.
+
+Non-persistable outputs skip durable storage and remain valid for the current process, but they do
+not claim durable memo reuse. A missing optional artifact or memo candidate may rerun its resolver;
+a real storage I/O error does not masquerade as absence. This keeps attached storage health
+observable and makes tests deterministic.
+
+A later explicit best-effort policy or adapter wrapper may collect and suppress derived-cache
+write failures if a concrete application needs degraded operation. The core does not introduce
+that reporting and policy surface before there is a consumer for it.
+
+Review gate:
+
+- distinguish optional absence from adapter failure;
+- store required artifact payloads before their memo candidate;
+- install local bindings and memos only after attempted durable writes succeed;
+- leave no returned handle from a failed installation;
+- allow harmless unreachable immutable records after partial storage work;
+- skip durable reuse for non-persistable outputs; and
+- add no implicit best-effort mode.
+
 Review gate:
 
 - accept its reachability, publication, corruption, and concurrent-update semantics independently
