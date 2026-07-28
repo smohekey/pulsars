@@ -39,7 +39,7 @@ pub use self::{
 		StorageError, StoreOutcome,
 	},
 	value::{
-		Artifact, Entity, InputValue, Many, OutputValue, PersistableArtifact, PersistableValue, Set,
-		ValueDecodeError, ValueIdentity,
+		Artifact, ArtifactPersistence, Durable, Entity, InputValue, Many, OutputValue,
+		PersistableArtifact, PersistableValue, Set, Transient, ValueDecodeError, ValueIdentity,
 	},
 };

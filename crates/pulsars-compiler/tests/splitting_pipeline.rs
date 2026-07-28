@@ -13,7 +13,7 @@ use std::task::{Context, Poll, Waker};
 use pulsars_compiler::{
 	invoke, load, Artifact, Compiler, ContentId, Entity, EntityId, Input, InputValue, Output,
 	OutputMaterializer, OutputValue, Query, QueryShape, ResolveError, SchemaId, Set, ShapeId,
-	ValueId, ValueIdentity,
+	Transient, ValueId, ValueIdentity,
 };
 
 fn block_on<F: Future>(future: F) -> F::Output {
@@ -69,6 +69,8 @@ macro_rules! text_artifact {
 		}
 
 		impl Artifact for $type {
+			type Persistence = Transient;
+
 			const SCHEMA_ID: SchemaId = SchemaId::new([$schema; 32]);
 
 			fn content_id(&self) -> ContentId {
@@ -113,6 +115,8 @@ impl ValueIdentity for ModuleGraph {
 }
 
 impl Artifact for ModuleGraph {
+	type Persistence = Transient;
+
 	const SCHEMA_ID: SchemaId = SchemaId::new([36; 32]);
 
 	fn content_id(&self) -> ContentId {

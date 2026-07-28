@@ -1338,8 +1338,8 @@ mod tests {
 	};
 	use crate::{
 		Artifact, Compiler, ContentId, Entity, EntityId, Input, InputValue, InvocationId, Many, Output,
-		OutputValue, Query, QueryShape, ResolverImplementation, SchemaId, Set, ShapeId, ValueId,
-		ValueIdentity,
+		OutputValue, Query, QueryShape, ResolverImplementation, SchemaId, Set, ShapeId, Transient,
+		ValueId, ValueIdentity,
 	};
 
 	fn block_on<F: Future>(future: F) -> F::Output {
@@ -1363,6 +1363,8 @@ mod tests {
 			}
 
 			impl Artifact for $type {
+				type Persistence = Transient;
+
 				const SCHEMA_ID: SchemaId = SchemaId::new([$schema; 32]);
 
 				fn content_id(&self) -> ContentId {

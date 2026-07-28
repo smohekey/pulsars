@@ -349,6 +349,8 @@ mod tests {
 	}
 
 	impl Artifact for Source {
+		type Persistence = crate::Transient;
+
 		const SCHEMA_ID: SchemaId = SchemaId::new([72; 32]);
 
 		fn content_id(&self) -> ContentId {

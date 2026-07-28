@@ -436,7 +436,7 @@ mod tests {
 	use crate::{
 		Artifact, ContentId, Entity, EntityId, Input, InputValue, Many, Output, OutputMaterializer,
 		OutputValue, Query, ResolveError, RevisionId, SchemaId, Service, ServiceId, Set, ShapeId,
-		ValueId, ValueIdentity, WeakCompiler,
+		Transient, ValueId, ValueIdentity, WeakCompiler,
 	};
 
 	#[derive(Clone)]
@@ -449,6 +449,8 @@ mod tests {
 	}
 
 	impl Artifact for Source {
+		type Persistence = Transient;
+
 		const SCHEMA_ID: SchemaId = SchemaId::new([1; 32]);
 
 		fn content_id(&self) -> ContentId {
@@ -483,6 +485,8 @@ mod tests {
 	}
 
 	impl Artifact for Ast {
+		type Persistence = Transient;
+
 		const SCHEMA_ID: SchemaId = SchemaId::new([2; 32]);
 
 		fn content_id(&self) -> ContentId {

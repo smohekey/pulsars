@@ -31,11 +31,50 @@ pub trait PersistableValue: ValueIdentity + Clone + Send + Sync + 'static {
 	fn decode(bytes: &[u8]) -> Result<Self, Self::DecodeError>;
 }
 
+/// Descriptor selecting in-process-only artifact storage.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct Transient;
+
+/// Descriptor selecting deterministic durable artifact storage.
+///
+/// Selecting this descriptor requires the artifact to implement
+/// [`PersistableValue`]:
+///
+/// ```compile_fail
+/// use pulsars_compiler::{
+///     Artifact, ContentId, Durable, SchemaId, ValueId, ValueIdentity,
+/// };
+///
+/// #[derive(Clone)]
+/// struct MissingCodec;
+///
+/// impl ValueIdentity for MissingCodec {
+///     fn value_id(&self) -> ValueId {
+///         ValueId::artifact(Self::SCHEMA_ID, self.content_id())
+///     }
+/// }
+///
+/// impl Artifact for MissingCodec {
+///     type Persistence = Durable;
+///
+///     const SCHEMA_ID: SchemaId = SchemaId::new([1; 32]);
+///
+///     fn content_id(&self) -> ContentId {
+///         ContentId::of_bytes(&[])
+///     }
+/// }
+/// ```
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct Durable;
+
 /// Immutable compiler artifact with schema-scoped content identity.
 ///
 /// The planned `Artifact` derive implements this trait together with
 /// [`ValueIdentity`], [`InputValue`], and [`OutputValue`].
 pub trait Artifact: ValueIdentity + Clone + Send + Sync + 'static {
+	/// Whether artifact contents are transient or durably reconstructible.
+	type Persistence: ArtifactPersistence<Self>;
+
 	/// Stable schema identity for this artifact kind.
 	const SCHEMA_ID: SchemaId;
 
@@ -47,6 +86,27 @@ pub trait Artifact: ValueIdentity + Clone + Send + Sync + 'static {
 pub trait PersistableArtifact: Artifact + PersistableValue {}
 
 impl<T> PersistableArtifact for T where T: Artifact + PersistableValue {}
+
+mod persistence {
+	pub trait Sealed<T: super::Artifact> {}
+}
+
+/// Sealed persistence policy accepted by one artifact type.
+///
+/// Artifact implementations select either [`Transient`] or [`Durable`].
+/// `Durable` is available only when the artifact also implements
+/// [`PersistableArtifact`].
+pub trait ArtifactPersistence<T: Artifact>: persistence::Sealed<T> + Send + Sync + 'static {}
+
+impl<T, P> ArtifactPersistence<T> for P
+where
+	T: Artifact,
+	P: persistence::Sealed<T> + Send + Sync + 'static,
+{
+}
+
+impl<T: Artifact> persistence::Sealed<T> for Transient {}
+impl<T: PersistableArtifact> persistence::Sealed<T> for Durable {}
 
 /// Decode failure for framework-defined persistable scalar values.
 #[derive(Debug, Error)]
@@ -621,7 +681,71 @@ tuple_value!("8"; A 0, B 1, C 2, D 3, E 4, F 5, G 6, H 7);
 mod tests {
 	use std::sync::Arc;
 
-	use super::{Many, PersistableValue, Set, ValueDecodeError, ValueIdentity};
+	use super::{
+		Artifact, Durable, Many, PersistableArtifact, PersistableValue, Set, Transient,
+		ValueDecodeError, ValueIdentity,
+	};
+	use crate::{CodecId, ContentId, SchemaId, ValueId};
+
+	#[derive(Clone)]
+	struct Syntax(Arc<str>);
+
+	impl ValueIdentity for Syntax {
+		fn value_id(&self) -> ValueId {
+			ValueId::artifact(Self::SCHEMA_ID, self.content_id())
+		}
+	}
+
+	impl Artifact for Syntax {
+		type Persistence = Transient;
+
+		const SCHEMA_ID: SchemaId = SchemaId::new([41; 32]);
+
+		fn content_id(&self) -> ContentId {
+			ContentId::of_bytes(self.0.as_bytes())
+		}
+	}
+
+	#[derive(Clone, Debug, Eq, PartialEq)]
+	struct Hir(Arc<str>);
+
+	impl ValueIdentity for Hir {
+		fn value_id(&self) -> ValueId {
+			ValueId::artifact(Self::SCHEMA_ID, self.content_id())
+		}
+	}
+
+	impl Artifact for Hir {
+		type Persistence = Durable;
+
+		const SCHEMA_ID: SchemaId = SchemaId::new([42; 32]);
+
+		fn content_id(&self) -> ContentId {
+			ContentId::of_bytes(self.0.as_bytes())
+		}
+	}
+
+	impl PersistableValue for Hir {
+		const CODEC_ID: CodecId = CodecId::declared("pulsars/compiler/test/hir", 1);
+
+		type DecodeError = std::string::FromUtf8Error;
+
+		fn encode(&self) -> Vec<u8> {
+			self.0.as_bytes().to_vec()
+		}
+
+		fn decode(bytes: &[u8]) -> Result<Self, Self::DecodeError> {
+			String::from_utf8(bytes.to_vec()).map(|value| Self(value.into()))
+		}
+	}
+
+	fn assert_transient<T: Artifact<Persistence = Transient>>() {}
+
+	fn assert_durable<T>()
+	where
+		T: Artifact<Persistence = Durable> + PersistableArtifact,
+	{
+	}
 
 	#[test]
 	fn many_preserves_order_and_multiplicity() {
@@ -668,5 +792,14 @@ mod tests {
 			<()>::decode(&[1]),
 			Err(ValueDecodeError::NonEmptyUnit),
 		));
+	}
+
+	#[test]
+	fn artifact_persistence_is_an_explicit_compile_time_choice() {
+		assert_transient::<Syntax>();
+		assert_durable::<Hir>();
+
+		let hir = Hir(Arc::from("command"));
+		assert_eq!(Hir::decode(&hir.encode()).expect("HIR should decode"), hir);
 	}
 }

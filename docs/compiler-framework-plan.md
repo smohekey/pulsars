@@ -969,6 +969,8 @@ trait ValueIdentity {
 }
 
 trait Artifact: ValueIdentity + Clone + Send + Sync + 'static {
+    type Persistence: ArtifactPersistence<Self>;
+
     const SCHEMA_ID: SchemaId;
 
     fn content_id(&self) -> ContentId;
@@ -995,6 +997,12 @@ would overlap with the framework's scalar and typed-entity implementations. The 
 supertrait expresses the required value-identity invariant, and the planned `Artifact` derive emits
 the corresponding `ValueIdentity`, `InputValue`, and `OutputValue` implementations together.
 Handwritten artifact types implement that same group explicitly.
+
+Artifact persistence is an explicit sealed descriptor rather than an inferred trait capability.
+The derive selects `Transient` by default; `#[artifact(persistable)]` selects `Durable` and compiles
+only when the artifact also implements `PersistableValue`. Handwritten `Artifact` implementations
+set the same associated type directly. This keeps identity independent of persistence and avoids
+runtime trait probing or a manual compiler codec catalogue.
 
 `ValueId` is a typed, domain-separated deterministic identity suitable for equality, hashing, and
 canonical ordering. `SchemaId` is the durable identity of an artifact kind's incremental-value
@@ -3598,6 +3606,29 @@ Review gate:
 - keep codec identity out of semantic value and query identity;
 - require no runtime trait probing or manual compiler codec catalogue; and
 - complete this correction before storage participates in compiler construction.
+
+#### Stage 7.15: sealed artifact persistence descriptors
+
+Introduce the artifact-leaf persistence choice without implementing recursive output memo codecs:
+
+- public zero-sized `Transient` and `Durable` descriptors;
+- a sealed public `ArtifactPersistence<T>` policy trait;
+- required `Artifact::Persistence`;
+- `Transient` support for every artifact;
+- `Durable` support only for `PersistableArtifact`; and
+- explicit transient selections for existing handwritten compiler test artifacts.
+
+The planned `Artifact` derive defaults to `Transient` and selects `Durable` only for an explicit
+`#[artifact(persistable)]` declaration. This slice adds no runtime registry, output-shape encoding,
+storage I/O, or compiler-builder integration.
+
+Review gate:
+
+- prove a non-persistable artifact can select `Transient`;
+- prove a persistable artifact can select `Durable` and round-trip its codec;
+- compile-fail a `Durable` artifact without `PersistableValue`;
+- keep policy implementation sealed while retaining public artifact extensibility; and
+- retain every existing query and mutation behavior.
 
 Stage 7 review gate:
 
