@@ -3162,6 +3162,41 @@ Review gate:
 - retain the prior local revision if refresh fails; and
 - never retry or merge the user's callback.
 
+#### Stage 7.5: mutation preflight synchronization
+
+`Compiler::mutate` synchronizes with its storage attachment before invoking the synchronous
+application callback:
+
+1. acquire the compiler's local mutation writer permit;
+2. read the storage attachment's current revision;
+3. when it differs from the compiler's local current revision, load and validate it completely;
+4. atomically install that revision as the local current revision;
+5. invoke the callback against the newly selected base; and
+6. store and compare-and-swap publish the callback's candidate.
+
+The writer permit remains held from preflight through publication or failure, so two local
+mutations cannot interleave their base selection. Existing reads remain pinned to the snapshots
+they already hold. If preflight loading fails, the callback is not invoked, the prior local
+revision remains current, and the mutation returns a storage-refresh failure.
+
+Preflight prevents avoidable work against a base already known to be stale. It does not reserve
+the durable slot: another compiler may publish after the preflight read or while the callback is
+running. The candidate publication therefore still uses exact compare-and-swap, and a losing
+publication still follows Stage 7.4's conflict-refresh behavior without replaying the callback.
+
+The durable read fits the existing API shape because `Compiler::mutate` is asynchronous while its
+callback remains synchronous. This decision does not add storage I/O to ordinary
+`Compiler::read`; read-side freshness is a separate policy.
+
+Review gate:
+
+- synchronize before selecting the callback's base revision;
+- hold the local writer permit through preflight and publication;
+- do not invoke the callback when preflight refresh fails;
+- let already-pinned reads retain their prior snapshots;
+- retain compare-and-swap for races after preflight; and
+- preserve the synchronous `FnOnce` callback contract.
+
 Review gate:
 
 - accept its reachability, publication, corruption, and concurrent-update semantics independently
