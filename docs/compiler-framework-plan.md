@@ -1835,6 +1835,22 @@ compiler
 The compiler core provides lower-level typed state and dependency-key machinery to service
 implementors, while ordinary compiler and language code use these service-specific operations.
 
+Dependency keys are independent typed values rather than one associated key type per service:
+
+```rust
+trait DependencyKey:
+    ValueIdentity + Clone + Send + Sync + 'static
+{
+}
+```
+
+A service may define several observation families, such as `BufferContentsKey(DocumentId)` and
+`BufferMetadataKey(DocumentId)`. Their `ValueIdentity` implementations use distinct stable domains,
+so durable dependency records cannot confuse observations which happen to wrap the same underlying
+identifier. Key encoding is required only when the value itself must be reconstructed; invalidation
+and memo validation can operate on the stable `ValueId`. This provides fine-grained invalidation
+without forcing a service to maintain one central key enum.
+
 Service construction is initially order-independent. A service constructor cannot inspect another
 service or invoke queries and mutations while `build` is assembling the registry; it may only
 retain its `WeakCompiler` for use after construction completes. Registration order therefore has no
@@ -2562,7 +2578,7 @@ The following should not be inferred from the prototype or silently settled duri
 - whether any future named action belongs in structural lowering rather than a language-specific
   semantic query;
 - explicit provenance override API for named actions and HIR transformations;
-- exact core typed service-state and dependency-key machinery;
+- exact core service-state read and mutation-staging primitives;
 - whether the plan needs a stable serialized format or only deterministic inspection/codegen;
 - concurrency and SCC scheduling;
 - durable cache format and compaction; and
