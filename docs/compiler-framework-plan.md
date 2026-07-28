@@ -2547,19 +2547,27 @@ smallest language-independent core.
 
 Test:
 
+- typed service and resolver registration, duplicate rejection, service construction failure, and
+  immutable post-build registries;
 - separation of stable `EntityId` from immutable `ContentId`;
 - dependency discovery and recursive validation;
 - explicit nested-query composition;
-- ambient invocation across suspension and thread migration;
-- revision-root changes;
-- externally invalidated entities whose producers return equal and changed content;
-- old and new read sessions observing their pinned entity revisions;
+- ambient invocation across suspension and thread migration inside a structured read callback;
+- rejection of ambient work which escapes its read scope;
+- caller-supplied root input identity and cardinality;
+- revisioned service-state updates published atomically with typed dependency-key invalidation;
+- concurrent snapshot reads and serialized mutation publication;
+- external-observation epoch changes across restart and watcher-continuity loss;
+- invalidated leaf resolvers which return equal and changed content;
+- old and new read callbacks observing their pinned entity and service-state revisions;
 - equal content shared across distinct entity identities;
 - fixed, optional, positional-`Many`, and value-keyed-`Set` output entity identities;
 - semantic output cutoff;
 - diagnostics-only changes;
 - implementation-version changes;
-- missing and corrupt cached artifacts;
+- in-memory memo eviction, validated durable memo reload, and non-persistable re-resolution;
+- authoritative content retention plus weak-interner and hydration-LRU behavior;
+- missing and corrupt cached memos and artifacts;
 - resolution cycles; and
 - deterministic behavior across fresh engine instances.
 
