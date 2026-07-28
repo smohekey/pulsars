@@ -1851,6 +1851,25 @@ identifier. Key encoding is required only when the value itself must be reconstr
 and memo validation can operate on the stable `ValueId`. This provides fine-grained invalidation
 without forcing a service to maintain one central key enum.
 
+Service authors access revisioned state through a scoped, dependency-recording primitive:
+
+```rust
+fn observe<S, K, F, R>(
+    key: K,
+    callback: F,
+) -> Result<R, ServiceAccessError>
+where
+    S: Service,
+    K: DependencyKey,
+    F: FnOnce(&S, &S::State) -> R;
+```
+
+`observe` requires an ambient read or resolver scope, retrieves the runtime service and its pinned
+revision state, records the current generation of `key`, and borrows runtime and state only for the
+callback. Its callback output is transparent; a service-specific operation may return its own
+`Result` and map missing-service or missing-context access failures into its domain error. Borrowed
+state cannot escape the callback.
+
 Service construction is initially order-independent. A service constructor cannot inspect another
 service or invoke queries and mutations while `build` is assembling the registry; it may only
 retain its `WeakCompiler` for use after construction completes. Registration order therefore has no
@@ -2578,7 +2597,7 @@ The following should not be inferred from the prototype or silently settled duri
 - whether any future named action belongs in structural lowering rather than a language-specific
   semantic query;
 - explicit provenance override API for named actions and HIR transformations;
-- exact core service-state read and mutation-staging primitives;
+- exact core service-state mutation-staging primitive;
 - whether the plan needs a stable serialized format or only deterministic inspection/codegen;
 - concurrency and SCC scheduling;
 - durable cache format and compaction; and
