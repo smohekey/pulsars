@@ -1646,11 +1646,14 @@ let (symbols, diagnostics) = compiler
     .await?;
 ```
 
-`read` pins the current revision, polls the callback future inside its ambient context, and releases
-the revision when the callback completes. Free `invoke` and `load` operations use that pinned
-context, and no public read-session handle can escape the callback. For one root query,
-`compiler.invoke::<Query<I, O>>(input).await` remains a convenience implemented as a
-single-invocation read callback.
+`read` pins the current revision and polls the callback future inside its ambient context. Free
+`invoke` and `load` operations use that pinned context, and no public read-session handle can escape
+the callback. The callback is a structured scope: all ambient work must complete before it returns.
+Tasks may move invocation futures to another executor task only when the callback joins them before
+completion. When the callback finishes, the context closes and releases its revision; an escaped
+future cannot retain the revision and returns a scoped-context error if subsequently polled. For
+one root query, `compiler.invoke::<Query<I, O>>(input).await` remains a convenience whose internal
+scope stays open until that invocation finishes.
 
 Module and source resolution are applications of the generic artifact model, not built-in compiler
 semantics. A language commonly makes a source value a cheap immutable clone:
@@ -1792,20 +1795,21 @@ invocable kind requires its own contract rather than being inferred from the gen
 The grammar builder's ambient scope is synchronous, but a read callback or resolver future may
 suspend and resume on another thread. The compiler must therefore install the resolution context
 around each poll of either future, not hold an ordinary scoped thread-local context across
-`.await`. An `invoke` captures an owned handle to the current context before returning its child
-future:
+`.await`. An `invoke` captures a scoped child handle before returning its future; that handle can
+access the parent context only while the structured read scope remains open:
 
 ```text
 poll resolver future
     -> install ambient resolution context
     -> resolver calls invoke::<Query<...>>(...)
-    -> child invocation captures the context
+    -> child invocation captures a scoped context handle
     -> remove ambient context before poll returns
 ```
 
 This mechanism remains executor-neutral and does not require a Tokio task-local. Arbitrarily
-spawned tasks do not implicitly inherit the context; explicit propagation and concurrent
-scheduling remain deferred.
+spawned tasks do not implicitly inherit the context. An invocation future created within the scope
+may be explicitly moved to another task and joined before the scope closes; broader context
+propagation and concurrent scheduling remain deferred.
 
 How the compiler stores heterogeneous registered resolvers after extracting their static input
 and output shapes remains an implementation decision; `Resolver` itself need not prematurely
