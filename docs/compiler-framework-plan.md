@@ -1668,6 +1668,13 @@ installing its ambient scope are infallible, so the method does not impose anoth
 Callbacks commonly return `Result` because `invoke` and `load` are fallible, while an infallible
 inspection may return a plain value.
 
+Read scopes provide snapshot isolation without taking a global read lock. A mutation may publish a
+new current revision while a callback remains active; every ambient `invoke` and `load` in that
+callback continues observing the revision pinned when `read` began. This is also true when the
+callback explicitly awaits `compiler.mutate(...)`: there is no read-your-write transition inside
+the existing scope. A subsequent read scope observes the newly published revision. Editor and
+watcher mutations therefore need not wait for ongoing compilation reads.
+
 Module and source resolution are applications of the generic artifact model, not built-in compiler
 semantics. A language commonly makes a source value a cheap immutable clone:
 
