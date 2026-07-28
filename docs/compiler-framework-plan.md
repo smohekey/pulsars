@@ -1645,7 +1645,8 @@ service instances:
 
 ```rust
 let compiler = Compiler::builder()
-    .service::<Filesystem>()
+    .service::<Filesystem>(Some(filesystem_config))
+    .service::<OtherService>(None)
     .build()?;
 ```
 
@@ -1665,11 +1666,12 @@ trait Service: Send + Sync + 'static {
 }
 ```
 
-`CompilerBuilder::service::<S>()` records `S` together with `S::Config::default()`. A configured
-registration supplies another `S::Config` value; the exact method name for that form remains open.
-Configurations are inert construction data rather than live service instances. The compiler still
-constructs the runtime service during `build`, allowing a filesystem service to select native,
-virtual, or test behavior without moving an already running service into the builder.
+`CompilerBuilder::service::<S>(config: Option<S::Config>)` records `S` and remains directly
+chainable. `None` selects `S::Config::default()`; `Some(config)` supplies the configuration
+explicitly. Configurations are inert construction data rather than live service instances. The
+compiler still constructs the runtime service during `build`, allowing a filesystem service to
+select native, virtual, or test behavior without moving an already running service into the
+builder. There is no separate service-registration configurator.
 
 `WeakCompiler` allows a service to retain access to its compiler without creating the strong
 ownership cycle that would result if the compiler-owned service retained an `Arc<Compiler>`.
@@ -2350,7 +2352,7 @@ The following should not be inferred from the prototype or silently settled duri
 - whether any future named action belongs in structural lowering rather than a language-specific
   semantic query;
 - explicit provenance override API for named actions and HIR transformations;
-- configured-service registration spelling and construction-failure aggregation;
+- service construction-failure aggregation;
 - incremental artifact and resolution-cache ownership and eviction policy;
 - whether the plan needs a stable serialized format or only deterministic inspection/codegen;
 - concurrency and SCC scheduling;
