@@ -3233,6 +3233,53 @@ Review gate:
 - leave the current revision untouched on refresh failure; and
 - let applications choose their durable freshness policy.
 
+#### Stage 7.7: asynchronous compiler construction
+
+Compiler construction uses one asynchronous `build` lifecycle for both the default in-memory
+storage and a caller-supplied durable attachment:
+
+```rust
+let compiler = Compiler::builder()
+    .storage(storage)
+    .service::<Filesystem>(Some(filesystem_config))
+    .build()
+    .await?;
+```
+
+When `.storage(...)` is absent, the builder creates a fresh in-memory storage attachment. There is
+no separate `open` operation and no compiler instance which becomes publicly usable with temporary
+default state before durable state is loaded.
+
+`build().await` performs the following sequence:
+
+1. validate and freeze resolver and service definitions;
+2. create the internal compiler shell and construct each runtime service;
+3. seal the runtime registries;
+4. read the scoped storage attachment's publication slot;
+5. load and validate the referenced revision and service states when the slot is populated;
+6. otherwise construct, store, and compare-and-swap publish the initial revision; and
+7. mark the compiler ready and return it only after one complete revision is installed.
+
+Service constructors remain synchronous and continue receiving `WeakCompiler`; they run inside the
+asynchronous build operation while invocation and mutation remain unavailable. If concurrent
+builders race to initialize an empty slot, the loser loads and validates the winner rather than
+exposing its unpublished initial state. Any construction, storage, decoding, compatibility, or
+initial-publication failure drops the incomplete shell and returns `BuildError`.
+
+Using the same lifecycle ensures that the in-memory adapter proves the persistence contract rather
+than bypassing it through a second construction path. The name remains `build` because an empty
+and an existing publication slot both construct the same ready compiler; storage population is
+not a second object lifecycle.
+
+Review gate:
+
+- make the compiler unavailable until storage initialization completes;
+- use the in-memory storage adapter by default;
+- exercise the same construction path for in-memory and durable attachments;
+- preserve fail-fast service construction and immutable registries;
+- adopt a concurrently published initial revision without replaying user code; and
+- expose neither a separate `open` phase nor transient default service state.
+
 Review gate:
 
 - accept its reachability, publication, corruption, and concurrent-update semantics independently
