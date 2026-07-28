@@ -7,8 +7,9 @@
 //! validation, semantic output cutoff, service-owned update facades, and
 //! observation-continuity reset. Resolvers may forward already-resolved
 //! outputs, allowing caller-defined roots to compose splitting pipelines
-//! without rematerializing their final artifacts. Durable storage is
-//! introduced by a later slice.
+//! without rematerializing their final artifacts. A backend-neutral storage
+//! contract and in-memory adapter are available independently; compiler
+//! integration and durable adapters follow in later slices.
 
 mod compiler;
 mod execution;
@@ -17,6 +18,7 @@ mod mutation;
 mod query;
 mod revision;
 mod service;
+mod storage;
 mod value;
 
 pub use self::{
@@ -32,6 +34,10 @@ pub use self::{
 	mutation::{MutateError, Mutation, PublishError, ServiceUpdateError},
 	query::{Input, Output, Query, QueryShape, Resolver},
 	service::{DependencyKey, MutableService, Observations, Service, ServiceAccessError},
+	storage::{
+		EncodedRecord, MemoryStorage, MemoryStorageError, PublishOutcome, RecordKey, Storage,
+		StorageError, StoreOutcome,
+	},
 	value::{
 		Artifact, Entity, InputValue, Many, OutputValue, PersistableArtifact, PersistableValue, Set,
 		ValueDecodeError, ValueIdentity,

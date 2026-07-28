@@ -3523,7 +3523,43 @@ Review gate:
 - skip durable reuse for non-persistable outputs; and
 - add no implicit best-effort mode.
 
+#### Stage 7.13: standalone storage substrate
+
+Implement the accepted storage contract independently of compiler construction and query
+execution:
+
+- public `RecordKey`, `EncodedRecord`, `StoreOutcome`, and `PublishOutcome` values;
+- a public static `Storage` trait with sendable return-position `impl Future` operations;
+- a public `MemoryStorage` adapter;
+- clones which share one publication slot;
+- new in-memory history attachments which share immutable records and memo candidates while
+  retaining independent publication slots;
+- private boxed adapter erasure; and
+- cloneable contextual `StorageError` preserving concrete adapter failures.
+
+The in-memory adapter uses separate synchronized maps for immutable records and replaceable memo
+candidates, plus one synchronized current-revision cell per history attachment. It implements no
+compiler validation or codec registry: supplied bytes are opaque to the adapter, immutable record
+conflicts are returned as `StoreOutcome::Conflict`, and later compiler integration performs the
+semantic checks accepted above.
+
+This slice deliberately leaves the existing synchronous `CompilerBuilder::build`, in-process
+revision state, and query execution unchanged. It proves the adapter contract before those systems
+depend on it and introduces no Gitana dependency.
+
 Review gate:
+
+- prove optional immutable-record absence;
+- prove first store, identical replay, and conflicting replay without overwrite;
+- keep artifact, service-state, and revision key families distinct;
+- prove memo candidate replacement;
+- prove exact empty and populated compare-and-swap behavior;
+- prove clones share a slot while new histories share only the record pool;
+- preserve and downcast a concrete failure through private erasure;
+- pass strict Clippy and rustdoc for the public API; and
+- retain all existing compiler behavior.
+
+Stage 7 review gate:
 
 - accept its reachability, publication, corruption, and concurrent-update semantics independently
   of the query engine;
