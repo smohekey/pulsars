@@ -2947,9 +2947,49 @@ Review gate:
 - retain the existing entity assignment behavior for produced outputs; and
 - keep forwarding independent of concrete compiler artifact types.
 
+#### Stage 6.8: caller-defined splitting pipeline
+
+Prove the public query API can express a fixed compiler pipeline whose concrete invocation graph
+splits according to discovered modules and reconverges at an explicit collection input:
+
+```text
+BuildRequest -> ModuleGraph
+module name  -> Source -> Ast -> Hir -> ObjectCode
+ModuleGraph  -> Set<ObjectCode>
+Set<ObjectCode> -> Executable
+BuildRequest -> Executable
+```
+
+The first seven edges are exact registered query shapes. The final root resolver composes them:
+it resolves the module graph, invokes the module branches selected by that graph, passes the
+resulting `Set<Entity<ObjectCode>>` explicitly to the link query, and forwards the linked
+executable. Pulsars defines the query, collection, entity, and invocation mechanics; every
+artifact and the import-discovery policy remain caller-defined language types and resolver code.
+
+The static shape therefore does not prescribe one global entity population. Each `BuildRequest`
+has its own invocation identity, module discovery chooses the finite branch set for that
+invocation, and unchanged module identities converge on the same branch invocations across
+different roots. `Set` gives the link input identity canonical membership semantics: order and
+duplicate discovery do not create different links, while added or removed object entities do.
+
+The complete public-API example belongs in an integration test rather than in the compiler engine.
+It should use ordinary registered resolver functions and ambient `invoke`/`load` operations only,
+so it also verifies that no private orchestration hook or language-specific framework type is
+needed.
+
+Review gate:
+
+- resolve two caller-supplied roots whose discovered module sets have different cardinalities;
+- prove shared modules retain their object entity identities across those roots;
+- prove completed shared code-generation invocations are reused rather than rerun;
+- pass the exact caller-assembled `Set<Entity<ObjectCode>>` into the link query;
+- prove the root returns the exact executable entity produced by that link invocation;
+- load both executable artifacts through the public read API;
+- prove each registered edge remains distinguished by its exact input and output shape; and
+- keep all example artifact definitions outside the compiler library API.
+
 Later Stage 6 slices must test:
 
-- caller-supplied root input identity and cardinality;
 - external-observation epoch restoration across restart;
 - diagnostics-only changes;
 - implementation-version changes;

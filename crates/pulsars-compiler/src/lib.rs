@@ -5,8 +5,10 @@
 //! in-memory query invocation, successful resolution memo reuse, immutable
 //! semantic revisions, atomic service-backed mutation, lazy cross-revision
 //! validation, semantic output cutoff, service-owned update facades, and
-//! observation-continuity reset. Durable storage is introduced by a later
-//! slice.
+//! observation-continuity reset. Resolvers may forward already-resolved
+//! outputs, allowing caller-defined roots to compose splitting pipelines
+//! without rematerializing their final artifacts. Durable storage is
+//! introduced by a later slice.
 
 mod compiler;
 mod execution;
