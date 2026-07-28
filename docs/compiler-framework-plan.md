@@ -1922,6 +1922,13 @@ identity-inconsistent durable data is corruption. Cross-process reuse is availab
 required output and dependency representation is persistable. An evicted non-persistable scalar
 result must be produced again.
 
+Completed, unpinned in-memory memos are retained in a configurable weighted LRU. Active and pinned
+memos are not eviction candidates. Memo weight is derived from the memo's own structure, including
+its dependency and output records, rather than from the separately owned artifact content to which
+those records refer. The compiler builder may override the in-memory budget, while durable memo
+storage remains independent of it. The initial numeric default is an implementation and
+benchmarking choice rather than a semantic constant.
+
 A parent resolution records each returned artifact entity together with the `ContentId` it
 observed, not the child resolution memo object. The stable entity record knows its producer. If the
 child entity is invalidated and its producer reruns to the same content, output cutoff therefore
@@ -2408,7 +2415,7 @@ The following should not be inferred from the prototype or silently settled duri
 - whether any future named action belongs in structural lowering rather than a language-specific
   semantic query;
 - explicit provenance override API for named actions and HIR transformations;
-- content-allocation ownership and the default bounded in-memory memo retention policy;
+- content-allocation ownership and eviction policy;
 - whether the plan needs a stable serialized format or only deterministic inspection/codegen;
 - concurrency and SCC scheduling;
 - durable cache format and compaction; and
