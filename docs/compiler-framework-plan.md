@@ -1014,6 +1014,14 @@ distinguishes `None` from a tagged child identity, tuples combine their member i
 order, and collections apply their declared sequence or set semantics. Equal `ValueId`s mean equal
 incremental values within the same value family.
 
+Every framework-defined inline scalar which implements `OutputValue` also implements
+`PersistableValue`. Unit uses an empty encoding, booleans use exactly one zero-or-one byte,
+integers use their fixed-width little-endian representation, strings use UTF-8, and byte slices use
+their bytes directly. Fixed-width decoders reject non-canonical lengths, boolean decoding rejects
+other byte values, and distinct numeric types declare distinct `CodecId`s. `String` and `Arc<str>`
+share both semantic and UTF-8 codec identities because their allocation strategy is not part of
+the value or its persisted representation.
+
 Neither `SchemaId` nor `ValueId` contains or persists Rust's host-build `TypeId` or `type_name`.
 Generated AST and HIR artifacts can use their generated schema fingerprints as `SCHEMA_ID`.
 Handwritten artifacts use an explicit stable schema name and semantic version:
@@ -3629,6 +3637,31 @@ Review gate:
 - compile-fail a `Durable` artifact without `PersistableValue`;
 - keep policy implementation sealed while retaining public artifact extensibility; and
 - retain every existing query and mutation behavior.
+
+#### Stage 7.16: canonical framework scalar codecs
+
+Complete deterministic persistence support for the framework's existing inline output leaves:
+
+- canonical empty unit encoding;
+- canonical one-byte boolean encoding;
+- fixed-width little-endian signed and unsigned integer encodings;
+- the existing shared UTF-8 codec for `String` and `Arc<str>`;
+- the existing direct byte codec for `Arc<[u8]>`;
+- distinct codec identities for semantically distinct numeric types; and
+- structured rejection of invalid boolean bytes and non-canonical fixed widths.
+
+This prevents an otherwise durable output such as `(Hir, u32)` from becoming transient merely
+because a framework scalar lacks a codec. It adds no additional scalar families, language-owned
+text semantics, composite persistence descriptor, memo encoding, or storage I/O.
+
+Review gate:
+
+- round-trip boundary values for every supported integer type;
+- round-trip both boolean values;
+- reject invalid boolean values and fixed-width lengths;
+- prove repeated encoding is deterministic;
+- prove signed, unsigned, and boolean codec identities remain distinct; and
+- retain shared semantic and codec identities for `String` and `Arc<str>`.
 
 Stage 7 review gate:
 

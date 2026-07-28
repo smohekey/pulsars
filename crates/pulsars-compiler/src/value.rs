@@ -115,6 +115,19 @@ pub enum ValueDecodeError {
 	/// A unit value was encoded with unexpected payload bytes.
 	#[error("unit value encoding must be empty")]
 	NonEmptyUnit,
+	/// A fixed-width scalar was encoded with the wrong number of bytes.
+	#[error("{value} encoding must contain exactly {expected} bytes, found {actual}")]
+	InvalidLength {
+		/// Framework scalar whose bytes were being decoded.
+		value: &'static str,
+		/// Required canonical width.
+		expected: usize,
+		/// Width supplied by storage.
+		actual: usize,
+	},
+	/// A boolean used a byte outside its canonical zero-or-one encoding.
+	#[error("boolean encoding byte must be 0 or 1, found {0}")]
+	InvalidBoolean(u8),
 }
 
 /// Stable typed handle to one logical artifact entity.
@@ -506,12 +519,31 @@ scalar_value!(
 	b"pulsars/compiler/value/bool/v1",
 	|value: &bool| [u8::from(*value)]
 );
-scalar_value!(
-	u8,
-	"pulsars/compiler/shape/u8/v1",
-	b"pulsars/compiler/value/u8/v1",
-	|value: &u8| [*value]
-);
+
+impl PersistableValue for bool {
+	const CODEC_ID: CodecId = CodecId::declared("pulsars/compiler/value/bool", 1);
+
+	type DecodeError = ValueDecodeError;
+
+	fn encode(&self) -> Vec<u8> {
+		vec![u8::from(*self)]
+	}
+
+	fn decode(bytes: &[u8]) -> Result<Self, Self::DecodeError> {
+		if bytes.len() != 1 {
+			return Err(ValueDecodeError::InvalidLength {
+				value: "bool",
+				expected: 1,
+				actual: bytes.len(),
+			});
+		}
+		match bytes[0] {
+			0 => Ok(false),
+			1 => Ok(true),
+			value => Err(ValueDecodeError::InvalidBoolean(value)),
+		}
+	}
+}
 
 macro_rules! integer_value {
 	($($type:ty),+ $(,)?) => {
@@ -522,11 +554,33 @@ macro_rules! integer_value {
 				concat!("pulsars/compiler/value/", stringify!($type), "/v1").as_bytes(),
 				|value: &$type| value.to_le_bytes()
 			);
+
+			impl PersistableValue for $type {
+				const CODEC_ID: CodecId = CodecId::declared(
+					concat!("pulsars/compiler/value/", stringify!($type)),
+					1,
+				);
+
+				type DecodeError = ValueDecodeError;
+
+				fn encode(&self) -> Vec<u8> {
+					self.to_le_bytes().to_vec()
+				}
+
+				fn decode(bytes: &[u8]) -> Result<Self, Self::DecodeError> {
+					let bytes = bytes.try_into().map_err(|_| ValueDecodeError::InvalidLength {
+						value: stringify!($type),
+						expected: std::mem::size_of::<$type>(),
+						actual: bytes.len(),
+					})?;
+					Ok(<$type>::from_le_bytes(bytes))
+				}
+			}
 		)+
 	};
 }
 
-integer_value!(u16, u32, u64, u128, i8, i16, i32, i64, i128);
+integer_value!(u8, u16, u32, u64, u128, i8, i16, i32, i64, i128);
 
 impl ValueIdentity for String {
 	fn value_id(&self) -> ValueId {
@@ -747,6 +801,19 @@ mod tests {
 	{
 	}
 
+	fn assert_round_trip<T>(value: T)
+	where
+		T: PersistableValue + std::fmt::Debug + Eq,
+	{
+		let first = value.encode();
+		let second = value.encode();
+		assert_eq!(first, second);
+		assert_eq!(
+			T::decode(&first).expect("framework scalar should decode"),
+			value,
+		);
+	}
+
 	#[test]
 	fn many_preserves_order_and_multiplicity() {
 		let values = Many::new(vec![3_u64, 1, 3]);
@@ -775,6 +842,29 @@ mod tests {
 
 	#[test]
 	fn framework_persistable_values_round_trip_deterministically() {
+		assert_round_trip(false);
+		assert_round_trip(true);
+		assert_round_trip(u8::MIN);
+		assert_round_trip(u8::MAX);
+		assert_round_trip(u16::MIN);
+		assert_round_trip(u16::MAX);
+		assert_round_trip(u32::MIN);
+		assert_round_trip(u32::MAX);
+		assert_round_trip(u64::MIN);
+		assert_round_trip(u64::MAX);
+		assert_round_trip(u128::MIN);
+		assert_round_trip(u128::MAX);
+		assert_round_trip(i8::MIN);
+		assert_round_trip(i8::MAX);
+		assert_round_trip(i16::MIN);
+		assert_round_trip(i16::MAX);
+		assert_round_trip(i32::MIN);
+		assert_round_trip(i32::MAX);
+		assert_round_trip(i64::MIN);
+		assert_round_trip(i64::MAX);
+		assert_round_trip(i128::MIN);
+		assert_round_trip(i128::MAX);
+
 		let text = String::from("hello");
 		assert_eq!(
 			String::decode(&text.encode()).expect("string should decode"),
@@ -792,6 +882,42 @@ mod tests {
 			<()>::decode(&[1]),
 			Err(ValueDecodeError::NonEmptyUnit),
 		));
+	}
+
+	#[test]
+	fn fixed_width_scalar_codecs_reject_non_canonical_bytes() {
+		assert!(matches!(
+			bool::decode(&[]),
+			Err(ValueDecodeError::InvalidLength {
+				value: "bool",
+				expected: 1,
+				actual: 0,
+			}),
+		));
+		assert!(matches!(
+			bool::decode(&[2]),
+			Err(ValueDecodeError::InvalidBoolean(2)),
+		));
+		assert!(matches!(
+			u32::decode(&[1, 2, 3]),
+			Err(ValueDecodeError::InvalidLength {
+				value: "u32",
+				expected: 4,
+				actual: 3,
+			}),
+		));
+	}
+
+	#[test]
+	fn scalar_codec_identities_are_type_scoped() {
+		assert_ne!(
+			<u32 as PersistableValue>::CODEC_ID,
+			<i32 as PersistableValue>::CODEC_ID,
+		);
+		assert_ne!(
+			<bool as PersistableValue>::CODEC_ID,
+			<u8 as PersistableValue>::CODEC_ID,
+		);
 	}
 
 	#[test]
