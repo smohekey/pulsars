@@ -1630,6 +1630,28 @@ current session's revisioned root bindings before invocation. That lookup yields
 determines which revisioned content is observed. Keeping root lookup separate permits old and new
 read sessions to resolve the same entity identity against their respective immutable snapshots.
 
+The public multi-operation read scope is an asynchronous callback rather than a retained session
+handle:
+
+```rust
+let (symbols, diagnostics) = compiler
+    .read(async || {
+        let symbols =
+            invoke::<Query<Module, Symbols>>(module).await?;
+        let diagnostics =
+            invoke::<Query<Module, Diagnostics>>(module).await?;
+
+        Ok((symbols, diagnostics))
+    })
+    .await?;
+```
+
+`read` pins the current revision, polls the callback future inside its ambient context, and releases
+the revision when the callback completes. Free `invoke` and `load` operations use that pinned
+context, and no public read-session handle can escape the callback. For one root query,
+`compiler.invoke::<Query<I, O>>(input).await` remains a convenience implemented as a
+single-invocation read callback.
+
 Module and source resolution are applications of the generic artifact model, not built-in compiler
 semantics. A language commonly makes a source value a cheap immutable clone:
 
@@ -1767,10 +1789,11 @@ The general verb is deliberately `invoke`, rather than `query`, so call sites do
 family. `Query<I, O>` is the only accepted invocable descriptor initially. Supporting another
 invocable kind requires its own contract rather than being inferred from the general name.
 
-The grammar builder's ambient scope is synchronous, but a resolver future may suspend and resume on
-another thread. The compiler must therefore install the resolution context around each poll of the
-resolver future, not hold an ordinary scoped thread-local context across `.await`. A nested
-`invoke` captures an owned handle to the current context before returning its child future:
+The grammar builder's ambient scope is synchronous, but a read callback or resolver future may
+suspend and resume on another thread. The compiler must therefore install the resolution context
+around each poll of either future, not hold an ordinary scoped thread-local context across
+`.await`. An `invoke` captures an owned handle to the current context before returning its child
+future:
 
 ```text
 poll resolver future
