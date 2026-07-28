@@ -1,0 +1,14 @@
+[package]
+name = "pulsars-compiler"
+description = "Language-neutral incremental compiler framework for Pulsars."
+documentation = "https://docs.rs/pulsars-compiler"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+sha2 = "0.10.9"
+thiserror = "2.0.18"

@@ -968,15 +968,15 @@ trait ValueIdentity {
     fn value_id(&self) -> ValueId;
 }
 
-trait Artifact: Clone + Send + Sync + 'static {
+trait Artifact: ValueIdentity + Clone + Send + Sync + 'static {
     const SCHEMA_ID: SchemaId;
 
     fn content_id(&self) -> ContentId;
 }
 
-impl<T: Artifact> ValueIdentity for T {
+impl ValueIdentity for Source {
     fn value_id(&self) -> ValueId {
-        ValueId::artifact(T::SCHEMA_ID, self.content_id())
+        ValueId::artifact(Self::SCHEMA_ID, self.content_id())
     }
 }
 
@@ -985,6 +985,12 @@ trait PersistableArtifact: Artifact {
     fn decode(bytes: &[u8]) -> Result<Self, DecodeError>;
 }
 ```
+
+Rust coherence does not permit these artifact implementations to be blanket implementations: they
+would overlap with the framework's scalar and typed-entity implementations. The `Artifact`
+supertrait expresses the required value-identity invariant, and the planned `Artifact` derive emits
+the corresponding `ValueIdentity`, `InputValue`, and `OutputValue` implementations together.
+Handwritten artifact types implement that same group explicitly.
 
 `ValueId` is a typed, domain-separated deterministic identity suitable for equality, hashing, and
 canonical ordering. `SchemaId` is the durable identity of an artifact kind's incremental-value
@@ -1017,8 +1023,7 @@ does not alter the Rust structure.
 The `schema` argument is mandatory. The derive does not silently incorporate `module_path!()` or
 `type_name()`, so moving or renaming a Rust type does not accidentally invalidate durable
 identities, while two intentionally distinct artifact kinds with identical structure remain
-distinct. Advanced artifact types may implement `Artifact::SCHEMA_ID` and content identity
-manually.
+distinct. Advanced artifact types may implement the artifact and value-shape traits manually.
 
 `SchemaId` changes when the artifact's identity-affecting structure or semantics change. It is
 separate from a resolver implementation version, which changes when resolution behavior changes,
@@ -1127,10 +1132,10 @@ successfully, the engine materializes that output shape: entity-backed artifacts
 while scalar-like values remain inline.
 
 ```rust
-impl<T: Artifact> OutputValue for T {
-    const SHAPE_ID: ShapeId = ShapeId::artifact(T::SCHEMA_ID);
+impl OutputValue for Ast {
+    const SHAPE_ID: ShapeId = ShapeId::artifact(Self::SCHEMA_ID);
 
-    type Resolved = Entity<T>;
+    type Resolved = Entity<Self>;
 }
 
 impl OutputValue for bool {
@@ -1225,10 +1230,10 @@ impl<I: InputValue> Input<I> {
 Entity-backed and inline leaves mirror their output representations:
 
 ```rust
-impl<T: Artifact> InputValue for T {
-    const SHAPE_ID: ShapeId = ShapeId::artifact(T::SCHEMA_ID);
+impl InputValue for Ast {
+    const SHAPE_ID: ShapeId = ShapeId::artifact(Self::SCHEMA_ID);
 
-    type Resolved = Entity<T>;
+    type Resolved = Entity<Self>;
 }
 
 impl InputValue for bool {

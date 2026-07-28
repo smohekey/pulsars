@@ -1,0 +1,495 @@
+use std::fmt;
+use std::hash::{Hash, Hasher};
+use std::marker::PhantomData;
+use std::ops::Deref;
+use std::sync::Arc;
+
+use crate::{ContentId, EntityId, SchemaId, ShapeId, ValueId};
+
+/// Stable incremental identity shared by values, entities, and composites.
+pub trait ValueIdentity {
+	/// Returns this value's domain-separated incremental identity.
+	fn value_id(&self) -> ValueId;
+}
+
+/// Immutable compiler artifact with schema-scoped content identity.
+///
+/// The planned `Artifact` derive implements this trait together with
+/// [`ValueIdentity`], [`InputValue`], and [`OutputValue`].
+pub trait Artifact: ValueIdentity + Clone + Send + Sync + 'static {
+	/// Stable schema identity for this artifact kind.
+	const SCHEMA_ID: SchemaId;
+
+	/// Returns the allocation-independent content identity.
+	fn content_id(&self) -> ContentId;
+}
+
+/// Artifact which can be reconstructed from deterministic bytes.
+pub trait PersistableArtifact: Artifact {
+	/// Decode error produced by this artifact codec.
+	type DecodeError: std::error::Error + Send + Sync + 'static;
+
+	/// Encodes this artifact deterministically.
+	fn encode(&self) -> Vec<u8>;
+
+	/// Reconstructs this artifact from deterministic bytes.
+	fn decode(bytes: &[u8]) -> Result<Self, Self::DecodeError>;
+}
+
+/// Stable typed handle to one logical artifact entity.
+pub struct Entity<T: Artifact> {
+	id: EntityId,
+	marker: PhantomData<fn() -> T>,
+}
+
+impl<T: Artifact> Entity<T> {
+	/// Constructs a typed handle from a stable logical identity.
+	#[must_use]
+	pub const fn new(id: EntityId) -> Self {
+		Self {
+			id,
+			marker: PhantomData,
+		}
+	}
+
+	/// Returns the untyped logical entity identity.
+	#[must_use]
+	pub const fn id(self) -> EntityId {
+		self.id
+	}
+}
+
+impl<T: Artifact> Clone for Entity<T> {
+	fn clone(&self) -> Self {
+		*self
+	}
+}
+
+impl<T: Artifact> Copy for Entity<T> {}
+
+impl<T: Artifact> PartialEq for Entity<T> {
+	fn eq(&self, other: &Self) -> bool {
+		self.id == other.id
+	}
+}
+
+impl<T: Artifact> Eq for Entity<T> {}
+
+impl<T: Artifact> PartialOrd for Entity<T> {
+	fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+		Some(self.cmp(other))
+	}
+}
+
+impl<T: Artifact> Ord for Entity<T> {
+	fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+		self.id.cmp(&other.id)
+	}
+}
+
+impl<T: Artifact> Hash for Entity<T> {
+	fn hash<H: Hasher>(&self, state: &mut H) {
+		self.id.hash(state);
+	}
+}
+
+impl<T: Artifact> fmt::Debug for Entity<T> {
+	fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+		formatter
+			.debug_tuple("Entity")
+			.field(&T::SCHEMA_ID)
+			.field(&self.id)
+			.finish()
+	}
+}
+
+impl<T: Artifact> ValueIdentity for Entity<T> {
+	fn value_id(&self) -> ValueId {
+		ValueId::entity(T::SCHEMA_ID, self.id)
+	}
+}
+
+/// Value shape accepted by a resolver input.
+pub trait InputValue: Clone + Send + Sync + 'static {
+	/// Stable identity of this complete input shape.
+	const SHAPE_ID: ShapeId;
+
+	/// Representation supplied to one resolver invocation.
+	type Resolved: ValueIdentity + Clone + Send + Sync + 'static;
+}
+
+/// Value shape produced by a successful resolver.
+pub trait OutputValue: ValueIdentity + Clone + Send + Sync + 'static {
+	/// Stable identity of this complete output shape.
+	const SHAPE_ID: ShapeId;
+
+	/// Representation returned after engine materialization.
+	type Resolved: ValueIdentity + Clone + Send + Sync + 'static;
+}
+
+/// Ordered, multiplicity-preserving collection shape.
+#[derive(Clone, Debug)]
+pub struct Many<T>(Arc<[T]>);
+
+impl<T> Many<T> {
+	/// Constructs an ordered collection.
+	#[must_use]
+	pub fn new(values: impl Into<Vec<T>>) -> Self {
+		Self(values.into().into())
+	}
+
+	/// Returns the number of members.
+	#[must_use]
+	pub fn len(&self) -> usize {
+		self.0.len()
+	}
+
+	/// Returns true when this collection has no members.
+	#[must_use]
+	pub fn is_empty(&self) -> bool {
+		self.0.is_empty()
+	}
+
+	/// Iterates over members in their declared order.
+	pub fn iter(&self) -> std::slice::Iter<'_, T> {
+		self.0.iter()
+	}
+}
+
+impl<T> Deref for Many<T> {
+	type Target = [T];
+
+	fn deref(&self) -> &Self::Target {
+		&self.0
+	}
+}
+
+impl<T: ValueIdentity> PartialEq for Many<T> {
+	fn eq(&self, other: &Self) -> bool {
+		self
+			.iter()
+			.map(ValueIdentity::value_id)
+			.eq(other.iter().map(ValueIdentity::value_id))
+	}
+}
+
+impl<T: ValueIdentity> Eq for Many<T> {}
+
+impl<T> From<Vec<T>> for Many<T> {
+	fn from(values: Vec<T>) -> Self {
+		Self::new(values)
+	}
+}
+
+impl<T> FromIterator<T> for Many<T> {
+	fn from_iter<I: IntoIterator<Item = T>>(iter: I) -> Self {
+		Self::new(iter.into_iter().collect::<Vec<_>>())
+	}
+}
+
+impl<T: ValueIdentity> ValueIdentity for Many<T> {
+	fn value_id(&self) -> ValueId {
+		ValueId::composite(
+			b"pulsars/compiler/value/many/v1",
+			self.iter().map(ValueIdentity::value_id),
+		)
+	}
+}
+
+impl<T: InputValue> InputValue for Many<T> {
+	const SHAPE_ID: ShapeId = ShapeId::composite("many", &[T::SHAPE_ID]);
+	type Resolved = Many<T::Resolved>;
+}
+
+impl<T: OutputValue> OutputValue for Many<T> {
+	const SHAPE_ID: ShapeId = ShapeId::composite("many", &[T::SHAPE_ID]);
+	type Resolved = Many<T::Resolved>;
+}
+
+/// Canonically ordered, identity-deduplicated collection shape.
+#[derive(Clone, Debug)]
+pub struct Set<T>(Arc<[T]>);
+
+impl<T: ValueIdentity> Set<T> {
+	/// Constructs a canonical set ordered and deduplicated by stable value identity.
+	#[must_use]
+	pub fn new(values: impl Into<Vec<T>>) -> Self {
+		let mut values: Vec<(ValueId, T)> = values
+			.into()
+			.into_iter()
+			.map(|value| (value.value_id(), value))
+			.collect();
+		values.sort_by_key(|(identity, _)| *identity);
+		values.dedup_by_key(|(identity, _)| *identity);
+		Self(
+			values
+				.into_iter()
+				.map(|(_, value)| value)
+				.collect::<Vec<_>>()
+				.into(),
+		)
+	}
+
+	/// Returns the number of canonical members.
+	#[must_use]
+	pub fn len(&self) -> usize {
+		self.0.len()
+	}
+
+	/// Returns true when this set has no members.
+	#[must_use]
+	pub fn is_empty(&self) -> bool {
+		self.0.is_empty()
+	}
+
+	/// Iterates over members in canonical identity order.
+	pub fn iter(&self) -> std::slice::Iter<'_, T> {
+		self.0.iter()
+	}
+}
+
+impl<T> Deref for Set<T> {
+	type Target = [T];
+
+	fn deref(&self) -> &Self::Target {
+		&self.0
+	}
+}
+
+impl<T: ValueIdentity> PartialEq for Set<T> {
+	fn eq(&self, other: &Self) -> bool {
+		self
+			.iter()
+			.map(ValueIdentity::value_id)
+			.eq(other.iter().map(ValueIdentity::value_id))
+	}
+}
+
+impl<T: ValueIdentity> Eq for Set<T> {}
+
+impl<T: ValueIdentity> From<Vec<T>> for Set<T> {
+	fn from(values: Vec<T>) -> Self {
+		Self::new(values)
+	}
+}
+
+impl<T: ValueIdentity> FromIterator<T> for Set<T> {
+	fn from_iter<I: IntoIterator<Item = T>>(iter: I) -> Self {
+		Self::new(iter.into_iter().collect::<Vec<_>>())
+	}
+}
+
+impl<T: ValueIdentity> ValueIdentity for Set<T> {
+	fn value_id(&self) -> ValueId {
+		ValueId::composite(
+			b"pulsars/compiler/value/set/v1",
+			self.iter().map(ValueIdentity::value_id),
+		)
+	}
+}
+
+impl<T: InputValue> InputValue for Set<T> {
+	const SHAPE_ID: ShapeId = ShapeId::composite("set", &[T::SHAPE_ID]);
+	type Resolved = Set<T::Resolved>;
+}
+
+impl<T: OutputValue> OutputValue for Set<T> {
+	const SHAPE_ID: ShapeId = ShapeId::composite("set", &[T::SHAPE_ID]);
+	type Resolved = Set<T::Resolved>;
+}
+
+impl<T: ValueIdentity> ValueIdentity for Option<T> {
+	fn value_id(&self) -> ValueId {
+		match self {
+			Some(value) => {
+				ValueId::composite(b"pulsars/compiler/value/option/some/v1", [value.value_id()])
+			}
+			None => ValueId::composite(b"pulsars/compiler/value/option/none/v1", std::iter::empty()),
+		}
+	}
+}
+
+impl<T: InputValue> InputValue for Option<T> {
+	const SHAPE_ID: ShapeId = ShapeId::composite("option", &[T::SHAPE_ID]);
+	type Resolved = Option<T::Resolved>;
+}
+
+impl<T: OutputValue> OutputValue for Option<T> {
+	const SHAPE_ID: ShapeId = ShapeId::composite("option", &[T::SHAPE_ID]);
+	type Resolved = Option<T::Resolved>;
+}
+
+impl<T: ValueIdentity> ValueIdentity for Arc<T> {
+	fn value_id(&self) -> ValueId {
+		self.as_ref().value_id()
+	}
+}
+
+macro_rules! scalar_value {
+	($type:ty, $shape:expr, $domain:expr, $bytes:expr) => {
+		impl ValueIdentity for $type {
+			fn value_id(&self) -> ValueId {
+				let bytes = $bytes(self);
+				ValueId::scalar($domain, bytes.as_ref())
+			}
+		}
+
+		impl InputValue for $type {
+			const SHAPE_ID: ShapeId = ShapeId::named($shape);
+			type Resolved = Self;
+		}
+
+		impl OutputValue for $type {
+			const SHAPE_ID: ShapeId = ShapeId::named($shape);
+			type Resolved = Self;
+		}
+	};
+}
+
+scalar_value!(
+	(),
+	"pulsars/compiler/shape/unit/v1",
+	b"pulsars/compiler/value/unit/v1",
+	|_: &()| []
+);
+scalar_value!(
+	bool,
+	"pulsars/compiler/shape/bool/v1",
+	b"pulsars/compiler/value/bool/v1",
+	|value: &bool| [u8::from(*value)]
+);
+scalar_value!(
+	u8,
+	"pulsars/compiler/shape/u8/v1",
+	b"pulsars/compiler/value/u8/v1",
+	|value: &u8| [*value]
+);
+
+macro_rules! integer_value {
+	($($type:ty),+ $(,)?) => {
+		$(
+			scalar_value!(
+				$type,
+				concat!("pulsars/compiler/shape/", stringify!($type), "/v1"),
+				concat!("pulsars/compiler/value/", stringify!($type), "/v1").as_bytes(),
+				|value: &$type| value.to_le_bytes()
+			);
+		)+
+	};
+}
+
+integer_value!(u16, u32, u64, u128, i8, i16, i32, i64, i128);
+
+impl ValueIdentity for String {
+	fn value_id(&self) -> ValueId {
+		ValueId::scalar(b"pulsars/compiler/value/string/v1", self.as_bytes())
+	}
+}
+
+impl InputValue for String {
+	const SHAPE_ID: ShapeId = ShapeId::named("pulsars/compiler/shape/string/v1");
+	type Resolved = Self;
+}
+
+impl OutputValue for String {
+	const SHAPE_ID: ShapeId = ShapeId::named("pulsars/compiler/shape/string/v1");
+	type Resolved = Self;
+}
+
+impl ValueIdentity for Arc<str> {
+	fn value_id(&self) -> ValueId {
+		ValueId::scalar(b"pulsars/compiler/value/string/v1", self.as_bytes())
+	}
+}
+
+impl InputValue for Arc<str> {
+	const SHAPE_ID: ShapeId = ShapeId::named("pulsars/compiler/shape/string/v1");
+	type Resolved = Self;
+}
+
+impl OutputValue for Arc<str> {
+	const SHAPE_ID: ShapeId = ShapeId::named("pulsars/compiler/shape/string/v1");
+	type Resolved = Self;
+}
+
+impl ValueIdentity for Arc<[u8]> {
+	fn value_id(&self) -> ValueId {
+		ValueId::scalar(b"pulsars/compiler/value/bytes/v1", self.as_ref())
+	}
+}
+
+impl InputValue for Arc<[u8]> {
+	const SHAPE_ID: ShapeId = ShapeId::named("pulsars/compiler/shape/bytes/v1");
+	type Resolved = Self;
+}
+
+impl OutputValue for Arc<[u8]> {
+	const SHAPE_ID: ShapeId = ShapeId::named("pulsars/compiler/shape/bytes/v1");
+	type Resolved = Self;
+}
+
+macro_rules! tuple_value {
+	($domain:literal; $($type:ident $index:tt),+ $(,)?) => {
+		impl<$($type: ValueIdentity),+> ValueIdentity for ($($type,)+) {
+			fn value_id(&self) -> ValueId {
+				ValueId::composite(
+					concat!("pulsars/compiler/value/tuple/", $domain, "/v1").as_bytes(),
+					[$(self.$index.value_id()),+],
+				)
+			}
+		}
+
+		impl<$($type: InputValue),+> InputValue for ($($type,)+) {
+			const SHAPE_ID: ShapeId = ShapeId::composite(
+				concat!("tuple/", $domain),
+				&[$($type::SHAPE_ID),+],
+			);
+			type Resolved = ($($type::Resolved,)+);
+		}
+
+		impl<$($type: OutputValue),+> OutputValue for ($($type,)+) {
+			const SHAPE_ID: ShapeId = ShapeId::composite(
+				concat!("tuple/", $domain),
+				&[$($type::SHAPE_ID),+],
+			);
+			type Resolved = ($($type::Resolved,)+);
+		}
+	};
+}
+
+tuple_value!("2"; A 0, B 1);
+tuple_value!("3"; A 0, B 1, C 2);
+tuple_value!("4"; A 0, B 1, C 2, D 3);
+tuple_value!("5"; A 0, B 1, C 2, D 3, E 4);
+tuple_value!("6"; A 0, B 1, C 2, D 3, E 4, F 5);
+tuple_value!("7"; A 0, B 1, C 2, D 3, E 4, F 5, G 6);
+tuple_value!("8"; A 0, B 1, C 2, D 3, E 4, F 5, G 6, H 7);
+
+#[cfg(test)]
+mod tests {
+	use std::sync::Arc;
+
+	use super::{Many, Set, ValueIdentity};
+
+	#[test]
+	fn many_preserves_order_and_multiplicity() {
+		let values = Many::new(vec![3_u64, 1, 3]);
+		assert_eq!(&*values, &[3, 1, 3]);
+		assert_ne!(values.value_id(), Many::new(vec![1_u64, 3, 3]).value_id());
+	}
+
+	#[test]
+	fn set_canonicalizes_order_and_duplicates() {
+		let left = Set::new(vec![3_u64, 1, 3]);
+		let right = Set::new(vec![1_u64, 3]);
+		assert_eq!(left, right);
+		assert_eq!(left.value_id(), right.value_id());
+	}
+
+	#[test]
+	fn arc_string_and_string_share_semantic_identity() {
+		let owned = String::from("hello");
+		let shared: Arc<str> = Arc::from("hello");
+		assert_eq!(owned.value_id(), shared.value_id());
+	}
+}
