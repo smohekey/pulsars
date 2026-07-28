@@ -2991,12 +2991,18 @@ Review gate:
 Later Stage 6 slices must test:
 
 - external-observation epoch restoration across restart;
-- diagnostics-only changes;
 - implementation-version changes;
 - in-memory memo eviction, validated durable memo reload, and non-persistable re-resolution;
 - authoritative content retention plus weak-interner and hydration-LRU behavior;
 - missing and corrupt cached memos and artifacts;
 - deterministic behavior across fresh engine instances.
+
+A diagnostics-only change is not a standalone framework milestone. If diagnostics are a pure
+function of an unchanged semantic artifact, they do not change. Separate output-entity dependency
+isolation should instead be exercised when a natural language-owned case exists, such as distinct
+malformed inputs recovering to the same semantic artifact or an explicit diagnostic-policy
+change. Current source spans remain presentation-time data resolved from retained anchors and do
+not manufacture a diagnostic content change.
 
 Review gate:
 
