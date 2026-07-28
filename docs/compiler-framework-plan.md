@@ -1702,6 +1702,15 @@ application-owned resources such as watchers may therefore retain a service acro
 without introducing registry lifetimes. The reverse link remains `WeakCompiler`, so the
 compiler-owned service cannot create a strong ownership cycle.
 
+```rust
+fn service<S: Service>(&self) -> Option<std::sync::Arc<S>>;
+```
+
+Service absence is a valid property of a compiler configuration, so generic typed lookup returns
+`Option` rather than panicking or manufacturing a registry error. An operation which requires a
+particular service, such as `read_file` or `FileMutationExt::invalidate_file`, translates `None`
+into its own domain-specific error.
+
 Service construction is initially order-independent. A service constructor cannot inspect another
 service or invoke queries and mutations while `build` is assembling the registry; it may only
 retain its `WeakCompiler` for use after construction completes. Registration order therefore has no
