@@ -1693,6 +1693,13 @@ real service later requires construction-time dependencies, those dependencies m
 explicitly as types so the builder can validate their presence, topologically order construction,
 and reject cycles. The initial API does not provide that mechanism speculatively.
 
+Service construction is fail-fast. When one `Service::create` call fails, `build` stops, drops
+services already constructed for that incomplete compiler, and returns a compiler build error
+which erases the concrete service error while preserving it as a downcastable source. The service's
+Rust type name may be included as diagnostic context because it is not used as persisted identity.
+The builder does not continue creating services merely to aggregate additional failures after the
+compiler is already known to be unusable.
+
 The general verb is deliberately `invoke`, rather than `query`, so call sites do not repeat
 `query::<Query<...>>` and the ambient mechanism is not needlessly named after its first descriptor
 family. `Query<I, O>` is the only accepted invocable descriptor initially. Supporting another
@@ -2352,7 +2359,6 @@ The following should not be inferred from the prototype or silently settled duri
 - whether any future named action belongs in structural lowering rather than a language-specific
   semantic query;
 - explicit provenance override API for named actions and HIR transformations;
-- service construction-failure aggregation;
 - incremental artifact and resolution-cache ownership and eviction policy;
 - whether the plan needs a stable serialized format or only deterministic inspection/codegen;
 - concurrency and SCC scheduling;
