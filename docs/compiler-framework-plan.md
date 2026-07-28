@@ -1870,6 +1870,40 @@ callback. Its callback output is transparent; a service-specific operation may r
 `Result` and map missing-service or missing-context access failures into its domain error. Borrowed
 state cannot escape the callback.
 
+Service authors stage owned state changes through a nested scoped update:
+
+```rust
+fn update<S, F, R, E>(
+    &mut self,
+    callback: F,
+) -> Result<R, ServiceUpdateError<E>>
+where
+    S: Service,
+    F: FnOnce(&mut ServiceUpdate<'_, S>) -> Result<R, E>;
+```
+
+For example, a service-specific mutation extension may implement its operation with:
+
+```rust
+mutation.update::<EditorBuffers, _, _, _>(|update| {
+    update
+        .state_mut()
+        .insert(document_id, new_text);
+    update.invalidate(BufferContentsKey(document_id));
+
+    Ok(())
+})?;
+```
+
+`update` clones the service's already staged state, or its base-revision state on first access, into
+a private candidate. `ServiceUpdate` provides scoped access to the runtime service, mutable
+candidate state, and `invalidate<K: DependencyKey>(key)`. It may collect any number of differently
+typed dependency keys. Successful return stages the candidate and all key invalidations together;
+callback failure discards both while preserving state staged before this update call. A later
+update of the same service begins from the successfully staged state. Obtaining mutable state marks
+the candidate as changed, and successful completion then requires at least one invalidated key.
+Service-specific methods such as `mutation.set_buffer(...)` hide this lower-level machinery.
+
 Service construction is initially order-independent. A service constructor cannot inspect another
 service or invoke queries and mutations while `build` is assembling the registry; it may only
 retain its `WeakCompiler` for use after construction completes. Registration order therefore has no
@@ -2597,7 +2631,6 @@ The following should not be inferred from the prototype or silently settled duri
 - whether any future named action belongs in structural lowering rather than a language-specific
   semantic query;
 - explicit provenance override API for named actions and HIR transformations;
-- exact core service-state mutation-staging primitive;
 - whether the plan needs a stable serialized format or only deterministic inspection/codegen;
 - concurrency and SCC scheduling;
 - durable cache format and compaction; and
