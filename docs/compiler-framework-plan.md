@@ -1789,6 +1789,20 @@ Service absence is a valid property of a compiler configuration, so generic type
 particular service, such as `read_file` or `FileMutationExt::invalidate_file`, translates `None`
 into its own domain-specific error.
 
+The constructed `Arc<S>` is immutable runtime logic and configuration, not independently mutable
+resolver-visible state. A service which owns changing data also has an immutable state snapshot
+associated with each compiler revision. Ambient service operations read the snapshot belonging to
+the current read scope. Service-specific mutation extensions stage a new snapshot or delta together
+with the external-key invalidations caused by that change; successful publication exposes both in
+one revision, while callback or publication failure exposes neither. A read scope pinned to an
+older revision continues observing its older service snapshot.
+
+Services must not mutate resolver-visible owned data behind this revision mechanism. A real
+filesystem is different: its bytes remain externally owned observations, so the filesystem service
+uses tracked generation reads and invalidation rather than pretending to snapshot the operating
+system. An editor-buffer service, by contrast, owns its buffer values and therefore stores them in
+revisioned service state.
+
 Service construction is initially order-independent. A service constructor cannot inspect another
 service or invoke queries and mutations while `build` is assembling the registry; it may only
 retain its `WeakCompiler` for use after construction completes. Registration order therefore has no
@@ -2516,6 +2530,7 @@ The following should not be inferred from the prototype or silently settled duri
 - whether any future named action belongs in structural lowering rather than a language-specific
   semantic query;
 - explicit provenance override API for named actions and HIR transformations;
+- exact typed service-state and service-mutation extension API;
 - whether the plan needs a stable serialized format or only deterministic inspection/codegen;
 - concurrency and SCC scheduling;
 - durable cache format and compaction; and
