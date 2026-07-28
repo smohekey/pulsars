@@ -1088,6 +1088,17 @@ store. Authoritative in-memory-only allocations are excluded because no independ
 can reconstruct them. The stored encoded length is the initial weight approximation for reloadable
 content, while the concrete default budget remains an implementation benchmarking choice.
 
+Authoritative in-memory content uses revision-scoped ownership rather than LRU retention. Every
+clean entity binding in the current revision retains its content record, pinned older revisions
+retain the records required by their snapshots, and in-flight production retains newly created
+content until its success or failure is settled. A dirty binding need retain only its previous
+`ContentId`, because loading it must rerun its producer before accessing content. Resolution memos
+do not retain authoritative content; unavailable output content makes durable memo reuse a cache
+miss. Once no live revision, clean binding, or in-flight operation retains an in-memory content
+record, it may be reclaimed. Implementations may express this with revision-scoped leases or
+reference counts without changing the public `EntityId -> ContentId` model. Durable stores apply
+their separately accepted reachability and compaction policy.
+
 Output shape and resolved representation are related by `OutputValue`:
 
 ```rust
@@ -2433,7 +2444,6 @@ The following should not be inferred from the prototype or silently settled duri
 - whether any future named action belongs in structural lowering rather than a language-specific
   semantic query;
 - explicit provenance override API for named actions and HIR transformations;
-- authoritative content reachability and reclamation policy;
 - whether the plan needs a stable serialized format or only deterministic inspection/codegen;
 - concurrency and SCC scheduling;
 - durable cache format and compaction; and
