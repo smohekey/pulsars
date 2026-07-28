@@ -3280,6 +3280,50 @@ Review gate:
 - adopt a concurrently published initial revision without replaying user code; and
 - expose neither a separate `open` phase nor transient default service state.
 
+#### Stage 7.8: static adapter trait and private erasure
+
+The public storage implementation contract is statically dispatched and permits natural
+sendable asynchronous methods:
+
+```rust
+trait Storage: Send + Sync + 'static {
+    type Error: std::error::Error + Send + Sync + 'static;
+
+    fn current_revision(
+        &self,
+    ) -> impl std::future::Future<
+        Output = Result<Option<RevisionId>, Self::Error>,
+    > + Send;
+
+    // Other semantic record operations follow the same pattern.
+}
+```
+
+`CompilerBuilder::storage<S: Storage>(storage: S)` is generic only at the attachment boundary. It
+wraps `S` in a private object-safe adapter whose methods return boxed sendable futures. The
+completed compiler stores that erased adapter, so `Compiler`, `WeakCompiler`, services, resolvers,
+queries, and ambient operations remain independent of the concrete storage type.
+
+This deliberately does not promise public `dyn Storage`: return-position `impl Future` keeps
+adapter implementations straightforward but is not object-safe. The framework performs the one
+required erasure internally, where it can also attach operation context and preserve the concrete
+adapter error. Implementations may use `async fn` or return explicit async blocks without manually
+boxing every operation.
+
+The storage I/O boundary already performs dynamic dispatch and asynchronous work, so one boxed
+future per operation is an acceptable initial cost. The design introduces neither an
+`async-trait` dependency nor a storage type parameter across the compiler API. A later measured
+optimization may change the private erasure without changing adapter implementations.
+
+Review gate:
+
+- implement the public trait without boxed futures or `async-trait`;
+- require every returned storage future to be `Send`;
+- erase the adapter exactly once during builder attachment;
+- retain a non-generic `Compiler` and `WeakCompiler`;
+- preserve concrete adapter errors through erasure; and
+- keep the dynamic representation private.
+
 Review gate:
 
 - accept its reachability, publication, corruption, and concurrent-update semantics independently
