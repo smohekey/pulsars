@@ -1916,39 +1916,53 @@ callback. Its callback output is transparent; a service-specific operation may r
 `Result` and map missing-service or missing-context access failures into its domain error. Borrowed
 state cannot escape the callback.
 
-Service authors stage owned state changes through a nested scoped update:
+Services which expose revisioned state changes implement a separate capability:
 
 ```rust
-fn update<S, F, R, E>(
-    &mut self,
-    callback: F,
-) -> Result<R, ServiceUpdateError<E>>
-where
-    S: Service,
-    F: FnOnce(&mut ServiceUpdate<'_, S>) -> Result<R, E>;
+trait MutableService: Service {
+    type Update<'a>
+    where
+        Self: 'a;
+
+    fn update<'a>(
+        &'a self,
+        state: &'a mut Self::State,
+        observations: Observations<'a, Self>,
+    ) -> Self::Update<'a>;
+}
 ```
 
-For example, a service-specific mutation extension may implement its operation with:
+The service-defined facade owns the public mutation vocabulary:
 
 ```rust
-mutation.update::<EditorBuffers, _, _, _>(|update| {
-    update
-        .state_mut()
-        .insert(document_id, new_text);
-    update.invalidate(BufferContentsKey(document_id));
+struct EditorBuffersUpdate<'a> {
+    state: &'a mut EditorBuffersState,
+    observations: Observations<'a, EditorBuffers>,
+}
 
+impl EditorBuffersUpdate<'_> {
+    fn set_buffer(&mut self, document_id: DocumentId, text: Arc<str>) {
+        self.state.insert(document_id, text);
+        self.observations
+            .invalidate(BufferContentsKey(document_id));
+    }
+}
+
+mutation.update::<EditorBuffers, _, _, _>(|buffers| {
+    buffers.set_buffer(document_id, new_text);
     Ok(())
 })?;
 ```
 
 `update` clones the service's already staged state, or its base-revision state on first access, into
-a private candidate. `ServiceUpdate` provides scoped access to the runtime service, mutable
-candidate state, and `invalidate<K: DependencyKey>(key)`. It may collect any number of differently
-typed dependency keys. Successful return stages the candidate and all key invalidations together;
-callback failure discards both while preserving state staged before this update call. A later
-update of the same service begins from the successfully staged state. Obtaining mutable state marks
-the candidate as changed, and successful completion then requires at least one invalidated key.
-Service-specific methods such as `mutation.set_buffer(...)` hide this lower-level machinery.
+a private candidate, then asks the runtime service to construct its GAT facade over that state and a
+scoped `Observations<S>` capability. The generic API never exposes raw mutable service state.
+Successful return compares the old and new state `ValueId`, then stages the candidate and its
+observation changes together. Callback failure discards both while preserving state staged before
+this update call. A later update of the same service begins from the successfully staged state. A
+semantic state change with neither keyed invalidation nor namespace reset is rejected as a service
+implementation bug. Services with no state-changing API implement only `Service`, avoiding a
+meaningless update type.
 
 Invalidation without an owned state change uses the same staged dependency-key mechanism:
 
@@ -1966,7 +1980,18 @@ making memos which observed an earlier generation dirty; callback or publication
 its prior generation unchanged. Invalidating a key with no current in-memory dependents remains
 meaningful because a durable memo may still contain the earlier observation. Service-specific
 extensions perform fallible domain work such as path canonicalization before calling this
-primitive. `ServiceUpdate<S>::invalidate` delegates to the same staged operation.
+primitive. `Observations<S>::invalidate` records the scoped equivalent inside a service facade.
+
+Loss of observation continuity uses a service-wide reset:
+
+```rust
+mutation.reset_observations::<Filesystem>();
+```
+
+`Observations<S>::reset` provides the same operation to service-defined update methods. One reset
+installs a fresh observation epoch and clears that service's key-generation map. It subsumes all
+keyed invalidations for the same service in that mutation regardless of call order, so repeated
+resets and mixed keyed invalidations have one canonical revision representation.
 
 Dependency generations are opaque values with the semantic components:
 
@@ -2829,10 +2854,45 @@ Review gate:
 - retain snapshot isolation for pinned predecessor reads; and
 - keep durable candidate hydration and in-flight coalescing out of this slice.
 
+#### Stage 6.6: service-owned mutation and observation continuity
+
+Replace generic raw state mutation with service-specific update facades and make loss of external
+observation continuity an explicit revision operation:
+
+- keep `Service` sufficient for runtime-only and externally observed services;
+- require `MutableService` only when a service exposes revisioned state-changing operations;
+- let each mutable service define a GAT update facade containing its public mutation methods;
+- provide that facade a scoped `Observations<S>` capability rather than exposing raw state through
+  the compiler API;
+- detect semantic state changes by comparing the candidate state's `ValueId` before and after the
+  callback;
+- reject a changed state when the service method recorded neither keyed invalidation nor namespace
+  reset;
+- retain nested callback rollback and already-staged state composition;
+- expose `Mutation::reset_observations<S>()` for watcher continuity loss without a state change;
+- let `Observations<S>::reset()` satisfy state-change tracking for service-wide effects;
+- rotate the service's `ObservationEpoch` and clear its key generations on reset; and
+- canonicalize reset over every keyed invalidation for that service regardless of staging order.
+
+A reset changes compiler-managed observation metadata, not runtime service configuration. It is
+published atomically with the mutation's other state and invalidation changes and consumes the same
+single revision sequence. Every dependency recorded under the prior epoch becomes stale, including
+keys absent from the current generation map.
+
+Review gate:
+
+- prove ordinary compiler code can mutate service state only through the service-defined facade;
+- prove changed state without observation effects is rejected;
+- prove a facade method can reset its namespace and satisfy state-change tracking;
+- prove a direct reset invalidates a previously observed key without changing service state;
+- prove reset subsumes keyed invalidations before and after it and rotates the epoch only once;
+- prove callback failure rolls back state, keyed invalidations, and reset together; and
+- retain the established recursive validation and output-cutoff behavior after epoch rotation.
+
 Later Stage 6 slices must test:
 
 - caller-supplied root input identity and cardinality;
-- external-observation epoch changes across restart and watcher-continuity loss;
+- external-observation epoch restoration across restart;
 - diagnostics-only changes;
 - implementation-version changes;
 - in-memory memo eviction, validated durable memo reload, and non-persistable re-resolution;

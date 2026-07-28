@@ -54,12 +54,26 @@ struct ServiceRevision {
 #[derive(Default)]
 pub(crate) struct RevisionDelta {
 	pub(crate) states: HashMap<TypeId, ErasedServiceState>,
-	pub(crate) invalidations: BTreeSet<(ServiceId, ValueId)>,
+	invalidations: BTreeSet<(ServiceId, ValueId)>,
+	resets: BTreeSet<ServiceId>,
 }
 
 impl RevisionDelta {
 	pub(crate) fn is_empty(&self) -> bool {
-		self.states.is_empty() && self.invalidations.is_empty()
+		self.states.is_empty() && self.invalidations.is_empty() && self.resets.is_empty()
+	}
+
+	pub(crate) fn invalidate(&mut self, service: ServiceId, key: ValueId) {
+		if !self.resets.contains(&service) {
+			self.invalidations.insert((service, key));
+		}
+	}
+
+	pub(crate) fn reset_observations(&mut self, service: ServiceId) {
+		self.resets.insert(service);
+		self
+			.invalidations
+			.retain(|(invalidated_service, _)| *invalidated_service != service);
 	}
 }
 
@@ -193,6 +207,19 @@ impl Revision {
 				});
 			}
 			existing.state = state;
+		}
+
+		for service_id in delta.resets {
+			let service_type = self
+				.service_types
+				.get(&service_id)
+				.copied()
+				.ok_or(RevisionBuildError::MissingService(service_id))?;
+			let service = services
+				.get_mut(&service_type)
+				.expect("service identity and type maps remain aligned");
+			service.epoch = ObservationEpoch::fresh(service_id);
+			service.generations.clear();
 		}
 
 		for (service_id, key) in delta.invalidations {

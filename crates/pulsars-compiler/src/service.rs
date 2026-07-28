@@ -1,8 +1,9 @@
 use std::error::Error;
+use std::marker::PhantomData;
 
 use thiserror::Error;
 
-use crate::{PersistableValue, ResolveError, ServiceId, ValueIdentity, WeakCompiler};
+use crate::{PersistableValue, ResolveError, ServiceId, ValueId, ValueIdentity, WeakCompiler};
 
 /// Stable typed key for one fine-grained service observation.
 pub trait DependencyKey: ValueIdentity + Clone + Send + Sync + 'static {}
@@ -43,4 +44,49 @@ pub trait Service: Send + Sync + Sized + 'static {
 		config: Self::Config,
 		compiler: WeakCompiler,
 	) -> Result<(Self, Self::State), Self::Error>;
+}
+
+/// Service-defined capability for changing one candidate state snapshot.
+pub trait MutableService: Service {
+	/// Service-specific update facade exposed inside [`crate::Mutation::update`].
+	type Update<'a>
+	where
+		Self: 'a;
+
+	/// Constructs the service-specific facade over one private state candidate.
+	fn update<'a>(
+		&'a self,
+		state: &'a mut Self::State,
+		observations: Observations<'a, Self>,
+	) -> Self::Update<'a>;
+}
+
+/// Scoped capability for recording observations affected by a service update.
+pub struct Observations<'a, S: Service> {
+	invalidations: &'a mut Vec<ValueId>,
+	reset: &'a mut bool,
+	marker: PhantomData<fn() -> S>,
+}
+
+impl<'a, S: Service> Observations<'a, S> {
+	pub(crate) fn new(invalidations: &'a mut Vec<ValueId>, reset: &'a mut bool) -> Self {
+		Self {
+			invalidations,
+			reset,
+			marker: PhantomData,
+		}
+	}
+
+	/// Invalidates one typed dependency key unless the whole namespace is already reset.
+	pub fn invalidate<K: DependencyKey>(&mut self, key: K) {
+		if !*self.reset {
+			self.invalidations.push(key.value_id());
+		}
+	}
+
+	/// Invalidates the service's complete observation namespace.
+	pub fn reset(&mut self) {
+		*self.reset = true;
+		self.invalidations.clear();
+	}
 }

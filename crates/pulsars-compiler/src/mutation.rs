@@ -1,12 +1,13 @@
 use std::any::TypeId;
 use std::error::Error;
-use std::marker::PhantomData;
 use std::sync::Arc;
 
 use thiserror::Error;
 
 use crate::revision::{ErasedServiceState, Revision, RevisionBuildError, RevisionDelta};
-use crate::{Compiler, DependencyKey, Service, ServiceId};
+use crate::{
+	Compiler, DependencyKey, MutableService, Observations, Service, ServiceId, ValueIdentity,
+};
 
 /// Failure returned by [`Compiler::mutate`].
 #[derive(Debug, Error)]
@@ -80,10 +81,10 @@ where
 	StateTypeMismatch(ServiceId),
 
 	/// Mutable state was staged without identifying any affected observation.
-	#[error("service {0} state update must invalidate at least one dependency key")]
+	#[error("service {0} state update must identify affected observations")]
 	MissingInvalidation(ServiceId),
 
-	/// The nested service callback rejected its candidate state and invalidations.
+	/// The nested service callback rejected its candidate state and observation changes.
 	#[error("service update callback failed: {0}")]
 	Callback(#[source] E),
 }
@@ -114,17 +115,19 @@ impl<'a> Mutation<'a> {
 		S: Service,
 		K: DependencyKey,
 	{
-		self
-			.delta
-			.invalidations
-			.insert((S::SERVICE_ID, key.value_id()));
+		self.delta.invalidate(S::SERVICE_ID, key.value_id());
+	}
+
+	/// Invalidates the complete observation namespace owned by one service.
+	pub fn reset_observations<S: Service>(&mut self) {
+		self.delta.reset_observations(S::SERVICE_ID);
 	}
 
 	/// Stages one isolated update to a service's immutable revision state.
 	pub fn update<S, F, R, E>(&mut self, callback: F) -> Result<R, ServiceUpdateError<E>>
 	where
-		S: Service,
-		F: FnOnce(&mut ServiceUpdate<'_, S>) -> Result<R, E>,
+		S: MutableService,
+		F: FnOnce(&mut S::Update<'_>) -> Result<R, E>,
 		E: Error + Send + Sync + 'static,
 	{
 		let runtime = self
@@ -140,56 +143,34 @@ impl<'a> Mutation<'a> {
 				.state::<S>()
 				.ok_or(ServiceUpdateError::MissingService(S::SERVICE_ID))?,
 		};
-		let mut update = ServiceUpdate {
-			runtime,
-			state: state.as_ref().clone(),
-			state_changed: false,
-			invalidations: Vec::new(),
-			marker: PhantomData,
+		let mut state = state.as_ref().clone();
+		let before = state.value_id();
+		let mut invalidations = Vec::new();
+		let mut reset = false;
+		let output = {
+			let observations = Observations::new(&mut invalidations, &mut reset);
+			let mut update = runtime.update(&mut state, observations);
+			callback(&mut update).map_err(ServiceUpdateError::Callback)?
 		};
-		let output = callback(&mut update).map_err(ServiceUpdateError::Callback)?;
-		if update.state_changed && update.invalidations.is_empty() {
+		let state_changed = state.value_id() != before;
+		if state_changed && invalidations.is_empty() && !reset {
 			return Err(ServiceUpdateError::MissingInvalidation(S::SERVICE_ID));
 		}
 
-		if update.state_changed {
-			self.delta.states.insert(
-				TypeId::of::<S>(),
-				ErasedServiceState::new::<S>(update.state),
-			);
+		if state_changed {
+			self
+				.delta
+				.states
+				.insert(TypeId::of::<S>(), ErasedServiceState::new::<S>(state));
 		}
-		for key in update.invalidations {
-			self.delta.invalidations.insert((S::SERVICE_ID, key));
+		if reset {
+			self.delta.reset_observations(S::SERVICE_ID);
+		} else {
+			for key in invalidations {
+				self.delta.invalidate(S::SERVICE_ID, key);
+			}
 		}
 		Ok(output)
-	}
-}
-
-/// Scoped mutable candidate for one service within a compiler mutation.
-pub struct ServiceUpdate<'a, S: Service> {
-	runtime: Arc<S>,
-	state: S::State,
-	state_changed: bool,
-	invalidations: Vec<crate::ValueId>,
-	marker: PhantomData<&'a mut Mutation<'a>>,
-}
-
-impl<S: Service> ServiceUpdate<'_, S> {
-	/// Borrows the immutable runtime service logic and configuration.
-	#[must_use]
-	pub fn service(&self) -> &S {
-		&self.runtime
-	}
-
-	/// Mutably borrows this nested update's private state candidate.
-	pub fn state_mut(&mut self) -> &mut S::State {
-		self.state_changed = true;
-		&mut self.state
-	}
-
-	/// Invalidates one dependency key owned by this service.
-	pub fn invalidate<K: DependencyKey>(&mut self, key: K) {
-		self.invalidations.push(key.value_id());
 	}
 }
 
@@ -239,9 +220,10 @@ mod tests {
 	use super::{MutateError, Mutation, ServiceUpdateError};
 	use crate::execution::{load, observe, OutputMaterializer, ResolutionDependency};
 	use crate::{
-		Artifact, Compiler, ContentId, DependencyKey, Entity, Input, InputValue, InvocationId, Output,
-		OutputValue, PersistableValue, Query, QueryShape, ResolveError, SchemaId, Service,
-		ServiceAccessError, ServiceId, ShapeId, ValueId, ValueIdentity, WeakCompiler,
+		Artifact, Compiler, ContentId, DependencyKey, Entity, Input, InputValue, InvocationId,
+		MutableService, Observations, Output, OutputValue, PersistableValue, Query, QueryShape,
+		ResolveError, SchemaId, Service, ServiceAccessError, ServiceId, ShapeId, ValueId,
+		ValueIdentity, WeakCompiler,
 	};
 
 	fn block_on<F: Future>(future: F) -> F::Output {
@@ -305,6 +287,55 @@ mod tests {
 
 	impl DependencyKey for DocumentKey {}
 
+	struct EditorUpdate<'a> {
+		service: &'a Editor,
+		state: &'a mut EditorState,
+		observations: Observations<'a, Editor>,
+	}
+
+	impl EditorUpdate<'_> {
+		fn service(&self) -> &Editor {
+			self.service
+		}
+
+		fn set_text(&mut self, text: &'static str) {
+			self.state.0 = Arc::from(text);
+			self.observations.invalidate(DocumentKey(1));
+		}
+
+		fn set_text_without_invalidation(&mut self, text: &'static str) {
+			self.state.0 = Arc::from(text);
+		}
+
+		fn replace_all(&mut self, text: &'static str) {
+			self.state.0 = Arc::from(text);
+			self.observations.reset();
+		}
+
+		fn append(&mut self, suffix: &str) {
+			let mut value = self.state.0.to_string();
+			value.push_str(suffix);
+			self.state.0 = value.into();
+			self.observations.invalidate(DocumentKey(1));
+		}
+	}
+
+	impl MutableService for Editor {
+		type Update<'a> = EditorUpdate<'a>;
+
+		fn update<'a>(
+			&'a self,
+			state: &'a mut Self::State,
+			observations: Observations<'a, Self>,
+		) -> Self::Update<'a> {
+			EditorUpdate {
+				service: self,
+				state,
+				observations,
+			}
+		}
+	}
+
 	#[derive(Clone, Debug, Eq, PartialEq)]
 	struct Source(Arc<str>);
 
@@ -360,8 +391,7 @@ mod tests {
 		text: &'static str,
 	) -> Result<(), ServiceUpdateError<Infallible>> {
 		mutation.update::<Editor, _, _, _>(|update| {
-			*update.state_mut() = EditorState(Arc::from(text));
-			update.invalidate(DocumentKey(1));
+			update.set_text(text);
 			Ok(())
 		})
 	}
@@ -485,6 +515,7 @@ mod tests {
 		let before = compiler.revision_id();
 
 		let error = block_on(compiler.mutate(|mutation| {
+			mutation.reset_observations::<Editor>();
 			set_text(mutation, "discarded").expect("service update should stage");
 			Err::<(), _>(CallbackFailure)
 		}))
@@ -683,6 +714,46 @@ mod tests {
 	}
 
 	#[test]
+	fn observation_reset_invalidates_every_key_without_changing_service_state() {
+		let runs = Arc::new(AtomicUsize::new(0));
+		let compiler = compiler(runs.clone());
+		let first =
+			block_on(compiler.invoke::<Query<u64, Source>>(1)).expect("initial source should resolve");
+
+		block_on(compiler.mutate(|mutation| {
+			mutation.reset_observations::<Editor>();
+			Ok::<_, Infallible>(())
+		}))
+		.expect("observation reset should publish");
+		let second =
+			block_on(compiler.invoke::<Query<u64, Source>>(1)).expect("reset source should rerun");
+
+		assert_eq!(second, first);
+		assert_eq!(runs.load(Ordering::SeqCst), 2);
+	}
+
+	#[test]
+	fn observation_reset_preserves_semantic_output_cutoff() {
+		let leaf_runs = Arc::new(AtomicUsize::new(0));
+		let parent_runs = Arc::new(AtomicUsize::new(0));
+		let compiler = pipeline(leaf_runs.clone(), parent_runs.clone());
+		let first =
+			block_on(compiler.invoke::<Query<u32, String>>(1)).expect("initial pipeline should resolve");
+
+		block_on(compiler.mutate(|mutation| {
+			mutation.reset_observations::<Editor>();
+			Ok::<_, Infallible>(())
+		}))
+		.expect("observation reset should publish");
+		let second = block_on(compiler.invoke::<Query<u32, String>>(1))
+			.expect("pipeline should validate after equal reset output");
+
+		assert_eq!(second, first);
+		assert_eq!(leaf_runs.load(Ordering::SeqCst), 2);
+		assert_eq!(parent_runs.load(Ordering::SeqCst), 1);
+	}
+
+	#[test]
 	fn service_observations_are_recorded_with_the_pinned_generation() {
 		let compiler = compiler(Arc::new(AtomicUsize::new(0)));
 		let revision = compiler.current_revision();
@@ -742,14 +813,83 @@ mod tests {
 	}
 
 	#[test]
+	fn observation_reset_subsumes_keyed_invalidations_regardless_of_order() {
+		let compiler = compiler(Arc::new(AtomicUsize::new(0)));
+		block_on(compiler.mutate(|mutation| {
+			mutation.invalidate::<Editor, _>(DocumentKey(1));
+			Ok::<_, Infallible>(())
+		}))
+		.expect("initial key invalidation should publish");
+		let before = compiler.current_revision();
+		let old = before
+			.generation::<Editor>(DocumentKey(1).value_id())
+			.expect("old generation should exist");
+
+		block_on(compiler.mutate(|mutation| {
+			mutation.invalidate::<Editor, _>(DocumentKey(1));
+			mutation.reset_observations::<Editor>();
+			mutation.invalidate::<Editor, _>(DocumentKey(2));
+			mutation.reset_observations::<Editor>();
+			Ok::<_, Infallible>(())
+		}))
+		.expect("canonical observation reset should publish");
+
+		let after = compiler.current_revision();
+		let first = after
+			.generation::<Editor>(DocumentKey(1).value_id())
+			.expect("first reset generation should exist");
+		let second = after
+			.generation::<Editor>(DocumentKey(2).value_id())
+			.expect("second reset generation should exist");
+		assert_eq!(after.sequence().get(), before.sequence().get() + 1);
+		assert_ne!(first.epoch(), old.epoch());
+		assert_eq!(first, second);
+		assert_eq!(first.revision().get(), 0);
+	}
+
+	#[test]
+	fn service_owned_reset_satisfies_state_change_tracking() {
+		let compiler = compiler(Arc::new(AtomicUsize::new(0)));
+		let before = compiler.current_revision();
+		let old = before
+			.generation::<Editor>(DocumentKey(1).value_id())
+			.expect("old generation should exist");
+
+		block_on(compiler.mutate(|mutation| {
+			mutation
+				.update::<Editor, _, _, _>(|editor| {
+					editor.replace_all("after");
+					Ok::<_, Infallible>(())
+				})
+				.expect("service-owned reset should stage");
+			Ok::<_, Infallible>(())
+		}))
+		.expect("service-owned reset should publish");
+
+		let after = compiler.current_revision();
+		assert_eq!(
+			after
+				.state::<Editor>()
+				.expect("editor state should exist")
+				.0
+				.as_ref(),
+			"after",
+		);
+		let reset = after
+			.generation::<Editor>(DocumentKey(1).value_id())
+			.expect("reset generation should exist");
+		assert_ne!(reset.epoch(), old.epoch());
+		assert_eq!(reset.revision().get(), 0);
+	}
+
+	#[test]
 	fn failed_nested_update_does_not_disturb_an_earlier_staged_update() {
 		let compiler = compiler(Arc::new(AtomicUsize::new(0)));
 
 		block_on(compiler.mutate(|mutation| {
 			set_text(mutation, "kept").expect("first update should stage");
 			let failed = mutation.update::<Editor, _, _, _>(|update| {
-				*update.state_mut() = EditorState(Arc::from("discarded"));
-				update.invalidate(DocumentKey(1));
+				update.set_text("discarded");
 				Err::<(), _>(CallbackFailure)
 			});
 			assert!(matches!(
@@ -772,13 +912,13 @@ mod tests {
 	}
 
 	#[test]
-	fn state_update_requires_at_least_one_invalidated_key() {
+	fn state_update_requires_affected_observations() {
 		let compiler = compiler(Arc::new(AtomicUsize::new(0)));
 		let before = compiler.revision_id();
 
 		let error = block_on(compiler.mutate(|mutation| {
 			mutation.update::<Editor, _, _, _>(|update| {
-				*update.state_mut() = EditorState(Arc::from("untracked"));
+				update.set_text_without_invalidation("untracked");
 				Ok::<_, Infallible>(())
 			})
 		}))
@@ -802,10 +942,7 @@ mod tests {
 					block_on(compiler.mutate(|mutation| {
 						mutation
 							.update::<Editor, _, _, _>(|update| {
-								let mut value = update.state_mut().0.to_string();
-								value.push_str(suffix);
-								*update.state_mut() = EditorState(value.into());
-								update.invalidate(DocumentKey(1));
+								update.append(suffix);
 								Ok::<_, Infallible>(())
 							})
 							.expect("service update should stage");

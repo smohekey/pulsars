@@ -4,8 +4,9 @@
 //! resolvers and services, immutable compiler construction, structured
 //! in-memory query invocation, successful resolution memo reuse, immutable
 //! semantic revisions, atomic service-backed mutation, lazy cross-revision
-//! validation, and semantic output cutoff. Durable storage is introduced by a
-//! later slice.
+//! validation, semantic output cutoff, service-owned update facades, and
+//! observation-continuity reset. Durable storage is introduced by a later
+//! slice.
 
 mod compiler;
 mod execution;
@@ -26,9 +27,9 @@ pub use self::{
 		ContentId, DependencyGeneration, EntityId, ImplementationId, InvocationId, ObservationEpoch,
 		QueryId, RevisionId, RevisionSequence, SchemaId, ServiceId, ShapeId, ValueId,
 	},
-	mutation::{MutateError, Mutation, PublishError, ServiceUpdate, ServiceUpdateError},
+	mutation::{MutateError, Mutation, PublishError, ServiceUpdateError},
 	query::{Input, Output, Query, QueryShape, Resolver},
-	service::{DependencyKey, Service, ServiceAccessError},
+	service::{DependencyKey, MutableService, Observations, Service, ServiceAccessError},
 	value::{
 		Artifact, Entity, InputValue, Many, OutputValue, PersistableArtifact, PersistableValue, Set,
 		ValueDecodeError, ValueIdentity,
