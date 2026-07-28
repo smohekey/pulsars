@@ -1673,6 +1673,14 @@ process-local configuration rather than durable artifact, query, or implementati
 service-builder decision does not yet move or otherwise change the accepted resolver-registration
 surface.
 
+Service construction is initially order-independent. A service constructor cannot inspect another
+service or invoke queries and mutations while `build` is assembling the registry; it may only
+retain its `WeakCompiler` for use after construction completes. Registration order therefore has no
+semantic effect, and accidental service cycles cannot arise through partial-registry lookup. If a
+real service later requires construction-time dependencies, those dependencies must be declared
+explicitly as types so the builder can validate their presence, topologically order construction,
+and reject cycles. The initial API does not provide that mechanism speculatively.
+
 The general verb is deliberately `invoke`, rather than `query`, so call sites do not repeat
 `query::<Query<...>>` and the ambient mechanism is not needlessly named after its first descriptor
 family. `Query<I, O>` is the only accepted invocable descriptor initially. Supporting another
@@ -2332,7 +2340,7 @@ The following should not be inferred from the prototype or silently settled duri
 - whether any future named action belongs in structural lowering rather than a language-specific
   semantic query;
 - explicit provenance override API for named actions and HIR transformations;
-- service configuration values, construction dependencies, and their failure aggregation;
+- service configuration values and construction-failure aggregation;
 - incremental artifact and resolution-cache ownership and eviction policy;
 - whether the plan needs a stable serialized format or only deterministic inspection/codegen;
 - concurrency and SCC scheduling;
