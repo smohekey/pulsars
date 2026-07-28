@@ -7,9 +7,11 @@ use std::sync::{Arc, RwLock};
 
 use thiserror::Error;
 
-use crate::{ContentId, ImplementationId, InvocationId, RevisionId, SchemaId, ServiceId, ValueId};
+use crate::{
+	CodecId, ContentId, ImplementationId, InvocationId, RevisionId, SchemaId, ServiceId, ValueId,
+};
 
-/// Semantic identity of one immutable compiler storage record.
+/// Compiler-defined identity of one immutable storage record.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 #[non_exhaustive]
 pub enum RecordKey {
@@ -17,6 +19,8 @@ pub enum RecordKey {
 	Artifact {
 		/// Stable schema of the artifact kind.
 		schema: SchemaId,
+		/// Stable identity of the artifact's persisted representation.
+		codec: CodecId,
 		/// Content identity declared by the artifact value.
 		content: ContentId,
 	},
@@ -24,6 +28,8 @@ pub enum RecordKey {
 	ServiceState {
 		/// Stable service identity which defines the state type.
 		service: ServiceId,
+		/// Stable identity of the state's persisted representation.
+		codec: CodecId,
 		/// Incremental identity of the encoded state value.
 		value: ValueId,
 	},
@@ -31,7 +37,7 @@ pub enum RecordKey {
 	Revision(RevisionId),
 }
 
-/// Canonical bytes paired with their immutable semantic key.
+/// Canonical bytes paired with their immutable compiler key.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct EncodedRecord {
 	key: RecordKey,
@@ -48,7 +54,7 @@ impl EncodedRecord {
 		}
 	}
 
-	/// Returns the record's semantic key.
+	/// Returns the record's immutable compiler key.
 	#[must_use]
 	pub const fn key(&self) -> RecordKey {
 		self.key
@@ -67,7 +73,7 @@ impl EncodedRecord {
 	}
 }
 
-/// Result of storing bytes under an immutable semantic key.
+/// Result of storing bytes under an immutable compiler key.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum StoreOutcome {
@@ -506,7 +512,7 @@ mod tests {
 		erase_storage, EncodedRecord, MemoryStorage, PublishOutcome, RecordKey, Storage, StoreOutcome,
 	};
 	use crate::{
-		ContentId, ImplementationId, InvocationId, RevisionId, SchemaId, ServiceId, ValueId,
+		CodecId, ContentId, ImplementationId, InvocationId, RevisionId, SchemaId, ServiceId, ValueId,
 	};
 
 	fn block_on<F: Future>(future: F) -> F::Output {
@@ -522,8 +528,13 @@ mod tests {
 	}
 
 	fn artifact_key() -> RecordKey {
+		artifact_key_with_codec(CodecId::new([13; 32]))
+	}
+
+	fn artifact_key_with_codec(codec: CodecId) -> RecordKey {
 		RecordKey::Artifact {
 			schema: SchemaId::new([1; 32]),
+			codec,
 			content: ContentId::new([2; 32]),
 		}
 	}
@@ -562,6 +573,38 @@ mod tests {
 	}
 
 	#[test]
+	fn codec_versions_address_distinct_immutable_records() {
+		let storage = MemoryStorage::new();
+		let first = artifact_key_with_codec(CodecId::new([13; 32]));
+		let second = artifact_key_with_codec(CodecId::new([14; 32]));
+
+		assert_eq!(
+			block_on(storage.store_record(EncodedRecord::new(first, &b"first"[..])))
+				.expect("record store should remain available"),
+			StoreOutcome::Stored,
+		);
+		assert_eq!(
+			block_on(storage.store_record(EncodedRecord::new(second, &b"second"[..])))
+				.expect("record store should remain available"),
+			StoreOutcome::Stored,
+		);
+		assert_eq!(
+			block_on(storage.load_record(first))
+				.expect("record store should remain available")
+				.expect("first codec record should be present")
+				.as_ref(),
+			b"first",
+		);
+		assert_eq!(
+			block_on(storage.load_record(second))
+				.expect("record store should remain available")
+				.expect("second codec record should be present")
+				.as_ref(),
+			b"second",
+		);
+	}
+
+	#[test]
 	fn semantic_record_families_are_distinct() {
 		let storage = MemoryStorage::new();
 		let records = [
@@ -569,6 +612,7 @@ mod tests {
 			EncodedRecord::new(
 				RecordKey::ServiceState {
 					service: ServiceId::new([3; 32]),
+					codec: CodecId::new([15; 32]),
 					value: ValueId::new([4; 32]),
 				},
 				&b"state"[..],

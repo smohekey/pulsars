@@ -28,8 +28,8 @@ pub use self::{
 	},
 	execution::{invoke, load, observe, EngineError, OutputMaterializer, ResolveError},
 	identity::{
-		ContentId, DependencyGeneration, EntityId, ImplementationId, InvocationId, ObservationEpoch,
-		QueryId, RevisionId, RevisionSequence, SchemaId, ServiceId, ShapeId, ValueId,
+		CodecId, ContentId, DependencyGeneration, EntityId, ImplementationId, InvocationId,
+		ObservationEpoch, QueryId, RevisionId, RevisionSequence, SchemaId, ServiceId, ShapeId, ValueId,
 	},
 	mutation::{MutateError, Mutation, PublishError, ServiceUpdateError},
 	query::{Input, Output, Query, QueryShape, Resolver},

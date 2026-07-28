@@ -248,6 +248,9 @@ mod tests {
 	}
 
 	impl PersistableValue for EditorState {
+		const CODEC_ID: crate::CodecId =
+			crate::CodecId::declared("pulsars/compiler/test/editor-state", 1);
+
 		type DecodeError = std::string::FromUtf8Error;
 
 		fn encode(&self) -> Vec<u8> {

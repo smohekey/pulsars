@@ -49,6 +49,10 @@ identity_type!(
 	ServiceId
 );
 identity_type!(
+	/// Stable identity of one deterministic persistence codec.
+	CodecId
+);
+identity_type!(
 	/// Stable identity of one input or output value shape.
 	ShapeId
 );
@@ -154,6 +158,17 @@ impl ServiceId {
 		hasher.write_str(name);
 		hasher.write_u64(version);
 		hasher.write_bytes(&structure);
+		Self(hasher.finish())
+	}
+}
+
+impl CodecId {
+	/// Constructs a stable codec identity from an explicit versioned declaration.
+	#[must_use]
+	pub const fn declared(name: &str, version: u64) -> Self {
+		let mut hasher = StableHasher::new(b"pulsars/compiler/codec/v1");
+		hasher.write_str(name);
+		hasher.write_u64(version);
 		Self(hasher.finish())
 	}
 }
@@ -427,7 +442,7 @@ impl StableHasher {
 
 #[cfg(test)]
 mod tests {
-	use super::{QueryId, SchemaId, ShapeId};
+	use super::{CodecId, QueryId, SchemaId, ShapeId};
 
 	#[test]
 	fn static_shape_composition_is_domain_separated() {
@@ -441,5 +456,17 @@ mod tests {
 		assert_ne!(OPTIONAL, MANY);
 		assert_ne!(QUERY.as_bytes(), ARTIFACT.as_bytes());
 		assert_eq!(QUERY, QueryId::of(ARTIFACT, OPTIONAL));
+	}
+
+	#[test]
+	fn codec_declarations_are_name_and_version_scoped() {
+		const FIRST: CodecId = CodecId::declared("example/codec", 1);
+		const SAME: CodecId = CodecId::declared("example/codec", 1);
+		const NEW_VERSION: CodecId = CodecId::declared("example/codec", 2);
+		const OTHER: CodecId = CodecId::declared("example/other-codec", 1);
+
+		assert_eq!(FIRST, SAME);
+		assert_ne!(FIRST, NEW_VERSION);
+		assert_ne!(FIRST, OTHER);
 	}
 }

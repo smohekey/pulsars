@@ -6,7 +6,9 @@ use std::sync::Arc;
 
 use thiserror::Error;
 
-use crate::{ContentId, EntityId, OutputMaterializer, ResolveError, SchemaId, ShapeId, ValueId};
+use crate::{
+	CodecId, ContentId, EntityId, OutputMaterializer, ResolveError, SchemaId, ShapeId, ValueId,
+};
 
 /// Stable incremental identity shared by values, entities, and composites.
 pub trait ValueIdentity {
@@ -16,6 +18,9 @@ pub trait ValueIdentity {
 
 /// Immutable value which can be reconstructed from deterministic bytes.
 pub trait PersistableValue: ValueIdentity + Clone + Send + Sync + 'static {
+	/// Stable identity of this value's deterministic byte representation.
+	const CODEC_ID: CodecId;
+
 	/// Decode error produced by this value's codec.
 	type DecodeError: std::error::Error + Send + Sync + 'static;
 
@@ -419,6 +424,8 @@ scalar_value!(
 );
 
 impl PersistableValue for () {
+	const CODEC_ID: CodecId = CodecId::declared("pulsars/compiler/value/unit", 1);
+
 	type DecodeError = ValueDecodeError;
 
 	fn encode(&self) -> Vec<u8> {
@@ -482,6 +489,8 @@ impl OutputValue for String {
 }
 
 impl PersistableValue for String {
+	const CODEC_ID: CodecId = CodecId::declared("pulsars/compiler/value/utf8", 1);
+
 	type DecodeError = std::string::FromUtf8Error;
 
 	fn encode(&self) -> Vec<u8> {
@@ -514,6 +523,8 @@ impl OutputValue for Arc<str> {
 }
 
 impl PersistableValue for Arc<str> {
+	const CODEC_ID: CodecId = CodecId::declared("pulsars/compiler/value/utf8", 1);
+
 	type DecodeError = std::string::FromUtf8Error;
 
 	fn encode(&self) -> Vec<u8> {
@@ -546,6 +557,8 @@ impl OutputValue for Arc<[u8]> {
 }
 
 impl PersistableValue for Arc<[u8]> {
+	const CODEC_ID: CodecId = CodecId::declared("pulsars/compiler/value/bytes", 1);
+
 	type DecodeError = std::convert::Infallible;
 
 	fn encode(&self) -> Vec<u8> {
@@ -630,6 +643,10 @@ mod tests {
 		let owned = String::from("hello");
 		let shared: Arc<str> = Arc::from("hello");
 		assert_eq!(owned.value_id(), shared.value_id());
+		assert_eq!(
+			<String as PersistableValue>::CODEC_ID,
+			<Arc<str> as PersistableValue>::CODEC_ID,
+		);
 	}
 
 	#[test]

@@ -981,6 +981,8 @@ impl ValueIdentity for Source {
 }
 
 trait PersistableValue: ValueIdentity + Clone + Send + Sync + 'static {
+    const CODEC_ID: CodecId;
+
     fn encode(&self) -> Vec<u8>;
     fn decode(bytes: &[u8]) -> Result<Self, DecodeError>;
 }
@@ -1030,7 +1032,9 @@ distinct. Advanced artifact types may implement the artifact and value-shape tra
 `SchemaId` changes when the artifact's identity-affecting structure or semantics change. It is
 separate from a resolver implementation version, which changes when resolution behavior changes,
 and from any persistence-codec version, which governs stored encoding rather than incremental
-value equality.
+value equality. `PersistableValue::CODEC_ID` identifies that encoding independently; changing
+canonical persisted bytes requires a new codec identity without changing the artifact's semantic
+schema or content identity.
 
 `Clone` is the value-access contract: the engine owns cached immutable artifact values and returns
 `T` directly when an entity is loaded. Artifact authors make that clone appropriately cheap,
@@ -3397,6 +3401,10 @@ candidate is ignored and the resolver runs. Malformed or identity-inconsistent b
 corruption. The first implementation retains at most one candidate per selector; a measured need
 may later introduce a bounded candidate set without changing memo semantics.
 
+The candidate payload records the recursive output codec identity selected by its output
+persistence descriptor. A well-formed candidate using another codec identity is stale for the
+requesting resolver entry rather than corrupt; the resolver reruns and may replace the selector.
+
 Because candidate selection is derived cache state, concurrent writers may replace one valid
 candidate with another without affecting correctness. No revision-predecessor chain or
 history-dependent `RevisionId` is required: any candidate which validates against the current
@@ -3407,6 +3415,7 @@ Review gate:
 - permit the same invocation and implementation to produce different memos across revisions;
 - keep memo payload immutability separate from selector replacement;
 - validate a candidate fully before installing any output binding;
+- treat an output codec mismatch as a stale candidate;
 - treat a stale candidate as a cache miss and malformed bytes as corruption;
 - keep candidates outside revision identity and semantic publication;
 - start with one candidate per selector; and
@@ -3421,10 +3430,12 @@ immutable load/store behavior and use one closed semantic key family:
 enum RecordKey {
     Artifact {
         schema: SchemaId,
+        codec: CodecId,
         content: ContentId,
     },
     ServiceState {
         service: ServiceId,
+        codec: CodecId,
         value: ValueId,
     },
     Revision(RevisionId),
@@ -3466,9 +3477,10 @@ already occupy the same immutable semantic key; the compiler converts it to
 `StorageCorruption`. Store never overwrites that existing record.
 
 `RecordKey` is compiler-semantic and contains no arbitrary string, adapter path, or backend object
-address. The compiler validates bytes against the selected variant before storing and after
-loading. The adapter uses the variant only to select its physical namespace and enforce immutable
-key behavior.
+address. Codec identity is part of artifact and service-state storage addressing because the same
+semantic value may have independently versioned deterministic representations. The compiler
+validates bytes against the selected variant before storing and after loading. The adapter uses
+the variant only to select its physical namespace and enforce immutable key behavior.
 
 Replaceable memo candidate selectors retain Stage 7.10's separate operations, and the mutable
 current-revision slot retains Stage 7.3's compare-and-swap operations. Neither is forced through
@@ -3478,6 +3490,7 @@ record listing, deletion, history traversal, or compaction operation.
 Review gate:
 
 - address each immutable record by a typed semantic variant;
+- permit independently versioned codecs without colliding under one immutable key;
 - implement one shared load/store contract for identical behavior;
 - make identical writes idempotent;
 - reject rather than overwrite conflicting bytes;
@@ -3558,6 +3571,33 @@ Review gate:
 - preserve and downcast a concrete failure through private erasure;
 - pass strict Clippy and rustdoc for the public API; and
 - retain all existing compiler behavior.
+
+#### Stage 7.14: codec-scoped immutable record addressing
+
+Correct the standalone storage substrate before compiler integration by making deterministic codec
+identity explicit:
+
+- add public `CodecId`;
+- require every `PersistableValue` implementation to declare one stable codec identity;
+- include `CodecId` in artifact and service-state record keys;
+- retain `SchemaId`, `ContentId`, `ServiceId`, and `ValueId` as semantic identities independent of
+  persisted representation; and
+- let later recursive output persistence descriptors derive their own codec identity from their
+  leaf codecs and framework-owned shape encoding.
+
+Changing a codec version can therefore produce different immutable bytes without conflicting with
+an earlier representation of the same semantic artifact or service-state value. Revision
+manifests record the exact codec identity for authoritative service-state references. Derived memo
+payloads record the recursive output codec identity, and a candidate using another codec is stale
+rather than corrupt.
+
+Review gate:
+
+- prove codec declaration identity is stable and version-scoped;
+- prove two codecs can store different bytes for one semantic artifact identity;
+- keep codec identity out of semantic value and query identity;
+- require no runtime trait probing or manual compiler codec catalogue; and
+- complete this correction before storage participates in compiler construction.
 
 Stage 7 review gate:
 
