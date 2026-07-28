@@ -3412,6 +3412,79 @@ Review gate:
 - start with one candidate per selector; and
 - require no durable predecessor chain for cross-revision reuse.
 
+#### Stage 7.11: immutable semantic record operations
+
+Artifact payloads, persistable service-state payloads, and revision manifests share the same
+immutable load/store behavior and use one closed semantic key family:
+
+```rust
+enum RecordKey {
+    Artifact {
+        schema: SchemaId,
+        content: ContentId,
+    },
+    ServiceState {
+        service: ServiceId,
+        value: ValueId,
+    },
+    Revision(RevisionId),
+}
+
+struct EncodedRecord {
+    key: RecordKey,
+    bytes: std::sync::Arc<[u8]>,
+}
+
+enum StoreOutcome {
+    Stored,
+    Unchanged,
+    Conflict,
+}
+```
+
+The storage trait exposes one pair of immutable-record operations:
+
+```rust
+fn load_record(
+    &self,
+    key: RecordKey,
+) -> impl Future<
+    Output = Result<Option<std::sync::Arc<[u8]>>, Self::Error>,
+> + Send;
+
+fn store_record(
+    &self,
+    record: EncodedRecord,
+) -> impl Future<
+    Output = Result<StoreOutcome, Self::Error>,
+> + Send;
+```
+
+`Stored` means the key was absent and now contains those bytes. `Unchanged` means exactly the same
+bytes were already present and makes repeated writes idempotent. `Conflict` means different bytes
+already occupy the same immutable semantic key; the compiler converts it to
+`StorageCorruption`. Store never overwrites that existing record.
+
+`RecordKey` is compiler-semantic and contains no arbitrary string, adapter path, or backend object
+address. The compiler validates bytes against the selected variant before storing and after
+loading. The adapter uses the variant only to select its physical namespace and enforce immutable
+key behavior.
+
+Replaceable memo candidate selectors retain Stage 7.10's separate operations, and the mutable
+current-revision slot retains Stage 7.3's compare-and-swap operations. Neither is forced through
+the immutable-record API merely to reduce the trait's method count. The first interface provides no
+record listing, deletion, history traversal, or compaction operation.
+
+Review gate:
+
+- address each immutable record by a typed semantic variant;
+- implement one shared load/store contract for identical behavior;
+- make identical writes idempotent;
+- reject rather than overwrite conflicting bytes;
+- validate record identity in the compiler;
+- keep replaceable memo selectors and publication outside this API; and
+- add no listing or deletion surface before retention policy is accepted.
+
 Review gate:
 
 - accept its reachability, publication, corruption, and concurrent-update semantics independently
