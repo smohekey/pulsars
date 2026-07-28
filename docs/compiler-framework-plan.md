@@ -3081,6 +3081,51 @@ Review gate:
 - keep root query inputs caller-supplied; and
 - add no durable identity whose only purpose is naming a compiler instance.
 
+#### Stage 7.3: compare-and-swap publication outcome
+
+Concurrent advancement of the scoped publication slot is an expected typed outcome, not a storage
+transport failure:
+
+```rust
+enum PublishOutcome {
+    Published,
+    Conflict {
+        actual: Option<RevisionId>,
+    },
+}
+
+async fn compare_exchange_revision(
+    &self,
+    expected: Option<RevisionId>,
+    next: RevisionId,
+) -> Result<PublishOutcome, StorageError>;
+```
+
+`None` is the initial unpublished state. `Published` means the slot changed atomically from the
+exact expected revision to `next`. `Conflict` means it did not change and reports the value
+observed by that compare-and-swap attempt. The caller already knows `expected` and `next`, so the
+outcome need not duplicate them.
+
+Storage I/O failure, malformed backend state, and an identity-inconsistent record remain
+`StorageError`. Contention is separate because it neither indicates corruption nor permits the
+storage adapter to choose a retry policy. In particular, the compiler never replays the
+application's `FnOnce` mutation callback automatically.
+
+All immutable records needed by `next` are stored before publication. A losing writer may
+therefore leave complete but unreachable immutable records behind. That is safe and belongs to
+later backend retention or compaction; the failed compare-and-swap neither deletes them nor makes
+them current.
+
+Review gate:
+
+- distinguish an empty slot from a published revision;
+- atomically publish only on an exact expected match;
+- return the observed actual revision on conflict;
+- leave the slot untouched on conflict;
+- surface backend failure independently of contention;
+- never replay the mutation callback; and
+- tolerate unreachable immutable records from losing writers.
+
 Review gate:
 
 - accept its reachability, publication, corruption, and concurrent-update semantics independently
