@@ -1079,6 +1079,15 @@ eviction applies only to hydrated allocations which another authoritative repres
 reload. Reclaiming authoritative content requires separate reachability and retention rules and
 must not be disguised as LRU cache eviction.
 
+Reloadable hydrated allocations use a content-addressed weak interner keyed by
+`(SchemaId, ContentId)` together with a configurable bounded strong LRU. The weak entry preserves
+whole-allocation sharing while any caller still holds the `Arc<T>`. The LRU keeps recently hydrated
+allocations hot; eviction drops only the cache's strong reference and never affects an active
+caller. A later load first upgrades the weak entry and otherwise rehydrates from the authoritative
+store. Authoritative in-memory-only allocations are excluded because no independent representation
+can reconstruct them. The stored encoded length is the initial weight approximation for reloadable
+content, while the concrete default budget remains an implementation benchmarking choice.
+
 Output shape and resolved representation are related by `OutputValue`:
 
 ```rust
@@ -2424,7 +2433,7 @@ The following should not be inferred from the prototype or silently settled duri
 - whether any future named action belongs in structural lowering rather than a language-specific
   semantic query;
 - explicit provenance override API for named actions and HIR transformations;
-- authoritative content reachability and hydrated-allocation cache policy;
+- authoritative content reachability and reclamation policy;
 - whether the plan needs a stable serialized format or only deterministic inspection/codegen;
 - concurrency and SCC scheduling;
 - durable cache format and compaction; and
