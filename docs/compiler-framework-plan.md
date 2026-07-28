@@ -1070,6 +1070,15 @@ references exists and is otherwise reclaimed normally. The core keeps no unbound
 revision history. Retaining or enumerating durable historical snapshots is a separate
 persistence-adapter policy and does not keep their revisions resident in the compiler.
 
+Content ownership distinguishes the authoritative record for `(SchemaId, ContentId)` from a
+hydrated `Arc<T>` allocation cached for `load`. A durable store may own an encoded authoritative
+record while its decoded allocation is freely discardable and reconstructable. An in-memory store
+may instead own the `Arc<T>` itself, particularly for a non-persistable artifact; that allocation
+is authoritative data rather than an evictable hydration cache entry. Consequently, ordinary cache
+eviction applies only to hydrated allocations which another authoritative representation can
+reload. Reclaiming authoritative content requires separate reachability and retention rules and
+must not be disguised as LRU cache eviction.
+
 Output shape and resolved representation are related by `OutputValue`:
 
 ```rust
@@ -2415,7 +2424,7 @@ The following should not be inferred from the prototype or silently settled duri
 - whether any future named action belongs in structural lowering rather than a language-specific
   semantic query;
 - explicit provenance override API for named actions and HIR transformations;
-- content-allocation ownership and eviction policy;
+- authoritative content reachability and hydrated-allocation cache policy;
 - whether the plan needs a stable serialized format or only deterministic inspection/codegen;
 - concurrency and SCC scheduling;
 - durable cache format and compaction; and
