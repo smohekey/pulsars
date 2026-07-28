@@ -3016,6 +3016,42 @@ Review gate:
 First prove the storage trait with an in-memory implementation. Then evaluate the Gitana
 prototype as an optional adapter.
 
+#### Stage 7.1: compiler-semantic storage boundary
+
+Define persistence in terms of compiler records rather than the object model of any backend:
+
+- immutable artifact payloads addressed by `(SchemaId, ContentId)`;
+- immutable persistable service-state payloads referenced by a revision manifest;
+- immutable resolution memos selected by exact invocation and implementation identity;
+- canonical revision manifests addressed by `RevisionId`; and
+- compare-and-swap publication of the current semantic revision.
+
+The compiler owns the canonical encodings and validates that decoded records match their semantic
+keys. A storage implementation owns I/O, immutable-key conflict detection, publication atomicity,
+and its private mapping from semantic identities to backend addresses. Repeating an identical
+immutable write is idempotent; finding different bytes at the same semantic key is corruption, not
+an overwrite.
+
+The trait does not expose Git blobs, trees, refs, object IDs, or hash algorithms. An in-memory
+implementation can keep the semantic records in maps. A Gitana implementation can encode the same
+revision as a tree and compare-and-swap a private ref, while retaining the Git tree object ID only
+as its backend address. `RevisionId` remains the domain-separated identity of the canonical
+manifest and is neither replaced by nor embedded merely to reproduce that Git object ID.
+
+This boundary is intentionally below the query engine's hydration and validation policy. Storage
+can report a record as found, absent, conflicting, or corrupt; the compiler decides whether an
+absent artifact or memo is an ordinary cache miss, whether a persistable value can be decoded, and
+which reachable records must be loaded for one pull.
+
+Review gate:
+
+- prove the same semantic record contract with an in-memory implementation before adding Gitana;
+- keep backend object addresses out of compiler identities and public query APIs;
+- reject conflicting immutable writes;
+- distinguish absence from malformed or identity-inconsistent stored data;
+- publish only a fully stored revision through compare-and-swap; and
+- leave compaction and historical retention outside the first storage interface.
+
 Review gate:
 
 - accept its reachability, publication, corruption, and concurrent-update semantics independently
