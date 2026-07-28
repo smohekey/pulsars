@@ -1747,14 +1747,15 @@ registered service definition to construct the runtime service registry. A servi
 provisional construction contract:
 
 ```rust
-trait Service: Send + Sync + 'static {
+trait Service: Send + Sync + Sized + 'static {
     type Config: Default;
+    type State: Clone + Send + Sync + 'static;
     type Error: std::error::Error + Send + Sync + 'static;
 
     fn create(
         config: Self::Config,
         compiler: WeakCompiler,
-    ) -> Result<Self, Self::Error>;
+    ) -> Result<(Self, Self::State), Self::Error>;
 }
 ```
 
@@ -1764,6 +1765,11 @@ explicitly. Configurations are inert construction data rather than live service 
 compiler still constructs the runtime service during `build`, allowing a filesystem service to
 select native, virtual, or test behavior without moving an already running service into the
 builder. There is no separate service-registration configurator.
+
+The returned `Self` is stored as `Arc<S>` in the immutable runtime registry, while the returned
+`Self::State` is stored as `Arc<S::State>` in the initial compiler revision. A service without
+owned revisioned data uses `State = ()`; a stateful service may use an immutable persistent
+collection so revisions share unchanged structure.
 
 `WeakCompiler` allows a service to retain access to its compiler without creating the strong
 ownership cycle that would result if the compiler-owned service retained an `Arc<Compiler>`.
@@ -2530,7 +2536,7 @@ The following should not be inferred from the prototype or silently settled duri
 - whether any future named action belongs in structural lowering rather than a language-specific
   semantic query;
 - explicit provenance override API for named actions and HIR transformations;
-- exact typed service-state and service-mutation extension API;
+- exact ambient service-state access and mutation-staging API;
 - whether the plan needs a stable serialized format or only deterministic inspection/codegen;
 - concurrency and SCC scheduling;
 - durable cache format and compaction; and
