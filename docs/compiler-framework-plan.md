@@ -3324,6 +3324,44 @@ Review gate:
 - preserve concrete adapter errors through erasure; and
 - keep the dynamic representation private.
 
+#### Stage 7.9: storage failures and corruption
+
+The adapter retains its concrete associated `Storage::Error`. Private type erasure wraps that
+error with operation and semantic-key context in a cloneable framework error following the same
+`Arc<anyhow::Error>` pattern as `ResolveError`:
+
+```rust
+#[derive(Clone)]
+struct StorageError(std::sync::Arc<anyhow::Error>);
+```
+
+`StorageError` supports chain inspection and downcasting, so a Gitana, filesystem, remote, or test
+adapter does not translate its failures into a large framework-owned backend enum. The erasure
+layer adds which semantic operation failed without using the adapter's Rust type name as durable
+identity.
+
+Expected non-success states remain outside that error channel:
+
+- an optional record lookup reports legitimate absence as `Ok(None)`;
+- compare-and-swap contention reports `Ok(PublishOutcome::Conflict { actual })`; and
+- an idempotent immutable write reports its ordinary existing-record outcome without manufacturing
+  an I/O failure.
+
+After successful I/O, the compiler validates canonical encoding and semantic identity. A required
+referenced record which is absent, malformed, undecodable, or inconsistent with its declared key
+produces a structured, non-exhaustive `StorageCorruption` carried through `StorageError`. This
+distinguishes corrupt durable state from both an optional cache miss and the adapter's concrete
+transport failure while retaining one contextual error-chain interface.
+
+Review gate:
+
+- preserve and downcast the concrete adapter error after type erasure;
+- attach operation and semantic-key context;
+- keep absence and publication conflict out of the error channel;
+- distinguish optional absence from a missing required reference;
+- validate every loaded record against its semantic identity; and
+- expose structured corruption without defining backend-specific error variants.
+
 Review gate:
 
 - accept its reachability, publication, corruption, and concurrent-update semantics independently
