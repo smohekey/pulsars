@@ -2,7 +2,7 @@ use std::error::Error;
 use std::future::Future;
 use std::marker::PhantomData;
 
-use crate::{InputValue, OutputValue, QueryId};
+use crate::{InputValue, OutputMaterializer, OutputValue, QueryId, ResolveError};
 
 mod sealed {
 	pub trait QueryShape {}
@@ -58,28 +58,59 @@ impl<I: InputValue> Input<I> {
 	}
 }
 
-/// Raw value produced by a successful resolver.
+/// Produced or forwarded value returned by a successful resolver.
 pub struct Output<O: OutputValue> {
-	value: O,
+	value: OutputState<O>,
+}
+
+enum OutputState<O: OutputValue> {
+	Produced(O),
+	Forwarded(O::Resolved),
 }
 
 impl<O: OutputValue> Output<O> {
-	/// Constructs a successful raw output.
+	/// Constructs an output which this resolver will materialize and own.
 	#[must_use]
 	pub fn new(value: O) -> Self {
-		Self { value }
+		Self {
+			value: OutputState::Produced(value),
+		}
 	}
 
-	/// Borrows the raw produced value.
+	/// Forwards an already-resolved output without assigning new entity identities.
 	#[must_use]
-	pub fn get(&self) -> &O {
-		&self.value
+	pub fn forward(value: O::Resolved) -> Self {
+		Self {
+			value: OutputState::Forwarded(value),
+		}
 	}
 
-	/// Consumes this wrapper and returns the raw produced value.
+	/// Borrows the raw value when this resolver produced it directly.
 	#[must_use]
-	pub fn into_inner(self) -> O {
-		self.value
+	pub fn as_produced(&self) -> Option<&O> {
+		match &self.value {
+			OutputState::Produced(value) => Some(value),
+			OutputState::Forwarded(_) => None,
+		}
+	}
+
+	/// Borrows the resolved value when this resolver forwards an existing result.
+	#[must_use]
+	pub fn as_forwarded(&self) -> Option<&O::Resolved> {
+		match &self.value {
+			OutputState::Produced(_) => None,
+			OutputState::Forwarded(value) => Some(value),
+		}
+	}
+
+	pub(crate) fn materialize(
+		self,
+		materializer: &mut OutputMaterializer<'_>,
+	) -> Result<O::Resolved, ResolveError> {
+		match self.value {
+			OutputState::Produced(value) => value.materialize(materializer),
+			OutputState::Forwarded(value) => Ok(value),
+		}
 	}
 }
 

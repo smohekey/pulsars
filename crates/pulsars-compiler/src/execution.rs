@@ -863,7 +863,7 @@ where
 			let revision = frame.scope()?.revision.clone();
 			let mut staged = Vec::new();
 			let mut materializer = OutputMaterializer::root(invocation, &mut staged);
-			let resolved = output.into_inner().materialize(&mut materializer)?;
+			let resolved = output.materialize(&mut materializer)?;
 			let output_id = resolved.value_id();
 			let artifacts: Arc<[EntityObservation]> = staged
 				.iter()
@@ -1419,6 +1419,11 @@ mod tests {
 		Ok(Output::new(Summary(format!("summary({})", ast.0).into())))
 	}
 
+	async fn forward_source(input: Input<u64>) -> Result<Output<Source>, ResolveError> {
+		let source = invoke::<Query<u32, Source>>(input.into_inner() as u32).await?;
+		Ok(Output::forward(source))
+	}
+
 	fn pipeline_compiler() -> Compiler {
 		let mut builder = Compiler::builder();
 		builder.resolver(source);
@@ -1459,6 +1464,58 @@ mod tests {
 
 		assert_eq!(first, second);
 		assert_ne!(first, other);
+	}
+
+	#[test]
+	fn output_accessors_distinguish_produced_and_forwarded_values() {
+		let produced = Output::new(7_u32);
+		assert_eq!(produced.as_produced(), Some(&7));
+		assert_eq!(produced.as_forwarded(), None);
+
+		let forwarded = Output::<u32>::forward(11);
+		assert_eq!(forwarded.as_produced(), None);
+		assert_eq!(forwarded.as_forwarded(), Some(&11));
+	}
+
+	#[test]
+	fn forwarding_preserves_the_nested_artifact_identity_and_producer() {
+		let mut builder = Compiler::builder();
+		builder.resolver(source);
+		builder.resolver(forward_source);
+		let compiler = builder.build().expect("compiler should build");
+
+		let forwarded =
+			block_on(compiler.invoke::<Query<u64, Source>>(7)).expect("forwarding query should resolve");
+		let direct = block_on(compiler.invoke::<Query<u32, Source>>(7))
+			.expect("producing query should remain independently resolvable");
+		let loaded = block_on(compiler.read(async || load(forwarded).await))
+			.expect("forwarded entity should remain loadable");
+
+		assert_eq!(forwarded, direct);
+		assert_eq!(loaded.0.as_ref(), "module 7");
+
+		let producer = InvocationId::of(Query::<u32, Source>::QUERY_ID, 7_u32.value_id());
+		let forwarding = InvocationId::of(Query::<u64, Source>::QUERY_ID, 7_u64.value_id());
+		let memo = compiler
+			.current_revision()
+			.execution
+			.memo(
+				forwarding,
+				Query::<u64, Source>::QUERY_ID,
+				ResolverImplementation::Ephemeral,
+			)
+			.expect("memo store should remain available")
+			.expect("successful forwarding query should have a memo");
+
+		assert!(memo.resolution.artifacts.is_empty());
+		assert_eq!(
+			compiler
+				.inner
+				.contents
+				.producer(Source::SCHEMA_ID, forwarded.id())
+				.expect("producer store should remain available"),
+			Some(producer),
+		);
 	}
 
 	async fn constant(_: Input<u32>) -> Result<Output<Source>, Infallible> {

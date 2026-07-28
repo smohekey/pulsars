@@ -1430,6 +1430,34 @@ several artifact kinds together, and different query shapes may produce the same
 resolution rule per query shape, not one entity instance: there may be any number of immutable
 content versions and stable entity identities of each artifact kind.
 
+`Output::new(value)` declares that the current resolver produced `value`. Materialization assigns
+artifact entities from the current invocation's structural output paths and records those
+artifacts as owned by that invocation. `Output::forward(resolved)` instead returns an
+already-resolved output unchanged. It preserves every existing entity identity and producer and
+does not stage duplicate artifacts for the forwarding invocation. Both forms retain the declared
+`Output<O>` query shape: forwarding is an execution choice, not a second query type.
+
+This lets a caller-defined root resolver preserve a static public query shape while composing
+lower-level queries:
+
+```rust
+async fn executable(
+    input: Input<BuildRequest>,
+) -> Result<Output<Executable>, ResolveError> {
+    let objects = invoke::<Query<BuildRequest, Set<ObjectCode>>>(
+        input.into_inner(),
+    ).await?;
+    let executable = invoke::<Query<Set<ObjectCode>, Executable>>(objects).await?;
+    Ok(Output::forward(executable))
+}
+```
+
+The link invocation remains the producer of the executable. The root invocation records the
+nested resolution as a dependency and may memoize the forwarded entity handle, but it neither
+loads the artifact nor rematerializes it. The same distinction applies uniformly to inline
+scalars, tuples, options, `Many`, and `Set`: produced values are materialized recursively, while
+forwarded resolved values are returned as a whole.
+
 ```rust
 async fn parse(
     input: Input<Source>,
@@ -2888,6 +2916,36 @@ Review gate:
 - prove reset subsumes keyed invalidations before and after it and rotates the epoch only once;
 - prove callback failure rolls back state, keyed invalidations, and reset together; and
 - retain the established recursive validation and output-cutoff behavior after epoch rotation.
+
+#### Stage 6.7: resolved-output forwarding
+
+Allow one resolver to expose the already-resolved result of a nested query without becoming a
+second producer of the same artifact:
+
+- represent `Output<O>` as either a produced `O` or a forwarded `O::Resolved`;
+- keep `Output::new` as the produced-value constructor;
+- add `Output::forward` as the resolved-value constructor;
+- expose `as_produced` and `as_forwarded` for explicit mode-sensitive inspection;
+- recursively materialize only produced outputs;
+- return forwarded outputs without assigning entity IDs from the outer invocation;
+- leave the original nested invocation as the producer of every forwarded artifact;
+- stage no direct artifact bindings in the forwarding invocation's resolution;
+- retain the nested invocation and its artifact observations as ordinary dependencies; and
+- apply forwarding to every `OutputValue` shape without an artifact-specific API.
+
+Forwarding is intentionally whole-output. A resolver that needs to combine newly produced values
+with previously resolved values should express that composition as another query boundary rather
+than silently minting duplicate entities or partially bypassing structural materialization.
+
+Review gate:
+
+- prove produced and forwarded output accessors distinguish the two states;
+- prove a forwarding artifact query returns the exact entity produced by its nested query;
+- prove the forwarded entity remains loadable;
+- prove the outer resolution stages no direct artifact;
+- prove the entity's producer remains the nested invocation;
+- retain the existing entity assignment behavior for produced outputs; and
+- keep forwarding independent of concrete compiler artifact types.
 
 Later Stage 6 slices must test:
 
