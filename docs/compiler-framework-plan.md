@@ -3126,6 +3126,42 @@ Review gate:
 - never replay the mutation callback; and
 - tolerate unreachable immutable records from losing writers.
 
+#### Stage 7.4: conflict refresh
+
+When durable publication loses a compare-and-swap race, the compiler synchronizes to the reported
+winning revision before returning the mutation conflict:
+
+1. discard the losing mutation's staged service state, invalidations, and candidate manifest;
+2. load and validate the `actual` revision reported by storage;
+3. atomically replace the compiler's local current revision with that validated revision; and
+4. return `PublishError::Conflict` without replaying the `FnOnce` callback.
+
+The mutation writer permit remains held through this refresh, so another local mutation cannot
+select the stale base between conflict detection and installation. Existing reads retain their
+pinned `Arc<Revision>` and continue consistently against the older snapshot; reads and mutations
+which begin after installation observe the winning external revision.
+
+Adopting an already-published external revision is synchronization, not success of the losing
+mutation. The callback's successful value is not returned, and none of its staged changes are
+merged into the winner. If the reported revision or one of its authoritative state records cannot
+be loaded and validated, the compiler retains its prior local revision and returns a
+storage-refresh failure which preserves the publication-conflict context.
+
+This behavior prevents one conflict from leaving the compiler indefinitely stale or requiring a
+separate manual reset merely to make later mutations viable. It does not eliminate races: another
+external writer may advance the slot again after the observed winner, in which case a later
+publication may report another conflict.
+
+Review gate:
+
+- discard every staged effect of the losing mutation;
+- install only a completely loaded and validated winning revision;
+- keep pinned predecessor reads unchanged;
+- expose the winning revision to later local operations;
+- return the conflict even after refresh succeeds;
+- retain the prior local revision if refresh fails; and
+- never retry or merge the user's callback.
+
 Review gate:
 
 - accept its reachability, publication, corruption, and concurrent-update semantics independently
