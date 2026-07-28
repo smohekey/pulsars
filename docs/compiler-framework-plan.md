@@ -2039,6 +2039,26 @@ durable state, but its user callback is synchronous and returns `Result`. A stag
 transaction therefore cannot be retained across an arbitrary user-controlled await. The callback's
 successful return is the single publish boundary; failure discards the staged delta.
 
+```rust
+enum MutateError<E> {
+    Callback(E),
+    Publish(PublishError),
+}
+
+async fn mutate<F, R, E>(
+    &self,
+    callback: F,
+) -> Result<R, MutateError<E>>
+where
+    F: FnOnce(&mut Mutation<'_>) -> Result<R, E>;
+```
+
+The callback's concrete error remains statically typed because mutation has no heterogeneous
+resolver-dispatch boundary. `mutate` returns the callback's successful value only after
+publication succeeds. `MutateError::Callback` leaves the staged delta unpublished, while
+`MutateError::Publish` leaves the prior revision current. An infallible callback uses
+`Infallible`.
+
 Mutation transactions are serialized per compiler. A call acquires the writer permit before
 selecting its base, so its synchronous callback always stages changes against the latest published
 revision. The permit remains held through any asynchronous durable publication; another mutation
