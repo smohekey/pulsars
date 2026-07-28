@@ -1904,6 +1904,23 @@ update of the same service begins from the successfully staged state. Obtaining 
 the candidate as changed, and successful completion then requires at least one invalidated key.
 Service-specific methods such as `mutation.set_buffer(...)` hide this lower-level machinery.
 
+Invalidation without an owned state change uses the same staged dependency-key mechanism:
+
+```rust
+fn invalidate<K: DependencyKey>(
+    &mut self,
+    key: K,
+);
+```
+
+`Mutation::invalidate` is infallible and has no immediate effect. Repeated invalidation of the same
+key within one mutation is deduplicated. Successful publication assigns that key the new revision
+generation, making memos which observed an earlier generation dirty; callback or publication
+failure leaves its prior generation unchanged. Invalidating a key with no current in-memory
+dependents remains meaningful because a durable memo may still contain the earlier observation.
+Service-specific extensions perform fallible domain work such as path canonicalization before
+calling this primitive. `ServiceUpdate::invalidate` delegates to the same staged operation.
+
 Service construction is initially order-independent. A service constructor cannot inspect another
 service or invoke queries and mutations while `build` is assembling the registry; it may only
 retain its `WeakCompiler` for use after construction completes. Registration order therefore has no
