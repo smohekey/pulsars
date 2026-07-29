@@ -1,5 +1,9 @@
 use std::{fmt, ops::Range, sync::Arc};
 
+use crate::{content::ContentEncoder, SyntaxContentId};
+
+const RANGES_CONTENT_DOMAIN: &[u8] = b"source-location-ranges/v1";
+
 /// Fingerprint of one generated syntax schema.
 ///
 /// The fingerprint scopes generated role identities. A [`SyntaxAnchor`] is
@@ -206,6 +210,29 @@ impl<SourceId> SourceLocations<SourceId> {
 		self.entries.is_empty()
 	}
 
+	/// Content-addresses this snapshot's schema, anchors, and byte ranges.
+	///
+	/// The application-defined source identity is intentionally excluded
+	/// because this language-neutral runtime cannot encode it canonically.
+	/// An enclosing artifact should combine this identity with its own stable
+	/// source identity.
+	#[must_use]
+	pub fn ranges_content_id(&self) -> SyntaxContentId {
+		let mut encoder = ContentEncoder::new(RANGES_CONTENT_DOMAIN);
+		encoder.bytes(self.schema.as_bytes());
+		encoder.u64(self.entries.len() as u64);
+		for (anchor, range) in self.entries.iter() {
+			encoder.u64(anchor.steps().len() as u64);
+			for step in anchor.steps() {
+				encoder.u32(step.role.get());
+				encoder.u32(step.index);
+			}
+			encoder.u64(range.start as u64);
+			encoder.u64(range.end as u64);
+		}
+		encoder.finish()
+	}
+
 	/// Resolves `anchor` after checking that its artifact uses this syntax schema.
 	///
 	/// `Ok(None)` means the schema agrees but the logical occurrence is absent in
@@ -280,5 +307,26 @@ mod tests {
 			locations.resolve(SyntaxSchemaFingerprint::new([2; 32]), &first),
 			Err(SyntaxSchemaMismatch { .. })
 		));
+	}
+
+	#[test]
+	fn range_identity_is_canonical_and_excludes_the_source_value() {
+		let schema = SyntaxSchemaFingerprint::new([1; 32]);
+		let first = SyntaxAnchor::root().child(SyntaxRoleId::new(4), 0);
+		let second = SyntaxAnchor::root().child(SyntaxRoleId::new(9), 2);
+		let left = SourceLocations::from_entries(
+			schema,
+			"left",
+			[(second.clone(), 8..12), (first.clone(), 1..3)],
+		);
+		let reordered = SourceLocations::from_entries(
+			schema,
+			"right",
+			[(first.clone(), 1..3), (second.clone(), 8..12)],
+		);
+		let moved = SourceLocations::from_entries(schema, "left", [(first, 2..4), (second, 8..12)]);
+
+		assert_eq!(left.ranges_content_id(), reordered.ranges_content_id());
+		assert_ne!(left.ranges_content_id(), moved.ranges_content_id());
 	}
 }

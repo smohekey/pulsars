@@ -2,7 +2,12 @@ use std::sync::Arc;
 
 use pulsars_syntax::{SyntaxAnchor, SyntaxRoleId, SyntaxSchemaFingerprint};
 
-use crate::{HirStep, HirTargetId, SchemaFingerprint};
+use crate::{
+	provenance::{encode_hir_steps, encode_syntax_anchor},
+	ContentId, HirStep, HirTargetId, SchemaFingerprint, SemanticEncoder,
+};
+
+const DIAGNOSTICS_CONTENT_DOMAIN: &[u8] = b"pulsars-hir/lowering-diagnostics/v1";
 
 /// Structured reason that a committed lowering failed before recovery.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -145,6 +150,46 @@ impl Diagnostics {
 	pub fn iter(&self) -> std::slice::Iter<'_, Diagnostic> {
 		self.entries.iter()
 	}
+
+	/// Returns the allocation-independent identity of this ordered diagnostic sequence.
+	#[must_use]
+	pub fn content_id(&self) -> ContentId {
+		let mut encoder = SemanticEncoder::new(self.hir_schema);
+		encoder.bytes(DIAGNOSTICS_CONTENT_DOMAIN);
+		encoder.bytes(self.syntax_schema.as_bytes());
+		encoder.u64(self.entries.len() as u64);
+		for diagnostic in self.entries.iter() {
+			encoder.u32(diagnostic.target.get());
+			encode_hir_steps(&diagnostic.path, &mut encoder);
+			encode_syntax_anchor(&diagnostic.anchor, &mut encoder);
+			encode_diagnostic_kind(&diagnostic.kind, &mut encoder);
+		}
+		encoder.finish()
+	}
+}
+
+fn encode_diagnostic_kind(kind: &DiagnosticKind, encoder: &mut SemanticEncoder) {
+	match kind {
+		DiagnosticKind::StaleSyntax => encoder.u8(0),
+		DiagnosticKind::MissingRole { role } => {
+			encoder.u8(1);
+			encoder.u32(role.get());
+		}
+		DiagnosticKind::DependentNoMatch { target } => {
+			encoder.u8(2);
+			encoder.u32(target.get());
+		}
+		DiagnosticKind::PatternMismatch {
+			role,
+			pattern_index,
+			source_index,
+		} => {
+			encoder.u8(3);
+			encoder.u32(role.get());
+			encoder.u32(*pattern_index);
+			encoder.u32(*source_index);
+		}
+	}
 }
 
 impl<'a> IntoIterator for &'a Diagnostics {
@@ -191,5 +236,46 @@ mod tests {
 		));
 
 		assert!(Diagnostics::empty(hir_schema, syntax_schema).is_empty());
+	}
+
+	#[test]
+	fn diagnostic_content_is_ordered_and_structural() {
+		let hir_schema = SchemaFingerprint::new([1; 32]);
+		let syntax_schema = SyntaxSchemaFingerprint::new([2; 32]);
+		let first = Diagnostic::new(
+			HirTargetId::new(4),
+			[HirStep::new(HirFieldId::new(3), 1)],
+			SyntaxAnchor::root(),
+			DiagnosticKind::MissingRole {
+				role: SyntaxRoleId::new(7),
+			},
+		);
+		let second = Diagnostic::new(
+			HirTargetId::new(5),
+			[],
+			SyntaxAnchor::root().child(SyntaxRoleId::new(9), 0),
+			DiagnosticKind::StaleSyntax,
+		);
+		let ordered =
+			Diagnostics::from_entries(hir_schema, syntax_schema, [first.clone(), second.clone()]);
+		let same =
+			Diagnostics::from_entries(hir_schema, syntax_schema, [first.clone(), second.clone()]);
+		let reversed = Diagnostics::from_entries(hir_schema, syntax_schema, [second, first.clone()]);
+		let changed = Diagnostics::from_entries(
+			hir_schema,
+			syntax_schema,
+			[Diagnostic::new(
+				first.target(),
+				first.path().to_vec(),
+				first.anchor().clone(),
+				DiagnosticKind::MissingRole {
+					role: SyntaxRoleId::new(8),
+				},
+			)],
+		);
+
+		assert_eq!(ordered.content_id(), same.content_id());
+		assert_ne!(ordered.content_id(), reversed.content_id());
+		assert_ne!(ordered.content_id(), changed.content_id());
 	}
 }

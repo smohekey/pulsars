@@ -40,9 +40,8 @@ where
 	///
 	/// A fast in-process fingerprint (FxHash), **not** proof of equality: a `u64` match narrows
 	/// the candidates, and any identity decision must confirm structurally (which is exactly
-	/// what [`Cache`](crate::Cache) does). It is also not a durable content address — for that,
-	/// hash [`serialize_tree`](crate::serialize_tree) of a canonical tree with a hash of your
-	/// own choosing.
+	/// what [`Cache`](crate::Cache) does). A containing [`Syntax`](crate::Syntax) provides
+	/// durable lossless and non-trivial content identities.
 	pub fn structural_hash(&self) -> u64 {
 		self.0.header.hash
 	}

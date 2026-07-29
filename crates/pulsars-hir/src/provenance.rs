@@ -2,7 +2,9 @@ use std::{error::Error, fmt, sync::Arc};
 
 use pulsars_syntax::{SyntaxAnchor, SyntaxSchemaFingerprint};
 
-use crate::SchemaFingerprint;
+use crate::{ContentId, SchemaFingerprint, SemanticEncoder};
+
+const ORIGINS_CONTENT_DOMAIN: &[u8] = b"pulsars-hir/origins/v1";
 
 /// Schema-scoped numeric identity of one generated HIR target.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -290,6 +292,82 @@ impl Origins {
 
 		nearest
 	}
+
+	/// Returns the allocation-independent content identity of this origin tree.
+	///
+	/// Both generated schemas, every logical HIR path, and every contributing
+	/// syntax anchor participate. Physical `Arc` sharing does not.
+	#[must_use]
+	pub fn content_id(&self) -> ContentId {
+		let mut encoder = SemanticEncoder::new(self.schemas.hir);
+		encoder.bytes(ORIGINS_CONTENT_DOMAIN);
+		encoder.bytes(self.schemas.syntax.as_bytes());
+		encode_origin_node(&self.root, &mut encoder);
+		encoder.finish()
+	}
+}
+
+fn encode_origin_node(node: &OriginNode, encoder: &mut SemanticEncoder) {
+	match &node.origin {
+		Some(origin) => {
+			encoder.u8(1);
+			encode_origin(origin, encoder);
+		}
+		None => encoder.u8(0),
+	}
+	encoder.u64(node.children.len() as u64);
+	for edge in node.children.iter() {
+		encode_hir_step(edge.step, encoder);
+		encode_origin_node(&edge.child, encoder);
+	}
+}
+
+fn encode_origin(origin: &Origin, encoder: &mut SemanticEncoder) {
+	match origin {
+		Origin::Direct(anchor) => {
+			encoder.u8(0);
+			encode_syntax_anchor(anchor, encoder);
+		}
+		Origin::Composite(anchors) => {
+			encoder.u8(1);
+			encode_syntax_anchors(anchors, encoder);
+		}
+		Origin::Synthetic { anchors, reason } => {
+			encoder.u8(2);
+			encoder.u8(match reason {
+				SyntheticReason::Recovered => 0,
+				SyntheticReason::Generated => 1,
+			});
+			encode_syntax_anchors(anchors, encoder);
+		}
+	}
+}
+
+fn encode_syntax_anchors(anchors: &[SyntaxAnchor], encoder: &mut SemanticEncoder) {
+	encoder.u64(anchors.len() as u64);
+	for anchor in anchors {
+		encode_syntax_anchor(anchor, encoder);
+	}
+}
+
+pub(crate) fn encode_syntax_anchor(anchor: &SyntaxAnchor, encoder: &mut SemanticEncoder) {
+	encoder.u64(anchor.steps().len() as u64);
+	for step in anchor.steps() {
+		encoder.u32(step.role.get());
+		encoder.u32(step.index);
+	}
+}
+
+pub(crate) fn encode_hir_steps(steps: &[HirStep], encoder: &mut SemanticEncoder) {
+	encoder.u64(steps.len() as u64);
+	for step in steps {
+		encode_hir_step(*step, encoder);
+	}
+}
+
+fn encode_hir_step(step: HirStep, encoder: &mut SemanticEncoder) {
+	encoder.u32(step.field.get());
+	encoder.u32(step.index);
 }
 
 /// An immutable origin tree could not be constructed.
@@ -502,6 +580,33 @@ mod tests {
 			),
 			Err(OriginsError::SyntaxSchemaMismatch { .. })
 		));
+	}
+
+	#[test]
+	fn origin_content_is_canonical_and_allocation_independent() {
+		let (hir_schema, syntax_schema) = schemas();
+		let child = Origins::new(hir_schema, syntax_schema, Origin::direct(anchor(5, 0))).unwrap();
+		let first = HirStep::new(HirFieldId::new(1), 0);
+		let second = HirStep::new(HirFieldId::new(0), 4);
+		let left = Origins::branch(
+			hir_schema,
+			syntax_schema,
+			Origin::direct(SyntaxAnchor::root()),
+			[(first, child.clone()), (second, child.clone())],
+		)
+		.unwrap();
+		let reordered = Origins::branch(
+			hir_schema,
+			syntax_schema,
+			Origin::direct(SyntaxAnchor::root()),
+			[(second, child.clone()), (first, child)],
+		)
+		.unwrap();
+		let changed = Origins::new(hir_schema, syntax_schema, Origin::direct(anchor(6, 0))).unwrap();
+
+		assert_eq!(left.content_id(), reordered.content_id());
+		assert_eq!(left.content_id(), left.clone().content_id());
+		assert_ne!(left.content_id(), changed.content_id());
 	}
 
 	#[test]

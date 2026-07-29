@@ -26,6 +26,7 @@ mod ast_cast;
 mod ast_node;
 mod builder;
 mod cache;
+mod content;
 mod cursor;
 mod driver;
 mod editor;
@@ -56,6 +57,7 @@ pub use self::{
 	ast_node::{AstNode, AstTypeId},
 	builder::Diagnostic,
 	cache::Cache,
+	content::{diagnostics_content_id, SyntaxContentId},
 	cursor::Cursor,
 	driver::{parse, parse_fragment, token_ids},
 	editor::{Handle, SharedEditor, SyntaxEditor},

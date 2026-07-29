@@ -387,6 +387,7 @@ dependencies = [
  "maligned",
  "pulsars-syntax-builder",
  "regex-automata",
+ "sha2",
  "slice-dst",
  "thiserror",
 ]
