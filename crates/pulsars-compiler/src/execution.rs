@@ -13,6 +13,7 @@ use std::task::{Context, Poll};
 
 use thiserror::Error;
 
+use crate::in_flight::{Claim, Followed, InFlightTable};
 use crate::memo_persistence::{
 	decode_memo, encode_memo, ArtifactBinding, DurableDependency, DurableMemo,
 };
@@ -417,6 +418,7 @@ pub(crate) struct ResolutionMemo {
 struct DerivedState {
 	entities: RwLock<HashMap<EntityKey, EntityBinding>>,
 	memos: RwLock<HashMap<InvocationId, ResolutionMemo>>,
+	in_flight: InFlightTable<InvocationId, Result<ResolvedInvocation, ResolveError>>,
 }
 
 /// Lazily populated derived state belonging to one immutable semantic revision.
@@ -1478,6 +1480,57 @@ async fn resolve_invocation(
 	{
 		return Ok(memo.resolution);
 	}
+
+	loop {
+		match revision.execution.current.in_flight.claim(invocation) {
+			Claim::Leader(leader) => {
+				let result = resolve_invocation_as_leader(
+					compiler,
+					&child,
+					revision.clone(),
+					invocation,
+					&recipe,
+					implementation,
+					implementation_id,
+					&resolver,
+				)
+				.await;
+				leader.complete(result.clone());
+				return result;
+			}
+			Claim::Follower(follower) => match follower.await {
+				Followed::Completed(result) => return result,
+				Followed::Abandoned => {
+					if let Some(memo) = revision
+						.execution
+						.memo(invocation, recipe.query, implementation)?
+					{
+						return Ok(memo.resolution);
+					}
+				}
+			},
+		}
+	}
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn resolve_invocation_as_leader(
+	compiler: &Compiler,
+	child: &AmbientFrame,
+	revision: Arc<Revision>,
+	invocation: InvocationId,
+	recipe: &InvocationRecipe,
+	implementation: ResolverImplementation,
+	implementation_id: Option<ImplementationId>,
+	resolver: &Arc<dyn ErasedResolver>,
+) -> Result<ResolvedInvocation, ResolveError> {
+	// Close the race between the caller's fast-path lookup and claiming leadership.
+	if let Some(memo) = revision
+		.execution
+		.memo(invocation, recipe.query, implementation)?
+	{
+		return Ok(memo.resolution);
+	}
 	if let Some(memo) = revision
 		.execution
 		.candidate_memo(invocation, recipe.query, implementation)?
@@ -1497,11 +1550,11 @@ async fn resolve_invocation(
 		&& let Some(resolution) = load_durable_candidate(
 			compiler,
 			DurableCandidateRequest {
-				frame: &child,
+				frame: child,
 				revision: revision.clone(),
-				resolver: &resolver,
+				resolver,
 				invocation,
-				recipe: &recipe,
+				recipe,
 				implementation,
 				implementation_id,
 				output_codec,
@@ -1513,16 +1566,16 @@ async fn resolve_invocation(
 	}
 
 	let mut staged = resolver
+		.clone()
 		.resolve(
 			child.clone(),
 			invocation,
-			recipe.input,
+			recipe.input.clone(),
 			implementation_id.is_some(),
 		)
 		.await?;
 	let persistence = staged.persistence.take();
 	let dependencies = child.dependencies()?;
-	let revision = frame.scope()?.revision.clone();
 	let resolution = revision.execution.commit_resolution(
 		&compiler.inner.contents,
 		invocation,
@@ -1762,7 +1815,7 @@ mod tests {
 	use std::fmt;
 	use std::future::Future;
 	use std::pin::{pin, Pin};
-	use std::sync::atomic::{AtomicUsize, Ordering};
+	use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 	use std::sync::{Arc, Mutex};
 	use std::task::{Context, Poll, Waker};
 
@@ -2832,6 +2885,49 @@ mod tests {
 		}
 	}
 
+	#[derive(Clone, Default)]
+	struct ResolutionGate {
+		ready: Arc<AtomicBool>,
+		waker: Arc<Mutex<Option<Waker>>>,
+	}
+
+	impl ResolutionGate {
+		fn wait(&self) -> WaitForResolution {
+			WaitForResolution(self.clone())
+		}
+
+		fn open(&self) {
+			self.ready.store(true, Ordering::SeqCst);
+			if let Some(waker) = self
+				.waker
+				.lock()
+				.expect("resolution gate should remain available")
+				.take()
+			{
+				waker.wake();
+			}
+		}
+	}
+
+	struct WaitForResolution(ResolutionGate);
+
+	impl Future for WaitForResolution {
+		type Output = ();
+
+		fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
+			if self.0.ready.load(Ordering::SeqCst) {
+				Poll::Ready(())
+			} else {
+				*self
+					.0
+					.waker
+					.lock()
+					.expect("resolution gate should remain available") = Some(context.waker().clone());
+				Poll::Pending
+			}
+		}
+	}
+
 	async fn increment(input: Input<u32>) -> Result<Output<u32>, Infallible> {
 		Ok(Output::new(input.into_inner() + 1))
 	}
@@ -2893,6 +2989,142 @@ mod tests {
 		assert_eq!(first, "7");
 		assert_eq!(first, repeated);
 		assert_eq!(other, "8");
+		assert_eq!(runs.load(Ordering::SeqCst), 2);
+	}
+
+	#[test]
+	fn concurrent_identical_invocations_share_one_resolution() {
+		let gate = ResolutionGate::default();
+		let runs = Arc::new(AtomicUsize::new(0));
+		let resolver_gate = gate.clone();
+		let resolver_runs = runs.clone();
+		let resolver = move |input: Input<u32>| {
+			let resolver_gate = resolver_gate.clone();
+			let resolver_runs = resolver_runs.clone();
+			async move {
+				resolver_runs.fetch_add(1, Ordering::SeqCst);
+				resolver_gate.wait().await;
+				Ok::<_, Infallible>(Output::new(input.into_inner().to_string()))
+			}
+		};
+		let mut builder = Compiler::builder();
+		builder.resolver(resolver);
+		let compiler = block_on(builder.build()).expect("compiler should build");
+
+		let (first, second) = block_on(compiler.read(async || {
+			let mut first = Box::pin(invoke::<Query<u32, String>>(7));
+			let mut second = Box::pin(invoke::<Query<u32, String>>(7));
+			let waker = Waker::noop();
+			let mut context = Context::from_waker(waker);
+			assert!(first.as_mut().poll(&mut context).is_pending());
+			assert!(second.as_mut().poll(&mut context).is_pending());
+			assert_eq!(runs.load(Ordering::SeqCst), 1);
+
+			gate.open();
+			let Poll::Ready(first) = first.as_mut().poll(&mut context) else {
+				panic!("the leader should complete after its resolver is released");
+			};
+			let Poll::Ready(second) = second.as_mut().poll(&mut context) else {
+				panic!("the follower should observe the leader's result");
+			};
+			(first, second)
+		}));
+
+		assert_eq!(first.expect("leader should resolve"), "7");
+		assert_eq!(second.expect("follower should resolve"), "7");
+		assert_eq!(runs.load(Ordering::SeqCst), 1);
+	}
+
+	#[test]
+	fn concurrent_failures_are_shared_but_the_next_request_retries() {
+		let gate = ResolutionGate::default();
+		let runs = Arc::new(AtomicUsize::new(0));
+		let resolver_gate = gate.clone();
+		let resolver_runs = runs.clone();
+		let resolver = move |_: Input<u32>| {
+			let resolver_gate = resolver_gate.clone();
+			let resolver_runs = resolver_runs.clone();
+			async move {
+				resolver_runs.fetch_add(1, Ordering::SeqCst);
+				resolver_gate.wait().await;
+				Err::<Output<String>, _>(ResolverFailure)
+			}
+		};
+		let mut builder = Compiler::builder();
+		builder.resolver(resolver);
+		let compiler = block_on(builder.build()).expect("compiler should build");
+
+		let (first, second) = block_on(compiler.read(async || {
+			let mut first = Box::pin(invoke::<Query<u32, String>>(7));
+			let mut second = Box::pin(invoke::<Query<u32, String>>(7));
+			let waker = Waker::noop();
+			let mut context = Context::from_waker(waker);
+			assert!(first.as_mut().poll(&mut context).is_pending());
+			assert!(second.as_mut().poll(&mut context).is_pending());
+			assert_eq!(runs.load(Ordering::SeqCst), 1);
+
+			gate.open();
+			let Poll::Ready(first) = first.as_mut().poll(&mut context) else {
+				panic!("the leader should return its resolver failure");
+			};
+			let Poll::Ready(second) = second.as_mut().poll(&mut context) else {
+				panic!("the follower should observe the leader's failure");
+			};
+			(first, second)
+		}));
+		let first = first.expect_err("leader should fail");
+		let second = second.expect_err("follower should fail");
+		assert!(Arc::ptr_eq(&first.0, &second.0));
+		assert!(first.is::<ResolverFailure>());
+		assert!(second.is::<ResolverFailure>());
+
+		let retry = block_on(compiler.invoke::<Query<u32, String>>(7))
+			.expect_err("a completed failure must remain retryable");
+		assert!(retry.is::<ResolverFailure>());
+		assert_eq!(runs.load(Ordering::SeqCst), 2);
+	}
+
+	#[test]
+	fn cancelling_the_leader_allows_a_follower_to_take_over() {
+		let gate = ResolutionGate::default();
+		let runs = Arc::new(AtomicUsize::new(0));
+		let resolver_gate = gate.clone();
+		let resolver_runs = runs.clone();
+		let resolver = move |input: Input<u32>| {
+			let resolver_gate = resolver_gate.clone();
+			let resolver_runs = resolver_runs.clone();
+			async move {
+				resolver_runs.fetch_add(1, Ordering::SeqCst);
+				resolver_gate.wait().await;
+				Ok::<_, Infallible>(Output::new(input.into_inner().to_string()))
+			}
+		};
+		let mut builder = Compiler::builder();
+		builder.resolver(resolver);
+		let compiler = block_on(builder.build()).expect("compiler should build");
+
+		let output = block_on(compiler.read(async || {
+			let mut leader = Box::pin(invoke::<Query<u32, String>>(7));
+			let mut follower = Box::pin(invoke::<Query<u32, String>>(7));
+			let waker = Waker::noop();
+			let mut context = Context::from_waker(waker);
+			assert!(leader.as_mut().poll(&mut context).is_pending());
+			assert!(follower.as_mut().poll(&mut context).is_pending());
+			assert_eq!(runs.load(Ordering::SeqCst), 1);
+
+			drop(leader);
+			assert!(follower.as_mut().poll(&mut context).is_pending());
+			assert_eq!(runs.load(Ordering::SeqCst), 2);
+
+			gate.open();
+			let Poll::Ready(output) = follower.as_mut().poll(&mut context) else {
+				panic!("the replacement leader should complete");
+			};
+			output
+		}))
+		.expect("replacement leader should resolve");
+
+		assert_eq!(output, "7");
 		assert_eq!(runs.load(Ordering::SeqCst), 2);
 	}
 

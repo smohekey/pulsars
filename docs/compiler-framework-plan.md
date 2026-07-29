@@ -4359,6 +4359,49 @@ Review gate:
 - defer in-flight coalescing, bounded memo/content retention, cache instrumentation, and richer
   reconstruction of unknown nested invocation recipes.
 
+#### Stage 7.31: revision-scoped in-flight resolution coalescing
+
+Coalesce concurrent work after an exact current-revision memo miss. Each revision's fresh derived
+layer owns a runtime-neutral in-flight table keyed by `InvocationId`, so the effective identity is
+`(pinned RevisionId, InvocationId)`. A pinned predecessor and its successor never share an
+in-flight computation even when they request the same invocation identity.
+
+The first caller claims leadership and performs predecessor validation, durable candidate reuse,
+ordinary resolver execution, atomic local commit, and any awaited best-effort cache write. Later
+callers for the same entry wait on its eventual cloneable `Result<ResolvedInvocation,
+ResolveError>`. No table or waiter mutex guard crosses storage, resolver, or other asynchronous
+work.
+
+Cycle detection occurs before consulting the in-flight table. A resolver which invokes its own
+ancestor therefore receives the existing structured cycle error instead of following and waiting
+on itself. The leader also repeats the current-memo lookup after claiming the entry, closing the
+race between the caller's initial fast path and leadership acquisition.
+
+Completion publishes the result to callers already following that attempt, wakes them, and removes
+the entry. Successful resolution remains reusable through the ordinary completed memo. Failure is
+shared only with existing followers: because it creates no memo and no retained in-flight entry, a
+later request retries.
+
+The leader is owned by the caller future rather than a detached runtime task. If that future is
+cancelled, dropping its ownership marks the entry abandoned, removes that exact entry, and wakes
+all followers. A follower then retries the claim loop and one becomes the replacement leader.
+Cancellation after local commit is also safe: the replacement's repeated memo lookup observes the
+already accepted result. Dropping a follower merely unregisters its waker and does not affect the
+leader or other followers.
+
+Review gate:
+
+- run one resolver for simultaneous identical pulls in one pinned revision;
+- give every existing follower the leader's same successful value or `Arc`-backed concrete error;
+- remove failed attempts so the next pull executes again;
+- transfer leadership after owner cancellation without requiring a runtime or detached task;
+- remove cancelled followers without disturbing the computation;
+- scope tables to revision-local derived layers;
+- retain cycle detection before coalescing;
+- hold no synchronization guard across an await point; and
+- defer bounded memo/content retention, cache instrumentation, richer unknown-input
+  reconstruction, parallel scheduling policy, and SCC scheduling.
+
 Stage 7 review gate:
 
 - accept its reachability, publication, corruption, and concurrent-update semantics independently

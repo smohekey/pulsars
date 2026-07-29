@@ -25,12 +25,15 @@
 //! decode their typed output, hydrate distinct artifact records once, and
 //! atomically admit the complete result. Any cache absence, incompatibility,
 //! corruption, stale dependency, or adapter failure reruns the resolver.
-//! In-flight coalescing, bounded eviction, and non-memory adapters follow in
-//! later slices.
+//! Concurrent pulls of one invocation in the same pinned revision coalesce
+//! behind one cancellation-safe leader without holding synchronization guards
+//! across asynchronous work. Bounded eviction and non-memory adapters follow
+//! in later slices.
 
 mod compiler;
 mod execution;
 mod identity;
+mod in_flight;
 mod memo_persistence;
 mod mutation;
 mod output_persistence;
