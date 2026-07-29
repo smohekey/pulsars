@@ -4483,6 +4483,14 @@ successor revision clones the candidate binding's strong allocation reference. L
 binding reads that allocation directly, so a binding cannot outlive or lose its authoritative
 process-local content.
 
+The final `StoredContent` drop appends its content key to a compiler-local reclamation queue without
+locking the interner. A later local resolution commit drains queued keys and removes only entries
+whose weak allocation is still dead. If the same address has acquired a new live allocation
+meanwhile, that replacement remains interned. This gives eventual dead-key cleanup proportional to
+the number of retired allocations rather than scanning every content address on every commit. The
+queue is a short synchronous critical section, recovers mutex poisoning internally, and requires no
+async runtime or background worker.
+
 Stable producer recipes and the entity-to-producer index deliberately remain compiler-global.
 Because `Entity<T>` is a cheap `Copy` identity-only handle, the compiler cannot observe when the
 last external copy disappears. Preserving the accepted guarantee that an old handle can pull its
@@ -4503,6 +4511,8 @@ Review gate:
 - replace dead weak entries when the same content is materialized again;
 - preserve content while current, candidate, or caller-pinned revision state retains a binding;
 - reclaim the interned wrapper after its final binding or in-progress load releases it;
+- enqueue expired keys without acquiring the interner and drain them during later local commits;
+- remove dead weak metadata without scanning live content or deleting a newer live replacement;
 - keep producer recipes and entity-to-producer identity compiler-global;
 - preserve old `Entity<T>` handle loading, cross-revision promotion, durable hydration, atomic
   local commit, cutoff, and in-flight coalescing; and

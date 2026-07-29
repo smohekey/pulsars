@@ -248,9 +248,19 @@ struct ContentKey {
 }
 
 struct StoredContent {
+	key: ContentKey,
+	reclamation: Weak<ContentReclamationQueue>,
 	value: Arc<ErasedValue>,
 	type_id: TypeId,
 	type_name: &'static str,
+}
+
+impl Drop for StoredContent {
+	fn drop(&mut self) {
+		if let Some(reclamation) = self.reclamation.upgrade() {
+			reclamation.enqueue(self.key);
+		}
+	}
 }
 
 #[derive(Clone)]
@@ -267,6 +277,44 @@ struct StoredContents {
 	producers: HashMap<EntityKey, InvocationId>,
 }
 
+impl StoredContents {
+	fn remove_expired(&mut self, expired: impl IntoIterator<Item = ContentKey>) {
+		for key in expired {
+			if self
+				.contents
+				.get(&key)
+				.is_some_and(|stored| stored.strong_count() == 0)
+			{
+				self.contents.remove(&key);
+			}
+		}
+	}
+}
+
+#[derive(Default)]
+struct ContentReclamationQueue {
+	expired: Mutex<Vec<ContentKey>>,
+}
+
+impl ContentReclamationQueue {
+	fn enqueue(&self, key: ContentKey) {
+		self
+			.expired
+			.lock()
+			.unwrap_or_else(|poisoned| poisoned.into_inner())
+			.push(key);
+	}
+
+	fn drain(&self) -> Vec<ContentKey> {
+		std::mem::take(
+			&mut *self
+				.expired
+				.lock()
+				.unwrap_or_else(|poisoned| poisoned.into_inner()),
+		)
+	}
+}
+
 #[derive(Clone)]
 struct InvocationRecipe {
 	query: QueryId,
@@ -281,6 +329,7 @@ struct InvocationRecipe {
 pub(crate) struct ContentStore {
 	contents: RwLock<StoredContents>,
 	invocations: RwLock<HashMap<InvocationId, InvocationRecipe>>,
+	reclamation: Arc<ContentReclamationQueue>,
 }
 
 impl ContentStore {
@@ -513,6 +562,7 @@ impl ExecutionState {
 			.contents
 			.write()
 			.map_err(|_| ResolveError::engine(EngineError::ContentStorePoisoned))?;
+		contents.remove_expired(content_store.reclamation.drain());
 		let mut entities = self
 			.current
 			.entities
@@ -597,6 +647,8 @@ impl ExecutionState {
 				.and_then(Weak::upgrade)
 				.unwrap_or_else(|| {
 					let stored = Arc::new(StoredContent {
+						key: content_key,
+						reclamation: Arc::downgrade(&content_store.reclamation),
 						value: artifact.value,
 						type_id: artifact.type_id,
 						type_name: artifact.type_name,
@@ -2301,10 +2353,15 @@ mod tests {
 		let first_invocation = InvocationId::of(query, 1_u32.value_id());
 		let first_entity = EntityId::output(first_invocation, &[1]);
 		let second_entity = EntityId::output(first_invocation, &[2]);
+		let orphan_entity = EntityId::output(first_invocation, &[3]);
 		let content = ContentId::of_bytes(b"shared");
 		let content_key = ContentKey {
 			schema: Source::SCHEMA_ID,
 			content,
+		};
+		let orphan_key = ContentKey {
+			schema: Source::SCHEMA_ID,
+			content: ContentId::of_bytes(b"orphan"),
 		};
 		let first_execution = ExecutionState::default();
 
@@ -2315,7 +2372,11 @@ mod tests {
 				staged_sources(
 					first_invocation,
 					first_entity,
-					&[(first_entity, "shared"), (second_entity, "shared")],
+					&[
+						(first_entity, "shared"),
+						(second_entity, "shared"),
+						(orphan_entity, "orphan"),
+					],
 				),
 				Arc::from([]),
 				query,
@@ -2355,6 +2416,12 @@ mod tests {
 
 		drop(first_execution);
 		assert!(first_allocation.upgrade().is_none());
+		assert!(contents
+			.contents
+			.read()
+			.expect("content interner should remain readable")
+			.contents
+			.contains_key(&orphan_key));
 		assert_eq!(
 			contents
 				.producer(Source::SCHEMA_ID, first_entity)
@@ -2389,7 +2456,42 @@ mod tests {
 			.clone();
 		assert!(!Weak::ptr_eq(&first_allocation, &replacement_allocation));
 		assert!(replacement_allocation.upgrade().is_some());
+		assert!(!contents
+			.contents
+			.read()
+			.expect("content interner should remain readable")
+			.contents
+			.contains_key(&orphan_key));
 
+		contents.reclamation.enqueue(content_key);
+		let cleanup_execution = ExecutionState::default();
+		let cleanup_invocation = InvocationId::of(query, 3_u32.value_id());
+		let cleanup_entity = EntityId::output(cleanup_invocation, &[1]);
+		cleanup_execution
+			.commit_resolution(
+				&contents,
+				cleanup_invocation,
+				staged_sources(
+					cleanup_invocation,
+					cleanup_entity,
+					&[(cleanup_entity, "other")],
+				),
+				Arc::from([]),
+				query,
+				ResolverImplementation::Ephemeral,
+			)
+			.expect("cleanup-triggering content should commit");
+		let retained_allocation = contents
+			.contents
+			.read()
+			.expect("content interner should remain readable")
+			.contents
+			.get(&content_key)
+			.expect("a queued key must not remove its live replacement")
+			.clone();
+		assert!(Weak::ptr_eq(&replacement_allocation, &retained_allocation));
+
+		drop(cleanup_execution);
 		drop(replacement_execution);
 		assert!(replacement_allocation.upgrade().is_none());
 	}
