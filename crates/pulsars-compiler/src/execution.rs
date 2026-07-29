@@ -253,16 +253,17 @@ struct StoredContent {
 	type_name: &'static str,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct EntityBinding {
 	producer: InvocationId,
 	content: ContentId,
+	stored: Arc<StoredContent>,
 }
 
 #[derive(Default)]
 struct StoredContents {
 	schema_types: HashMap<SchemaId, (TypeId, &'static str)>,
-	contents: HashMap<ContentKey, StoredContent>,
+	contents: HashMap<ContentKey, Weak<StoredContent>>,
 	producers: HashMap<EntityKey, InvocationId>,
 }
 
@@ -275,7 +276,7 @@ struct InvocationRecipe {
 	input_name: &'static str,
 }
 
-/// Immutable artifact contents shared by every live compiler revision.
+/// Weakly interned immutable artifact contents owned by live compiler revisions.
 #[derive(Default)]
 pub(crate) struct ContentStore {
 	contents: RwLock<StoredContents>,
@@ -545,7 +546,7 @@ impl ExecutionState {
 				schema: artifact.schema,
 				content: artifact.content,
 			};
-			if let Some(existing) = contents.contents.get(&content_key)
+			if let Some(existing) = contents.contents.get(&content_key).and_then(Weak::upgrade)
 				&& existing.type_id != artifact.type_id
 			{
 				return Err(schema_type_conflict(
@@ -590,13 +591,20 @@ impl ExecutionState {
 				.schema_types
 				.entry(artifact.schema)
 				.or_insert((artifact.type_id, artifact.type_name));
-			contents
+			let stored = contents
 				.contents
-				.entry(content_key)
-				.or_insert(StoredContent {
-					value: artifact.value,
-					type_id: artifact.type_id,
-					type_name: artifact.type_name,
+				.get(&content_key)
+				.and_then(Weak::upgrade)
+				.unwrap_or_else(|| {
+					let stored = Arc::new(StoredContent {
+						value: artifact.value,
+						type_id: artifact.type_id,
+						type_name: artifact.type_name,
+					});
+					contents
+						.contents
+						.insert(content_key, Arc::downgrade(&stored));
+					stored
 				});
 			let entity_key = EntityKey {
 				schema: artifact.schema,
@@ -611,6 +619,7 @@ impl ExecutionState {
 				EntityBinding {
 					producer: artifact.producer,
 					content: artifact.content,
+					stored,
 				},
 			);
 		}
@@ -625,11 +634,7 @@ impl ExecutionState {
 		}
 	}
 
-	fn load<T: Artifact>(
-		&self,
-		content_store: &ContentStore,
-		entity: Entity<T>,
-	) -> Result<(T, EntityObservation), ResolveError> {
+	fn load<T: Artifact>(&self, entity: Entity<T>) -> Result<(T, EntityObservation), ResolveError> {
 		let entity_id = entity.id();
 		let binding = self
 			.current
@@ -640,34 +645,16 @@ impl ExecutionState {
 				schema: T::SCHEMA_ID,
 				entity: entity_id,
 			})
-			.copied()
+			.cloned()
 			.ok_or_else(|| {
 				ResolveError::engine(EngineError::UnknownEntity {
 					schema: T::SCHEMA_ID,
 					entity: entity_id,
 				})
 			})?;
-		let contents = content_store
-			.contents
-			.read()
-			.map_err(|_| ResolveError::engine(EngineError::ContentStorePoisoned))?;
-		let stored = contents
-			.contents
-			.get(&ContentKey {
-				schema: T::SCHEMA_ID,
-				content: binding.content,
-			})
-			.ok_or_else(|| {
-				ResolveError::engine(EngineError::MissingContent {
-					entity: entity_id,
-					content: binding.content,
-				})
-			})?;
-		let value = stored
-			.value
-			.clone()
-			.downcast::<T>()
-			.map_err(|_| schema_type_conflict(T::SCHEMA_ID, stored.type_name, type_name::<T>()))?;
+		let value = binding.stored.value.clone().downcast::<T>().map_err(|_| {
+			schema_type_conflict(T::SCHEMA_ID, binding.stored.type_name, type_name::<T>())
+		})?;
 		Ok((
 			value.as_ref().clone(),
 			EntityObservation {
@@ -689,7 +676,7 @@ impl ExecutionState {
 			.read()
 			.map_err(|_| ResolveError::engine(EngineError::EntityStorePoisoned))?
 			.get(&EntityKey { schema, entity })
-			.copied()
+			.cloned()
 			.ok_or_else(|| ResolveError::engine(EngineError::UnknownEntity { schema, entity }))?;
 		Ok(EntityObservation {
 			schema,
@@ -748,7 +735,7 @@ impl ExecutionState {
 				schema: artifact.schema,
 				entity: artifact.entity,
 			};
-			let binding = candidate_entities.get(&key).copied().ok_or_else(|| {
+			let binding = candidate_entities.get(&key).cloned().ok_or_else(|| {
 				ResolveError::engine(EngineError::UnknownEntity {
 					schema: artifact.schema,
 					entity: artifact.entity,
@@ -781,7 +768,7 @@ impl ExecutionState {
 			};
 			let binding = candidate_entities
 				.get(&key)
-				.copied()
+				.cloned()
 				.expect("candidate bindings were validated before promotion");
 			current_entities.insert(key, binding);
 		}
@@ -1775,10 +1762,7 @@ pub fn load<T: Artifact>(
 		let frame = frame?;
 		let scope = frame.scope()?;
 		let compiler = scope.compiler.clone();
-		let loaded = scope
-			.revision
-			.execution
-			.load(&compiler.inner.contents, entity);
+		let loaded = scope.revision.execution.load(entity);
 		drop(scope);
 		let (value, observation) = match loaded {
 			Ok(loaded) => loaded,
@@ -1800,10 +1784,7 @@ pub fn load<T: Artifact>(
 				};
 				resolve_invocation(&compiler, &frame, producer, recipe).await?;
 				let scope = frame.scope()?;
-				scope
-					.revision
-					.execution
-					.load(&compiler.inner.contents, entity)?
+				scope.revision.execution.load(entity)?
 			}
 			Err(error) => return Err(error),
 		};
@@ -1854,13 +1835,13 @@ mod tests {
 	use std::future::Future;
 	use std::pin::{pin, Pin};
 	use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-	use std::sync::{Arc, Mutex};
+	use std::sync::{Arc, Mutex, Weak};
 	use std::task::{Context, Poll, Waker};
 
 	use super::{
-		invoke, load, ContentKey, ContentStore, EngineError, EntityObservation, ExecutionState,
-		OutputMaterializer, ResolutionDependency, ResolveError, ResolvedInvocation, StagedArtifact,
-		StagedResolution,
+		invoke, load, ContentKey, ContentStore, EngineError, EntityKey, EntityObservation,
+		ExecutionState, OutputMaterializer, ResolutionDependency, ResolveError, ResolvedInvocation,
+		StagedArtifact, StagedResolution,
 	};
 	use crate::memo_persistence::{decode_memo, encode_memo, DurableDependency};
 	use crate::output_persistence::decode_output;
@@ -2311,6 +2292,106 @@ mod tests {
 				.content,
 			ContentId::of_bytes(b"first"),
 		);
+	}
+
+	#[test]
+	fn authoritative_content_is_weakly_interned_and_revision_owned() {
+		let contents = ContentStore::default();
+		let query = Query::<u32, Source>::QUERY_ID;
+		let first_invocation = InvocationId::of(query, 1_u32.value_id());
+		let first_entity = EntityId::output(first_invocation, &[1]);
+		let second_entity = EntityId::output(first_invocation, &[2]);
+		let content = ContentId::of_bytes(b"shared");
+		let content_key = ContentKey {
+			schema: Source::SCHEMA_ID,
+			content,
+		};
+		let first_execution = ExecutionState::default();
+
+		first_execution
+			.commit_resolution(
+				&contents,
+				first_invocation,
+				staged_sources(
+					first_invocation,
+					first_entity,
+					&[(first_entity, "shared"), (second_entity, "shared")],
+				),
+				Arc::from([]),
+				query,
+				ResolverImplementation::Ephemeral,
+			)
+			.expect("first resolution should commit");
+
+		{
+			let entities = first_execution
+				.current
+				.entities
+				.read()
+				.expect("entity bindings should remain readable");
+			let first = entities
+				.get(&EntityKey {
+					schema: Source::SCHEMA_ID,
+					entity: first_entity,
+				})
+				.expect("first entity should be bound");
+			let second = entities
+				.get(&EntityKey {
+					schema: Source::SCHEMA_ID,
+					entity: second_entity,
+				})
+				.expect("second entity should be bound");
+			assert!(Arc::ptr_eq(&first.stored, &second.stored));
+		}
+		let first_allocation = contents
+			.contents
+			.read()
+			.expect("content interner should remain readable")
+			.contents
+			.get(&content_key)
+			.expect("shared content should be interned")
+			.clone();
+		assert!(first_allocation.upgrade().is_some());
+
+		drop(first_execution);
+		assert!(first_allocation.upgrade().is_none());
+		assert_eq!(
+			contents
+				.producer(Source::SCHEMA_ID, first_entity)
+				.expect("producer store should remain readable"),
+			Some(first_invocation),
+		);
+
+		let replacement_execution = ExecutionState::default();
+		let replacement_invocation = InvocationId::of(query, 2_u32.value_id());
+		let replacement_entity = EntityId::output(replacement_invocation, &[1]);
+		replacement_execution
+			.commit_resolution(
+				&contents,
+				replacement_invocation,
+				staged_sources(
+					replacement_invocation,
+					replacement_entity,
+					&[(replacement_entity, "shared")],
+				),
+				Arc::from([]),
+				query,
+				ResolverImplementation::Ephemeral,
+			)
+			.expect("recreated content should commit");
+		let replacement_allocation = contents
+			.contents
+			.read()
+			.expect("content interner should remain readable")
+			.contents
+			.get(&content_key)
+			.expect("recreated content should replace the dead weak entry")
+			.clone();
+		assert!(!Weak::ptr_eq(&first_allocation, &replacement_allocation));
+		assert!(replacement_allocation.upgrade().is_some());
+
+		drop(replacement_execution);
+		assert!(replacement_allocation.upgrade().is_none());
 	}
 
 	const CACHED_VERSION: u64 = 9;

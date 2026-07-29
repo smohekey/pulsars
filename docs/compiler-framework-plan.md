@@ -1082,10 +1082,13 @@ compiler context resolves an entity in the current read revision:
 
 ```text
 entity state:
-    EntityId -> producer + revisioned ContentId
+    EntityId -> producer + revision-owned (ContentId, Arc<immutable value allocation>)
 
-content store:
-    (SchemaId, ContentId) -> immutable value allocation
+content interner:
+    (SchemaId, ContentId) -> Weak<immutable value allocation>
+
+producer index:
+    (SchemaId, EntityId) -> stable producer invocation
 ```
 
 Several entities may resolve to the same content allocation. Invalidating an entity marks its
@@ -4463,6 +4466,48 @@ Review gate:
 - retain in-flight coalescing and all existing cutoff and persistence behavior; and
 - defer artifact-content reclamation, invocation-recipe reclamation, reloadable-content interning,
   public cache instrumentation, and durable compaction.
+
+#### Stage 7.33: revision-owned transient artifact content
+
+Move authoritative process-local artifact allocation ownership from the compiler-global content
+store into revision-local entity bindings. A clean binding retains its `ContentId` plus one
+`Arc<StoredContent>` containing the erased typed value and process-local type metadata. Current and
+caller-pinned older revisions therefore retain exactly the immutable content needed by their clean
+bindings. Staged resolution owns newly produced values until synchronous local commit, while failed
+or cancelled production drops those values without publishing them.
+
+The compiler-global content index becomes a weak whole-allocation interner keyed by
+`(SchemaId, ContentId)`. Committing equal content upgrades and reuses an existing allocation while
+it remains live; a dead weak entry is replaced by the newly staged allocation. Promotion into a
+successor revision clones the candidate binding's strong allocation reference. Loading a clean
+binding reads that allocation directly, so a binding cannot outlive or lose its authoritative
+process-local content.
+
+Stable producer recipes and the entity-to-producer index deliberately remain compiler-global.
+Because `Entity<T>` is a cheap `Copy` identity-only handle, the compiler cannot observe when the
+last external copy disappears. Preserving the accepted guarantee that an old handle can pull its
+producer in a later revision therefore requires retaining those recipes for the compiler's
+lifetime. Recipe reclamation would require a separate API decision: make entity handles owning and
+non-`Copy`, or weaken the old-handle loading guarantee.
+
+This stage does not add a strong hydration LRU. Durable records remain independently reloadable,
+but decoded allocations are retained by the revision bindings that currently use them and shared
+through the same weak interner. Completed memos retain content identities and observations, not
+artifact allocations.
+
+Review gate:
+
+- make every clean revision-local entity binding strongly own its immutable allocation;
+- make the compiler-global content-addressed index weak;
+- reuse one whole allocation for equal live `(SchemaId, ContentId)` values;
+- replace dead weak entries when the same content is materialized again;
+- preserve content while current, candidate, or caller-pinned revision state retains a binding;
+- reclaim the interned wrapper after its final binding or in-progress load releases it;
+- keep producer recipes and entity-to-producer identity compiler-global;
+- preserve old `Entity<T>` handle loading, cross-revision promotion, durable hydration, atomic
+  local commit, cutoff, and in-flight coalescing; and
+- defer recipe reclamation, a strong hydration LRU, public cache instrumentation, and durable
+  compaction.
 
 Stage 7 review gate:
 
