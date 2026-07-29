@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use thiserror::Error;
 
-use crate::execution::{ErasedValue, ExecutionState};
+use crate::execution::{ErasedValue, ExecutionState, ResolutionMemoCache};
 use crate::records::decode_service_state_record;
 use crate::{
 	CodecId, DependencyGeneration, EncodedRecord, ObservationEpoch, PersistableValue, RecordKey,
@@ -161,7 +161,10 @@ pub(crate) struct Revision {
 }
 
 impl Revision {
-	pub(crate) fn initial(states: Vec<ErasedServiceState>) -> Arc<Self> {
+	pub(crate) fn initial(
+		states: Vec<ErasedServiceState>,
+		memo_cache: Arc<ResolutionMemoCache>,
+	) -> Arc<Self> {
 		let mut services = HashMap::new();
 		let mut service_types = HashMap::new();
 		for state in states {
@@ -180,13 +183,14 @@ impl Revision {
 			RevisionSequence::default(),
 			services,
 			service_types,
-			ExecutionState::default(),
+			ExecutionState::new(memo_cache),
 		))
 	}
 
 	pub(crate) fn hydrate(
 		manifest: RevisionManifest,
 		states: HashMap<ServiceId, ErasedServiceState>,
+		memo_cache: Arc<ResolutionMemoCache>,
 	) -> Arc<Self> {
 		let mut states = states;
 		let mut services = HashMap::new();
@@ -214,7 +218,7 @@ impl Revision {
 			manifest.sequence,
 			services,
 			service_types,
-			ExecutionState::default(),
+			ExecutionState::new(memo_cache),
 		))
 	}
 

@@ -14,6 +14,7 @@ use std::task::{Context, Poll};
 use thiserror::Error;
 
 use crate::in_flight::{Claim, Followed, InFlightTable};
+use crate::memo_cache::{entry_overhead, MemoCache, MemoLayer, DEFAULT_MEMO_BUDGET};
 use crate::memo_persistence::{
 	decode_memo, encode_memo, ArtifactBinding, DurableDependency, DurableMemo,
 };
@@ -164,10 +165,6 @@ pub enum EngineError {
 	/// A panic poisoned one revision's entity bindings.
 	#[error("the revision's entity bindings were poisoned")]
 	EntityStorePoisoned,
-
-	/// A panic poisoned the completed in-memory resolution memo store.
-	#[error("the in-memory resolution memo store was poisoned")]
-	MemoStorePoisoned,
 
 	/// A panic poisoned dependency capture for an active resolver.
 	#[error("dependency capture for an active resolver was poisoned")]
@@ -375,6 +372,7 @@ pub(crate) struct StagedResolution {
 pub(crate) struct DecodedOutput {
 	output: Arc<ErasedValue>,
 	output_id: ValueId,
+	output_weight: usize,
 	artifacts: Vec<ArtifactHydrator>,
 }
 
@@ -403,6 +401,7 @@ pub(crate) enum ResolutionDependency {
 pub(crate) struct ResolvedInvocation {
 	output: Arc<ErasedValue>,
 	output_id: ValueId,
+	output_weight: usize,
 	artifacts: Arc<[EntityObservation]>,
 }
 
@@ -414,11 +413,51 @@ pub(crate) struct ResolutionMemo {
 	pub(crate) resolution: ResolvedInvocation,
 }
 
-#[derive(Default)]
+pub(crate) type ResolutionMemoCache = MemoCache<InvocationId, ResolutionMemo>;
+
+impl ResolutionMemo {
+	pub(crate) fn retained_weight(&self) -> usize {
+		std::mem::size_of::<Self>()
+			.saturating_add(entry_overhead::<InvocationId, Self>())
+			.saturating_add(shared_allocation_size(
+				self
+					.dependencies
+					.len()
+					.saturating_mul(std::mem::size_of::<ResolutionDependency>()),
+			))
+			.saturating_add(shared_allocation_size(
+				self
+					.resolution
+					.artifacts
+					.len()
+					.saturating_mul(std::mem::size_of::<EntityObservation>()),
+			))
+			.saturating_add(self.resolution.output_weight)
+	}
+}
+
 struct DerivedState {
 	entities: RwLock<HashMap<EntityKey, EntityBinding>>,
-	memos: RwLock<HashMap<InvocationId, ResolutionMemo>>,
+	memos: MemoLayer<InvocationId, ResolutionMemo>,
 	in_flight: InFlightTable<InvocationId, Result<ResolvedInvocation, ResolveError>>,
+}
+
+impl DerivedState {
+	fn new(cache: &Arc<ResolutionMemoCache>) -> Self {
+		Self {
+			entities: RwLock::new(HashMap::new()),
+			memos: cache.layer(),
+			in_flight: InFlightTable::default(),
+		}
+	}
+
+	fn successor(&self) -> Self {
+		Self {
+			entities: RwLock::new(HashMap::new()),
+			memos: self.memos.sibling(),
+			in_flight: InFlightTable::default(),
+		}
+	}
 }
 
 /// Lazily populated derived state belonging to one immutable semantic revision.
@@ -429,18 +468,22 @@ pub(crate) struct ExecutionState {
 
 impl Default for ExecutionState {
 	fn default() -> Self {
-		Self {
-			current: Arc::new(DerivedState::default()),
-			candidate: None,
-		}
+		Self::new(Arc::new(ResolutionMemoCache::new(DEFAULT_MEMO_BUDGET)))
 	}
 }
 
 impl ExecutionState {
+	pub(crate) fn new(cache: Arc<ResolutionMemoCache>) -> Self {
+		Self {
+			current: Arc::new(DerivedState::new(&cache)),
+			candidate: None,
+		}
+	}
+
 	/// Starts a fresh local layer with only this revision's local results as candidates.
 	pub(crate) fn successor(&self) -> Self {
 		Self {
-			current: Arc::new(DerivedState::default()),
+			current: Arc::new(self.current.successor()),
 			candidate: Some(self.current.clone()),
 		}
 	}
@@ -474,11 +517,7 @@ impl ExecutionState {
 			.entities
 			.write()
 			.map_err(|_| ResolveError::engine(EngineError::EntityStorePoisoned))?;
-		let mut memos = self
-			.current
-			.memos
-			.write()
-			.map_err(|_| ResolveError::engine(EngineError::MemoStorePoisoned))?;
+		let memo_write = self.current.memos.write(invocation);
 
 		let mut staged_types = HashMap::new();
 		for artifact in &artifacts {
@@ -540,7 +579,7 @@ impl ExecutionState {
 				}));
 			}
 		}
-		let existing = validate_memo(&memos, invocation, &memo)?;
+		let existing = validate_memo(memo_write.existing(), invocation, &memo)?;
 
 		for artifact in artifacts {
 			let content_key = ContentKey {
@@ -576,10 +615,12 @@ impl ExecutionState {
 			);
 		}
 		if let Some(existing) = existing {
+			memo_write.touch();
 			Ok(existing)
 		} else {
 			let resolution = memo.resolution.clone();
-			memos.insert(invocation, memo);
+			let weight = memo.retained_weight();
+			memo_write.insert(memo, weight);
 			Ok(resolution)
 		}
 	}
@@ -663,7 +704,9 @@ impl ExecutionState {
 		query: QueryId,
 		implementation: ResolverImplementation,
 	) -> Result<Option<ResolutionMemo>, ResolveError> {
-		memo(&self.current, invocation, query, implementation)
+		Ok(self.current.memos.get_if(invocation, |memo| {
+			memo.query == query && memo.implementation == implementation
+		}))
 	}
 
 	fn candidate_memo(
@@ -675,7 +718,9 @@ impl ExecutionState {
 		let Some(candidate) = &self.candidate else {
 			return Ok(None);
 		};
-		memo(candidate, invocation, query, implementation)
+		Ok(candidate.memos.peek_if(invocation, |memo| {
+			memo.query == query && memo.implementation == implementation
+		}))
 	}
 
 	fn promote(
@@ -696,11 +741,7 @@ impl ExecutionState {
 			.entities
 			.write()
 			.map_err(|_| ResolveError::engine(EngineError::EntityStorePoisoned))?;
-		let mut current_memos = self
-			.current
-			.memos
-			.write()
-			.map_err(|_| ResolveError::engine(EngineError::MemoStorePoisoned))?;
+		let memo_write = self.current.memos.write(invocation);
 
 		for artifact in memo.resolution.artifacts.iter().copied() {
 			let key = EntityKey {
@@ -732,7 +773,7 @@ impl ExecutionState {
 				}));
 			}
 		}
-		let existing = validate_memo(&current_memos, invocation, &memo)?;
+		let existing = validate_memo(memo_write.existing(), invocation, &memo)?;
 		for artifact in memo.resolution.artifacts.iter().copied() {
 			let key = EntityKey {
 				schema: artifact.schema,
@@ -745,21 +786,23 @@ impl ExecutionState {
 			current_entities.insert(key, binding);
 		}
 		if let Some(existing) = existing {
+			memo_write.touch();
 			Ok(existing)
 		} else {
 			let resolution = memo.resolution.clone();
-			current_memos.insert(invocation, memo);
+			let weight = memo.retained_weight();
+			memo_write.insert(memo, weight);
 			Ok(resolution)
 		}
 	}
 }
 
 fn validate_memo(
-	memos: &HashMap<InvocationId, ResolutionMemo>,
+	existing: Option<&ResolutionMemo>,
 	invocation: InvocationId,
 	incoming: &ResolutionMemo,
 ) -> Result<Option<ResolvedInvocation>, ResolveError> {
-	let Some(existing) = memos.get(&invocation) else {
+	let Some(existing) = existing else {
 		return Ok(None);
 	};
 	if existing.query != incoming.query
@@ -777,24 +820,6 @@ fn validate_memo(
 	Ok(Some(existing.resolution.clone()))
 }
 
-fn memo(
-	state: &DerivedState,
-	invocation: InvocationId,
-	query: QueryId,
-	implementation: ResolverImplementation,
-) -> Result<Option<ResolutionMemo>, ResolveError> {
-	let memos = state
-		.memos
-		.read()
-		.map_err(|_| ResolveError::engine(EngineError::MemoStorePoisoned))?;
-	Ok(
-		memos
-			.get(&invocation)
-			.filter(|memo| memo.query == query && memo.implementation == implementation)
-			.cloned(),
-	)
-}
-
 fn schema_type_conflict(
 	schema: SchemaId,
 	existing: &'static str,
@@ -805,6 +830,14 @@ fn schema_type_conflict(
 		existing,
 		incoming,
 	})
+}
+
+fn resolved_output_weight<O: OutputValue>(value: &O::Resolved) -> usize {
+	shared_allocation_size(std::mem::size_of_val(value).saturating_add(O::retained_heap_size(value)))
+}
+
+fn shared_allocation_size(payload: usize) -> usize {
+	payload.saturating_add(2_usize.saturating_mul(std::mem::size_of::<usize>()))
 }
 
 /// Internal recursive output materializer used by [`OutputValue`] implementations.
@@ -922,10 +955,12 @@ where
 	fn decode_durable_output(&self, codec: CodecId, bytes: &[u8]) -> Option<DecodedOutput> {
 		let resolved = decode_output::<Q::Output>(codec, bytes).ok()??;
 		let output_id = resolved.value_id();
+		let output_weight = resolved_output_weight::<Q::Output>(&resolved);
 		let artifacts = artifact_hydrators::<Q::Output>(&resolved)?;
 		Some(DecodedOutput {
 			output: Arc::new(resolved),
 			output_id,
+			output_weight,
 			artifacts,
 		})
 	}
@@ -959,6 +994,7 @@ where
 			let mut materializer = OutputMaterializer::root(invocation, &mut staged, persist_output);
 			let resolved = output.materialize(&mut materializer)?;
 			let output_id = resolved.value_id();
+			let output_weight = resolved_output_weight::<Q::Output>(&resolved);
 			let artifacts: Arc<[EntityObservation]> = staged
 				.iter()
 				.map(|artifact| EntityObservation {
@@ -989,6 +1025,7 @@ where
 				resolution: ResolvedInvocation {
 					output: Arc::new(resolved),
 					output_id,
+					output_weight,
 					artifacts,
 				},
 				artifacts: staged,
@@ -1439,6 +1476,7 @@ async fn load_durable_candidate(
 		resolution: ResolvedInvocation {
 			output: decoded.output,
 			output_id: decoded.output_id,
+			output_weight: decoded.output_weight,
 			artifacts,
 		},
 		artifacts: staged,
@@ -2147,6 +2185,7 @@ mod tests {
 			resolution: ResolvedInvocation {
 				output: Arc::new(output),
 				output_id: output.value_id(),
+				output_weight: super::resolved_output_weight::<Source>(&output),
 				artifacts: observations.into(),
 			},
 			artifacts: staged,
@@ -3033,6 +3072,53 @@ mod tests {
 		assert_eq!(first.expect("leader should resolve"), "7");
 		assert_eq!(second.expect("follower should resolve"), "7");
 		assert_eq!(runs.load(Ordering::SeqCst), 1);
+	}
+
+	#[test]
+	fn zero_memo_budget_still_coalesces_but_does_not_retain_successes() {
+		let gate = ResolutionGate::default();
+		let runs = Arc::new(AtomicUsize::new(0));
+		let resolver_gate = gate.clone();
+		let resolver_runs = runs.clone();
+		let resolver = move |input: Input<u32>| {
+			let resolver_gate = resolver_gate.clone();
+			let resolver_runs = resolver_runs.clone();
+			async move {
+				resolver_runs.fetch_add(1, Ordering::SeqCst);
+				resolver_gate.wait().await;
+				Ok::<_, Infallible>(Output::new(input.into_inner().to_string()))
+			}
+		};
+		let mut builder = Compiler::builder();
+		builder.memo_budget(0).resolver(resolver);
+		let compiler = block_on(builder.build()).expect("compiler should build");
+
+		let (first, second) = block_on(compiler.read(async || {
+			let mut first = Box::pin(invoke::<Query<u32, String>>(7));
+			let mut second = Box::pin(invoke::<Query<u32, String>>(7));
+			let waker = Waker::noop();
+			let mut context = Context::from_waker(waker);
+			assert!(first.as_mut().poll(&mut context).is_pending());
+			assert!(second.as_mut().poll(&mut context).is_pending());
+			assert_eq!(runs.load(Ordering::SeqCst), 1);
+
+			gate.open();
+			let Poll::Ready(first) = first.as_mut().poll(&mut context) else {
+				panic!("the leader should complete after its resolver is released");
+			};
+			let Poll::Ready(second) = second.as_mut().poll(&mut context) else {
+				panic!("the follower should observe the leader's result");
+			};
+			(first, second)
+		}));
+		assert_eq!(first.expect("leader should resolve"), "7");
+		assert_eq!(second.expect("follower should resolve"), "7");
+
+		assert_eq!(
+			block_on(compiler.invoke::<Query<u32, String>>(7)).expect("later pull should resolve"),
+			"7",
+		);
+		assert_eq!(runs.load(Ordering::SeqCst), 2);
 	}
 
 	#[test]

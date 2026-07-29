@@ -27,13 +27,17 @@
 //! corruption, stale dependency, or adapter failure reruns the resolver.
 //! Concurrent pulls of one invocation in the same pinned revision coalesce
 //! behind one cancellation-safe leader without holding synchronization guards
-//! across asynchronous work. Bounded eviction and non-memory adapters follow
-//! in later slices.
+//! across asynchronous work. Completed memos from every live revision layer
+//! share one compiler-wide weighted LRU with a configurable estimated-byte
+//! budget; active values remain alive independently through their `Arc`
+//! ownership. Artifact-content reclamation and non-memory adapters follow in
+//! later slices.
 
 mod compiler;
 mod execution;
 mod identity;
 mod in_flight;
+mod memo_cache;
 mod memo_persistence;
 mod mutation;
 mod output_persistence;

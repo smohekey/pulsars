@@ -2289,12 +2289,14 @@ identity-inconsistent durable data is corruption. Cross-process reuse is availab
 required output and dependency representation is persistable. An evicted non-persistable scalar
 result must be produced again.
 
-Completed, unpinned in-memory memos are retained in a configurable weighted LRU. Active and pinned
-memos are not eviction candidates. Memo weight is derived from the memo's own structure, including
-its dependency and output records, rather than from the separately owned artifact content to which
-those records refer. The compiler builder may override the in-memory budget, while durable memo
-storage remains independent of it. The initial numeric default is an implementation and
-benchmarking choice rather than a semantic constant.
+Completed in-memory memos are retained in a configurable weighted LRU. Active operations own
+cloned memo values independently, so removing the cache's indexed reference never invalidates
+in-progress validation or a returned result. Their allocations may consequently outlive eviction;
+the budget bounds idle cache ownership rather than all live work. Memo weight is derived from the
+memo's own structure, including its dependency and output records, rather than from the separately
+owned artifact content to which those records refer. The compiler builder may override the
+in-memory budget, while durable memo storage remains independent of it. The initial numeric default
+is an implementation and benchmarking choice rather than a semantic constant.
 
 A parent resolution records each returned artifact entity together with the `ContentId` it
 observed, not the child resolution memo object. The stable entity record knows its producer. If the
@@ -4401,6 +4403,66 @@ Review gate:
 - hold no synchronization guard across an await point; and
 - defer bounded memo/content retention, cache instrumentation, richer unknown-input
   reconstruction, parallel scheduling policy, and SCC scheduling.
+
+#### Stage 7.32: compiler-wide bounded completed-memo retention
+
+Replace each derived layer's unbounded completed-memo map with one registered partition of a
+compiler-wide weighted LRU. The public configuration is
+`CompilerBuilder::memo_budget(bytes: usize)`, defaults to 64 MiB, and is frozen by `build`. The
+budget affects only in-memory completed memos; durable memo candidates and artifact records remain
+independent.
+
+The cache key is `(LayerId, InvocationId)`. `LayerId` is process-local and identifies one concrete
+derived-state layer rather than one durable `RevisionId`: separately hydrated objects for the same
+semantic revision have not necessarily admitted the same entity bindings and therefore cannot
+silently share an erased in-memory result. Successor revisions register a fresh layer while
+retaining the predecessor's existing layer as their immediate candidate. Dropping the final
+`DerivedState` owner purges that layer's remaining indexed entries.
+
+One global budget prevents the current layer, its predecessor candidate, and caller-pinned older
+revision layers from each multiplying a nominal per-revision allowance. The cache updates its
+least-to-most-recent chain in constant time without a runtime or external cache dependency. Exact
+current-layer hits and equivalent existing commits become most recent. Candidate lookup is a
+non-touching peek: failed validation cannot keep stale predecessor entries hot. Successful
+promotion inserts a distinct current-layer entry as most recent and leaves predecessor recency
+unchanged.
+
+Memo weight is an estimated retained byte count computed before the typed output is erased. A
+defaulted hidden `OutputValue::retained_heap_size` reports only indirect storage; framework-owned
+strings, bytes, options, tuples, `Many`, and `Set` compose that estimate recursively. The memo then
+adds its fixed representation, dependency array, artifact-observation array, resolved output's
+inline size, and shared-allocation overhead with saturating arithmetic. Artifact contents are
+excluded because they have separate authoritative or reloadable ownership. Shared allocations may
+be charged conservatively to more than one memo rather than requiring allocation-level accounting.
+
+Before admission, the cache evicts least-recent entries until the incoming weight fits, avoiding
+total-weight overflow. A memo larger than the complete budget is returned to its active caller but
+not admitted and does not disturb existing entries. A zero budget similarly retains no idle
+completed memo while leaving in-flight coalescing and durable reuse operational. Active clones
+survive entry or layer eviction through ordinary `Arc` ownership, so real memory may temporarily
+exceed the idle-cache budget while work is live.
+
+Cache synchronization is runtime-neutral, recovers internal mutex poisoning, and never crosses an
+await point. Local resolution still acquires content, entity-binding, and memo locks in its fixed
+order; memo conflict validation, artifact installation, and admission settle inside the same
+synchronous commit boundary.
+
+Review gate:
+
+- expose one builder-only compiler-wide estimated-byte budget with a 64 MiB default;
+- make zero disable only idle completed-memo retention;
+- compute recursive type-driven output weight before erasure and after durable decoding;
+- exclude separately owned artifact contents from memo weight;
+- share one weighted allowance across every live process-local revision layer;
+- refresh exact hits and equivalent commits but not predecessor candidate probes;
+- insert promoted current entries without heating their predecessor;
+- reject oversized entries without evicting useful retained entries;
+- purge one layer when its final derived-state owner drops;
+- preserve active cloned results through eviction;
+- keep local content, entity-binding, and memo admission atomic;
+- retain in-flight coalescing and all existing cutoff and persistence behavior; and
+- defer artifact-content reclamation, invocation-recipe reclamation, reloadable-content interning,
+  public cache instrumentation, and durable compaction.
 
 Stage 7 review gate:
 

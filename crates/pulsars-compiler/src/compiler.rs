@@ -9,7 +9,8 @@ use std::sync::{Arc, OnceLock, RwLock, Weak};
 use thiserror::Error;
 
 use crate::{
-	execution::{ContentStore, ErasedResolver, ErasedValue, TypedResolver},
+	execution::{ContentStore, ErasedResolver, ErasedValue, ResolutionMemoCache, TypedResolver},
+	memo_cache::{MemoCache, DEFAULT_MEMO_BUDGET},
 	revision::{
 		decode_revision_record, ErasedServiceState, ErasedServiceStateCodec, Revision, RevisionManifest,
 	},
@@ -205,6 +206,15 @@ impl CompilerBuilder {
 		self
 	}
 
+	/// Sets the compiler-wide estimated-byte budget for completed in-memory memos.
+	///
+	/// The default is 64 MiB. Zero retains no completed idle memos, without
+	/// disabling concurrent in-flight sharing or durable candidate reuse.
+	pub fn memo_budget(&mut self, bytes: usize) -> &mut Self {
+		self.state_mut().memo_budget = bytes;
+		self
+	}
+
 	/// Registers one ordinary async function as the resolver for its inferred shape.
 	pub fn resolver<I, O, R>(&mut self, resolver: R) -> ResolverRegistration<'_, I, O>
 	where
@@ -236,6 +246,7 @@ impl CompilerBuilder {
 	fn prepare(&mut self) -> Result<PreparedCompiler, BuildError> {
 		let state = self.state.take().ok_or(BuildError::AlreadyBuilt)?;
 		state.validate()?;
+		let memo_cache = Arc::new(MemoCache::new(state.memo_budget));
 
 		let resolvers = state
 			.resolvers
@@ -259,6 +270,7 @@ impl CompilerBuilder {
 			writer: WriterGate::default(),
 			resolvers,
 			contents: ContentStore::default(),
+			memo_cache,
 			storage: state.storage,
 		});
 		let weak = WeakCompiler {
@@ -289,9 +301,10 @@ impl CompilerBuilder {
 			inner.service_state_codecs.set(service_state_codecs).is_ok(),
 			"service state codec registry is initialized exactly once",
 		);
+		let initial = Revision::initial(service_states, inner.memo_cache.clone());
 		Ok(PreparedCompiler {
 			compiler: Compiler { inner },
-			initial: Revision::initial(service_states),
+			initial,
 		})
 	}
 
@@ -527,7 +540,7 @@ impl Compiler {
 			states.insert(service.service, state);
 		}
 
-		let hydrated = Revision::hydrate(manifest, states);
+		let hydrated = Revision::hydrate(manifest, states, self.inner.memo_cache.clone());
 		assert_eq!(
 			hydrated.id(),
 			revision,
@@ -645,6 +658,7 @@ pub(crate) struct CompilerInner {
 	pub(crate) resolvers: HashMap<QueryId, ResolverEntry>,
 	pub(crate) contents: ContentStore,
 	pub(crate) storage: Arc<dyn ErasedStorage>,
+	pub(crate) memo_cache: Arc<ResolutionMemoCache>,
 }
 
 pub(crate) struct ResolverEntry {
@@ -656,6 +670,7 @@ struct BuilderState {
 	services: Vec<Box<dyn ErasedServiceFactory>>,
 	resolvers: Vec<ResolverDefinition>,
 	storage: Arc<dyn ErasedStorage>,
+	memo_budget: usize,
 }
 
 impl Default for BuilderState {
@@ -664,6 +679,7 @@ impl Default for BuilderState {
 			services: Vec::new(),
 			resolvers: Vec::new(),
 			storage: erase_storage(MemoryStorage::default()),
+			memo_budget: DEFAULT_MEMO_BUDGET,
 		}
 	}
 }
@@ -768,6 +784,7 @@ mod tests {
 	use super::{
 		BuildError, Compiler, HistoryCompatibilityError, HistoryError, ResolverImplementation,
 	};
+	use crate::memo_cache::DEFAULT_MEMO_BUDGET;
 	use crate::{
 		Artifact, ArtifactOutput, ContentId, EncodedRecord, Entity, EntityId, ImplementationId, Input,
 		InputValue, InvocationId, Many, MemoryStorage, MemoryStorageError, Output, OutputMaterializer,
@@ -1086,6 +1103,17 @@ mod tests {
 		assert_eq!(compiler.resolver_count(), 1);
 		let revision = compiler.current_revision();
 		assert_eq!(revision.id(), RevisionId::of_manifest(revision.manifest()));
+	}
+
+	#[test]
+	fn builder_configures_one_compiler_wide_memo_budget() {
+		let default = block_on(Compiler::builder().build()).expect("default compiler should build");
+		assert_eq!(default.inner.memo_cache.budget(), DEFAULT_MEMO_BUDGET);
+
+		let mut builder = Compiler::builder();
+		builder.memo_budget(17);
+		let configured = block_on(builder.build()).expect("configured compiler should build");
+		assert_eq!(configured.inner.memo_cache.budget(), 17);
 	}
 
 	#[test]

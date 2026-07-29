@@ -278,6 +278,15 @@ pub trait OutputValue: ValueIdentity + Clone + Send + Sync + 'static {
 	/// Representation returned after engine materialization.
 	type Resolved: ValueIdentity + Clone + Send + Sync + 'static;
 
+	/// Estimates heap storage retained indirectly by one resolved value.
+	///
+	/// The engine adds the resolved value's inline size separately. Custom
+	/// output shapes may retain the default when they own no indirect storage.
+	#[doc(hidden)]
+	fn retained_heap_size(_: &Self::Resolved) -> usize {
+		0
+	}
+
 	/// Recursively materializes this raw output into its resolved representation.
 	#[doc(hidden)]
 	fn materialize(
@@ -365,6 +374,20 @@ impl<T: OutputValue> OutputValue for Many<T> {
 
 	const SHAPE_ID: ShapeId = ShapeId::composite("many", &[T::SHAPE_ID]);
 	type Resolved = Many<T::Resolved>;
+
+	fn retained_heap_size(value: &Self::Resolved) -> usize {
+		shared_allocation_size(
+			value
+				.len()
+				.saturating_mul(std::mem::size_of::<T::Resolved>())
+				.saturating_add(
+					value
+						.iter()
+						.map(T::retained_heap_size)
+						.fold(0, usize::saturating_add),
+				),
+		)
+	}
 
 	fn materialize(
 		self,
@@ -472,6 +495,20 @@ impl<T: OutputValue> OutputValue for Set<T> {
 	const SHAPE_ID: ShapeId = ShapeId::composite("set", &[T::SHAPE_ID]);
 	type Resolved = Set<T::Resolved>;
 
+	fn retained_heap_size(value: &Self::Resolved) -> usize {
+		shared_allocation_size(
+			value
+				.len()
+				.saturating_mul(std::mem::size_of::<T::Resolved>())
+				.saturating_add(
+					value
+						.iter()
+						.map(T::retained_heap_size)
+						.fold(0, usize::saturating_add),
+				),
+		)
+	}
+
 	fn materialize(
 		self,
 		materializer: &mut OutputMaterializer<'_>,
@@ -507,6 +544,10 @@ impl<T: OutputValue> OutputValue for Option<T> {
 
 	const SHAPE_ID: ShapeId = ShapeId::composite("option", &[T::SHAPE_ID]);
 	type Resolved = Option<T::Resolved>;
+
+	fn retained_heap_size(value: &Self::Resolved) -> usize {
+		value.as_ref().map_or(0, T::retained_heap_size)
+	}
 
 	fn materialize(
 		self,
@@ -665,6 +706,10 @@ impl OutputValue for String {
 	const SHAPE_ID: ShapeId = ShapeId::named("pulsars/compiler/shape/string/v1");
 	type Resolved = Self;
 
+	fn retained_heap_size(value: &Self::Resolved) -> usize {
+		value.capacity()
+	}
+
 	fn materialize(self, _: &mut OutputMaterializer<'_>) -> Result<Self::Resolved, ResolveError> {
 		Ok(self)
 	}
@@ -701,6 +746,10 @@ impl OutputValue for Arc<str> {
 	const SHAPE_ID: ShapeId = ShapeId::named("pulsars/compiler/shape/string/v1");
 	type Resolved = Self;
 
+	fn retained_heap_size(value: &Self::Resolved) -> usize {
+		shared_allocation_size(value.len())
+	}
+
 	fn materialize(self, _: &mut OutputMaterializer<'_>) -> Result<Self::Resolved, ResolveError> {
 		Ok(self)
 	}
@@ -736,6 +785,10 @@ impl OutputValue for Arc<[u8]> {
 
 	const SHAPE_ID: ShapeId = ShapeId::named("pulsars/compiler/shape/bytes/v1");
 	type Resolved = Self;
+
+	fn retained_heap_size(value: &Self::Resolved) -> usize {
+		shared_allocation_size(value.len())
+	}
 
 	fn materialize(self, _: &mut OutputMaterializer<'_>) -> Result<Self::Resolved, ResolveError> {
 		Ok(self)
@@ -784,6 +837,10 @@ macro_rules! tuple_value {
 			);
 			type Resolved = ($($type::Resolved,)+);
 
+			fn retained_heap_size(value: &Self::Resolved) -> usize {
+				0_usize$(.saturating_add($type::retained_heap_size(&value.$index)))+
+			}
+
 			fn materialize(
 				self,
 				materializer: &mut OutputMaterializer<'_>,
@@ -805,13 +862,17 @@ tuple_value!("6"; A 0, B 1, C 2, D 3, E 4, F 5);
 tuple_value!("7"; A 0, B 1, C 2, D 3, E 4, F 5, G 6);
 tuple_value!("8"; A 0, B 1, C 2, D 3, E 4, F 5, G 6, H 7);
 
+fn shared_allocation_size(payload: usize) -> usize {
+	payload.saturating_add(2_usize.saturating_mul(std::mem::size_of::<usize>()))
+}
+
 #[cfg(test)]
 mod tests {
 	use std::sync::Arc;
 
 	use super::{
-		artifact_codec, Artifact, Durable, Many, PersistableArtifact, PersistableValue, Set, Transient,
-		ValueDecodeError, ValueIdentity,
+		artifact_codec, shared_allocation_size, Artifact, Durable, Many, OutputValue,
+		PersistableArtifact, PersistableValue, Set, Transient, ValueDecodeError, ValueIdentity,
 	};
 	use crate::{CodecId, ContentId, SchemaId, ValueId};
 
@@ -911,6 +972,30 @@ mod tests {
 		assert_eq!(
 			<String as PersistableValue>::CODEC_ID,
 			<Arc<str> as PersistableValue>::CODEC_ID,
+		);
+	}
+
+	#[test]
+	fn retained_heap_size_composes_framework_owned_output_shapes() {
+		let mut first = String::with_capacity(32);
+		first.push_str("first");
+		let first_capacity = first.capacity();
+		let mut second = String::with_capacity(48);
+		second.push_str("second");
+		let second_capacity = second.capacity();
+		let values = Many::new(vec![first, second]);
+		let expected =
+			shared_allocation_size(2 * std::mem::size_of::<String>() + first_capacity + second_capacity);
+		assert_eq!(
+			<Many<String> as OutputValue>::retained_heap_size(&values),
+			expected,
+		);
+
+		let text: Arc<str> = Arc::from("hello");
+		let bytes: Arc<[u8]> = Arc::from([1, 2, 3]);
+		assert_eq!(
+			<(Arc<str>, Arc<[u8]>) as OutputValue>::retained_heap_size(&(text.clone(), bytes.clone(),)),
+			shared_allocation_size(text.len()) + shared_allocation_size(bytes.len()),
 		);
 	}
 
