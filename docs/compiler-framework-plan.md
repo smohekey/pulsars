@@ -4302,6 +4302,63 @@ Review gate:
 - isolate record conflicts and all derived-cache adapter failures from resolution success; and
 - defer durable candidate loading, validation, hydration, and reuse.
 
+#### Stage 7.30: best-effort durable candidate reuse
+
+Connect the read half of the derived cache after current-revision and immediate-predecessor local
+memo lookup. The engine attempts storage only when the registered resolver has both a durable
+implementation identity and a completely durable output codec. Ephemeral implementations and
+transient output shapes retain their zero-I/O path.
+
+The selector lookup uses the exact `(InvocationId, ImplementationId)`. Candidate admission then
+requires all of the following:
+
+1. the opaque payload passes the strict canonical memo decoder;
+2. its invocation, query, implementation, and resolved-input identities match the request;
+3. its output codec matches the typed resolver's complete output codec;
+4. the typed erased resolver decodes the complete output and reconstructs the same semantic
+   `ValueId` recorded by the memo;
+5. every service, nested invocation, and entity dependency still matches the pinned revision;
+6. every produced artifact binding has exactly one concrete typed hydrator in the decoded output;
+7. every referenced immutable artifact record is present, canonical, decodable by that type's
+   artifact codec, and reconstructs the declared `ContentId`; and
+8. every forwarded artifact handle not owned by this memo already has a producer and binding in
+   the pinned revision.
+
+Nested invocation validation uses the same recursive resolution path as predecessor validation. A
+process which has not yet registered that invocation's concrete input recipe rejects the parent
+candidate and runs its resolver; that resolver can reconstruct the dynamic graph and independently
+reuse child candidates as their typed invocations become known. The durable format does not try to
+invert an `InvocationId` or persist arbitrary resolver inputs.
+
+Artifact loads are deduplicated by complete `RecordKey` and attempted in canonical key order.
+Multiple produced entities with equal content therefore share one hydrated erased allocation.
+Only after output decoding, dependency validation, artifact matching, and every artifact hydration
+succeed does the engine submit one staged resolution to the existing atomic local commit. The
+candidate path installs no content, producer, entity binding, or memo before that operation.
+
+Selector absence, adapter read failure, malformed bytes, selector or output identity mismatch,
+codec mismatch, stale dependency, missing invocation recipe, artifact hole, invalid artifact, and
+local candidate-admission conflict all reject only that cache attempt. The resolver then executes
+normally; a successful rerun may repair immutable holes and replace the memo selector through
+Stage 7.29's write path. No cache rejection becomes a `ResolveError` or language diagnostic.
+
+Review gate:
+
+- attempt durable reads only for a durable implementation and complete output shape;
+- validate selector identities before dependency or artifact work;
+- decode outputs through the registered resolver's concrete typed boundary;
+- require the decoded semantic output identity to match the memo;
+- validate dependencies against the pinned revision through the existing recursive pull path;
+- match every produced binding to exactly one typed artifact handle;
+- require forwarded handles to resolve through already admitted bindings;
+- load and decode each distinct artifact record once in canonical key order;
+- atomically install the complete hydrated result with the existing local commit;
+- leave no partial local state after any candidate rejection;
+- treat every derived-cache absence, incompatibility, corruption, staleness, or adapter failure as
+  a miss followed by ordinary resolution; and
+- defer in-flight coalescing, bounded memo/content retention, cache instrumentation, and richer
+  reconstruction of unknown nested invocation recipes.
+
 Stage 7 review gate:
 
 - accept its reachability, publication, corruption, and concurrent-update semantics independently

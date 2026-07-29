@@ -1,8 +1,3 @@
-#![allow(
-	dead_code,
-	reason = "record decoding is retained for later durable cache hydration"
-)]
-
 use crate::value::ArtifactCodec;
 use crate::{
 	Artifact, ContentId, EncodedRecord, PersistableValue, RecordKey, Service, StorageCorruption,
@@ -45,6 +40,10 @@ pub(crate) fn decode_artifact_record<T: Artifact>(
 	Ok(value)
 }
 
+#[allow(
+	dead_code,
+	reason = "the typed service-state encoder remains codec substrate for erased revision storage"
+)]
 pub(crate) fn encode_service_state_record<S: Service>(state: &S::State) -> EncodedRecord {
 	EncodedRecord::new(service_state_key::<S>(state.value_id()), state.encode())
 }

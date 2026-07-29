@@ -1,12 +1,14 @@
+use std::any::{type_name, Any, TypeId};
 use std::error::Error;
 use std::sync::Arc;
 
 use thiserror::Error;
 
+use crate::records::decode_artifact_record;
 use crate::value::artifact_codec;
 use crate::{
-	Artifact, CodecId, Entity, EntityId, Many, OutputValue, PersistableValue, Set, Transient,
-	ValueId, ValueIdentity,
+	Artifact, CodecId, ContentId, Entity, EntityId, Many, OutputValue, PersistableValue, RecordKey,
+	SchemaId, Set, StorageError, Transient, ValueId, ValueIdentity,
 };
 
 type BoxError = Box<dyn Error + Send + Sync + 'static>;
@@ -30,6 +32,61 @@ pub struct OutputCodec<O: OutputValue> {
 	id: CodecId,
 	encode: fn(&O::Resolved, &mut Encoder),
 	decode: for<'a> fn(&mut Decoder<'a>) -> Result<O::Resolved, OutputDecodeError>,
+	artifacts: fn(&O::Resolved, &mut Vec<ArtifactHydrator>),
+}
+
+pub(crate) struct HydratedArtifact {
+	pub(crate) value: Arc<dyn Any + Send + Sync + 'static>,
+	pub(crate) type_id: TypeId,
+	pub(crate) type_name: &'static str,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct ArtifactHydrator {
+	pub(crate) schema: SchemaId,
+	pub(crate) entity: EntityId,
+	pub(crate) type_id: TypeId,
+	pub(crate) type_name: &'static str,
+	codec: CodecId,
+	decode: fn(ContentId, &[u8]) -> Result<HydratedArtifact, StorageError>,
+}
+
+impl ArtifactHydrator {
+	fn new<T: Artifact>(entity: Entity<T>) -> Self {
+		let codec = artifact_codec::<T>().expect("a durable artifact output retains its codec");
+		Self {
+			schema: T::SCHEMA_ID,
+			entity: entity.id(),
+			type_id: TypeId::of::<T>(),
+			type_name: type_name::<T>(),
+			codec: codec.id(),
+			decode: |content, bytes| {
+				let codec = artifact_codec::<T>().expect("a durable artifact output retains its codec");
+				let value = decode_artifact_record(&codec, content, bytes)?;
+				Ok(HydratedArtifact {
+					value: Arc::new(value),
+					type_id: TypeId::of::<T>(),
+					type_name: type_name::<T>(),
+				})
+			},
+		}
+	}
+
+	pub(crate) fn key(self, content: ContentId) -> RecordKey {
+		RecordKey::Artifact {
+			schema: self.schema,
+			codec: self.codec,
+			content,
+		}
+	}
+
+	pub(crate) fn hydrate(
+		self,
+		content: ContentId,
+		bytes: &[u8],
+	) -> Result<HydratedArtifact, StorageError> {
+		(self.decode)(content, bytes)
+	}
 }
 
 mod sealed {
@@ -87,6 +144,7 @@ where
 					source: Box::new(source),
 				})
 			},
+			artifacts: |_, _| {},
 		})
 	}
 }
@@ -104,6 +162,9 @@ where
 				let mut bytes = [0; 32];
 				bytes.copy_from_slice(decoder.read_exact(32)?);
 				Ok(Entity::new(EntityId::new(bytes)))
+			},
+			artifacts: |entity, artifacts| {
+				artifacts.push(ArtifactHydrator::new::<O>(*entity));
 			},
 		})
 	}
@@ -128,6 +189,11 @@ where
 				0 => Ok(None),
 				1 => (output_codec::<T>().expect("durable child codec").decode)(decoder).map(Some),
 				tag => Err(OutputDecodeError::InvalidOptionTag(tag)),
+			},
+			artifacts: |value, artifacts| {
+				if let Some(value) = value {
+					(output_codec::<T>().expect("durable child codec").artifacts)(value, artifacts);
+				}
 			},
 		})
 	}
@@ -156,6 +222,11 @@ where
 					)?);
 				}
 				Ok(Many::new(values))
+			},
+			artifacts: |values, artifacts| {
+				for value in values.iter() {
+					(output_codec::<T>().expect("durable child codec").artifacts)(value, artifacts);
+				}
 			},
 		})
 	}
@@ -196,6 +267,11 @@ where
 				}
 				Ok(Set::new(values))
 			},
+			artifacts: |values, artifacts| {
+				for value in values.iter() {
+					(output_codec::<T>().expect("durable child codec").artifacts)(value, artifacts);
+				}
+			},
 		})
 	}
 }
@@ -219,6 +295,14 @@ macro_rules! tuple_output_codec {
 						Ok(($(
 							(output_codec::<$type>().expect("durable child codec").decode)(decoder)?,
 						)+))
+					},
+					artifacts: |value, artifacts| {
+						$(
+							(output_codec::<$type>().expect("durable child codec").artifacts)(
+								&value.$index,
+								artifacts,
+							);
+						)+
 					},
 				})
 			}
@@ -249,10 +333,6 @@ pub(crate) fn encode_output<O: OutputValue>(value: &O::Resolved) -> Option<(Code
 	Some((codec.id, encoder.bytes.into()))
 }
 
-#[allow(
-	dead_code,
-	reason = "consumed by durable memos when compiler storage integration lands"
-)]
 pub(crate) fn decode_output<O: OutputValue>(
 	codec_id: CodecId,
 	bytes: &[u8],
@@ -271,6 +351,15 @@ pub(crate) fn decode_output<O: OutputValue>(
 		});
 	}
 	Ok(Some(value))
+}
+
+pub(crate) fn artifact_hydrators<O: OutputValue>(
+	value: &O::Resolved,
+) -> Option<Vec<ArtifactHydrator>> {
+	let codec = output_codec::<O>()?;
+	let mut artifacts = Vec::new();
+	(codec.artifacts)(value, &mut artifacts);
+	Some(artifacts)
 }
 
 #[derive(Default)]
@@ -330,10 +419,6 @@ impl<'a> Decoder<'a> {
 }
 
 /// Structural or leaf-codec failure while decoding one durable output.
-#[allow(
-	dead_code,
-	reason = "consumed by durable memos when compiler storage integration lands"
-)]
 #[derive(Debug, Error)]
 pub(crate) enum OutputDecodeError {
 	/// The payload ended before the selected output shape was complete.

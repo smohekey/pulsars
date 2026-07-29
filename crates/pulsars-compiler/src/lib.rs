@@ -21,8 +21,12 @@
 //! resolvers with completely persistable output shapes write canonical
 //! artifact records and memo candidates after atomic local commit; this
 //! derived-cache path is best effort and cannot fail successful resolution.
-//! Durable memo loading and reuse, artifact hydration, and non-memory adapters
-//! follow in later slices.
+//! Eligible pulls load and strictly validate those candidates, recursively
+//! decode their typed output, hydrate distinct artifact records once, and
+//! atomically admit the complete result. Any cache absence, incompatibility,
+//! corruption, stale dependency, or adapter failure reruns the resolver.
+//! In-flight coalescing, bounded eviction, and non-memory adapters follow in
+//! later slices.
 
 mod compiler;
 mod execution;

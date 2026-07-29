@@ -418,10 +418,6 @@ impl Error for StorageError {
 
 type StorageFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, StorageError>> + Send + 'a>>;
 
-#[allow(
-	dead_code,
-	reason = "durable candidate loading is retained for later reuse integration"
-)]
 pub(crate) trait ErasedStorage: Send + Sync {
 	fn load_record(&self, key: RecordKey) -> StorageFuture<'_, Option<Arc<[u8]>>>;
 

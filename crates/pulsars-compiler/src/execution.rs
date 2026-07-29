@@ -1,6 +1,6 @@
 use std::any::{type_name, Any, TypeId};
 use std::cell::RefCell;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::error::Error;
 use std::fmt;
 use std::future::{poll_fn, Future};
@@ -13,16 +13,20 @@ use std::task::{Context, Poll};
 
 use thiserror::Error;
 
-use crate::memo_persistence::{encode_memo, ArtifactBinding, DurableDependency, DurableMemo};
-use crate::output_persistence::{encode_output, output_codec_id};
+use crate::memo_persistence::{
+	decode_memo, encode_memo, ArtifactBinding, DurableDependency, DurableMemo,
+};
+use crate::output_persistence::{
+	artifact_hydrators, decode_output, encode_output, output_codec_id, ArtifactHydrator,
+};
 use crate::records::encode_artifact_record;
 use crate::revision::Revision;
 use crate::value::artifact_codec;
 use crate::{
 	Artifact, CodecId, Compiler, ContentId, DependencyGeneration, DependencyKey, EncodedRecord,
 	Entity, EntityId, ImplementationId, Input, InputValue, InvocationId, OutputValue, QueryId,
-	QueryShape, Resolver, ResolverImplementation, SchemaId, Service, ServiceAccessError, ServiceId,
-	StoreOutcome, ValueId, ValueIdentity,
+	QueryShape, RecordKey, Resolver, ResolverImplementation, SchemaId, Service, ServiceAccessError,
+	ServiceId, StoreOutcome, ValueId, ValueIdentity,
 };
 
 pub(crate) type ErasedValue = dyn Any + Send + Sync + 'static;
@@ -365,6 +369,12 @@ pub(crate) struct StagedResolution {
 	resolution: ResolvedInvocation,
 	artifacts: Vec<StagedArtifact>,
 	persistence: Option<StagedPersistence>,
+}
+
+pub(crate) struct DecodedOutput {
+	output: Arc<ErasedValue>,
+	output_id: ValueId,
+	artifacts: Vec<ArtifactHydrator>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -871,6 +881,10 @@ impl<'a> OutputMaterializer<'a> {
 }
 
 pub(crate) trait ErasedResolver: Send + Sync + 'static {
+	fn durable_output_codec(&self) -> Option<CodecId>;
+
+	fn decode_durable_output(&self, codec: CodecId, bytes: &[u8]) -> Option<DecodedOutput>;
+
 	fn resolve(
 		self: Arc<Self>,
 		frame: AmbientFrame,
@@ -899,6 +913,21 @@ where
 	Q: QueryShape,
 	R: Resolver<Q>,
 {
+	fn durable_output_codec(&self) -> Option<CodecId> {
+		output_codec_id::<Q::Output>()
+	}
+
+	fn decode_durable_output(&self, codec: CodecId, bytes: &[u8]) -> Option<DecodedOutput> {
+		let resolved = decode_output::<Q::Output>(codec, bytes).ok()??;
+		let output_id = resolved.value_id();
+		let artifacts = artifact_hydrators::<Q::Output>(&resolved)?;
+		Some(DecodedOutput {
+			output: Arc::new(resolved),
+			output_id,
+			artifacts,
+		})
+	}
+
 	fn resolve(
 		self: Arc<Self>,
 		frame: AmbientFrame,
@@ -1171,7 +1200,23 @@ fn validate_candidate(
 	memo: ResolutionMemo,
 ) -> BoxFuture<Result<Option<ResolvedInvocation>, ResolveError>> {
 	Box::pin(async move {
-		for dependency in memo.dependencies.iter().copied() {
+		if !dependencies_are_current(compiler, frame, revision.clone(), memo.dependencies.clone())
+			.await?
+		{
+			return Ok(None);
+		}
+		revision.execution.promote(invocation, memo).map(Some)
+	})
+}
+
+fn dependencies_are_current(
+	compiler: Compiler,
+	frame: AmbientFrame,
+	revision: Arc<Revision>,
+	dependencies: Arc<[ResolutionDependency]>,
+) -> BoxFuture<Result<bool, ResolveError>> {
+	Box::pin(async move {
+		for dependency in dependencies.iter().copied() {
 			match dependency {
 				ResolutionDependency::Service {
 					service,
@@ -1182,7 +1227,7 @@ fn validate_candidate(
 						.generation_for(service, key)
 						.ok_or_else(|| ResolveError::engine(EngineError::MissingServiceObservation(service)))?;
 					if current != generation {
-						return Ok(None);
+						return Ok(false);
 					}
 				}
 				ResolutionDependency::Invocation { invocation, output } => {
@@ -1196,10 +1241,10 @@ fn validate_candidate(
 					let resolution = match resolve_invocation(&compiler, &frame, invocation, recipe).await {
 						Ok(resolution) => resolution,
 						Err(error) if error.is::<EngineError>() => return Err(error),
-						Err(_) => return Ok(None),
+						Err(_) => return Ok(false),
 					};
 					if resolution.output_id != output {
-						return Ok(None);
+						return Ok(false);
 					}
 				}
 				ResolutionDependency::Entity(expected) => {
@@ -1221,20 +1266,194 @@ fn validate_candidate(
 					match resolve_invocation(&compiler, &frame, producer, recipe).await {
 						Ok(_) => {}
 						Err(error) if error.is::<EngineError>() => return Err(error),
-						Err(_) => return Ok(None),
+						Err(_) => return Ok(false),
 					}
 					let current = revision
 						.execution
 						.observation(expected.schema, expected.entity)?;
 					if current != expected {
-						return Ok(None);
+						return Ok(false);
 					}
 				}
 			}
 		}
-
-		revision.execution.promote(invocation, memo).map(Some)
+		Ok(true)
 	})
+}
+
+struct DurableCandidateRequest<'a> {
+	frame: &'a AmbientFrame,
+	revision: Arc<Revision>,
+	resolver: &'a Arc<dyn ErasedResolver>,
+	invocation: InvocationId,
+	recipe: &'a InvocationRecipe,
+	implementation: ResolverImplementation,
+	implementation_id: ImplementationId,
+	output_codec: CodecId,
+}
+
+async fn load_durable_candidate(
+	compiler: &Compiler,
+	request: DurableCandidateRequest<'_>,
+) -> Option<ResolvedInvocation> {
+	let bytes = compiler
+		.inner
+		.storage
+		.load_memo_candidate(request.invocation, request.implementation_id)
+		.await
+		.ok()??;
+	let memo = decode_memo(&bytes).ok()?;
+	if memo.invocation != request.invocation
+		|| memo.query != request.recipe.query
+		|| memo.implementation != request.implementation_id
+		|| memo.input != request.recipe.input_id
+		|| memo.output_codec != request.output_codec
+	{
+		return None;
+	}
+
+	let mut decoded = request
+		.resolver
+		.decode_durable_output(memo.output_codec, &memo.output)?;
+	if decoded.output_id != memo.output_identity {
+		return None;
+	}
+
+	let dependencies: Arc<[ResolutionDependency]> = memo
+		.dependencies
+		.iter()
+		.copied()
+		.map(|dependency| match dependency {
+			DurableDependency::Entity {
+				schema,
+				entity,
+				content,
+			} => ResolutionDependency::Entity(EntityObservation {
+				schema,
+				entity,
+				content,
+			}),
+			DurableDependency::Invocation { invocation, output } => {
+				ResolutionDependency::Invocation { invocation, output }
+			}
+			DurableDependency::Service {
+				service,
+				key,
+				generation,
+			} => ResolutionDependency::Service {
+				service,
+				key,
+				generation,
+			},
+		})
+		.collect();
+	if !dependencies_are_current(
+		compiler.clone(),
+		request.frame.clone(),
+		request.revision.clone(),
+		dependencies.clone(),
+	)
+	.await
+	.ok()?
+	{
+		return None;
+	}
+
+	let mut bindings = Vec::with_capacity(memo.artifacts.len());
+	let mut records = BTreeMap::<RecordKey, (ContentId, ArtifactHydrator)>::new();
+	for binding in memo.artifacts.iter().copied() {
+		let index = decoded.artifacts.iter().position(|artifact| {
+			artifact.schema == binding.schema && artifact.entity == binding.entity
+		})?;
+		let hydrator = decoded.artifacts.swap_remove(index);
+		if decoded
+			.artifacts
+			.iter()
+			.any(|artifact| artifact.schema == binding.schema && artifact.entity == binding.entity)
+		{
+			return None;
+		}
+		let key = hydrator.key(binding.content);
+		if let Some((_, existing)) = records.get(&key) {
+			if existing.type_id != hydrator.type_id {
+				return None;
+			}
+		} else {
+			records.insert(key, (binding.content, hydrator));
+		}
+		bindings.push((binding, key, hydrator));
+	}
+	for artifact in decoded.artifacts {
+		compiler
+			.inner
+			.contents
+			.producer(artifact.schema, artifact.entity)
+			.ok()??;
+		request
+			.revision
+			.execution
+			.observation(artifact.schema, artifact.entity)
+			.ok()?;
+	}
+
+	let mut hydrated = HashMap::with_capacity(records.len());
+	for (key, (content, hydrator)) in records {
+		let bytes = compiler.inner.storage.load_record(key).await.ok()??;
+		let artifact = hydrator.hydrate(content, &bytes).ok()?;
+		if artifact.type_id != hydrator.type_id {
+			return None;
+		}
+		hydrated.insert(key, artifact);
+	}
+
+	let mut staged = Vec::with_capacity(bindings.len());
+	for (binding, key, hydrator) in bindings {
+		let artifact = hydrated.get(&key)?;
+		if artifact.type_id != hydrator.type_id || artifact.type_name != hydrator.type_name {
+			return None;
+		}
+		staged.push(StagedArtifact {
+			schema: binding.schema,
+			entity: binding.entity,
+			producer: request.invocation,
+			content: binding.content,
+			record: None,
+			value: artifact.value.clone(),
+			type_id: artifact.type_id,
+			type_name: artifact.type_name,
+		});
+	}
+
+	let artifacts: Arc<[EntityObservation]> = memo
+		.artifacts
+		.iter()
+		.map(|artifact| EntityObservation {
+			schema: artifact.schema,
+			entity: artifact.entity,
+			content: artifact.content,
+		})
+		.collect();
+	let staged = StagedResolution {
+		resolution: ResolvedInvocation {
+			output: decoded.output,
+			output_id: decoded.output_id,
+			artifacts,
+		},
+		artifacts: staged,
+		persistence: None,
+	};
+	request
+		.revision
+		.execution
+		.commit_resolution(
+			&compiler.inner.contents,
+			request.invocation,
+			staged,
+			dependencies,
+			request.recipe.query,
+			request.implementation,
+		)
+		.ok()
 }
 
 async fn resolve_invocation(
@@ -1270,6 +1489,25 @@ async fn resolve_invocation(
 			memo,
 		)
 		.await?
+	{
+		return Ok(resolution);
+	}
+	if let (Some(implementation_id), Some(output_codec)) =
+		(implementation_id, resolver.durable_output_codec())
+		&& let Some(resolution) = load_durable_candidate(
+			compiler,
+			DurableCandidateRequest {
+				frame: &child,
+				revision: revision.clone(),
+				resolver: &resolver,
+				invocation,
+				recipe: &recipe,
+				implementation,
+				implementation_id,
+				output_codec,
+			},
+		)
+		.await
 	{
 		return Ok(resolution);
 	}
@@ -1533,14 +1771,15 @@ mod tests {
 		OutputMaterializer, ResolutionDependency, ResolveError, ResolvedInvocation, StagedArtifact,
 		StagedResolution,
 	};
-	use crate::memo_persistence::decode_memo;
+	use crate::memo_persistence::{decode_memo, encode_memo, DurableDependency};
 	use crate::output_persistence::decode_output;
 	use crate::{
-		Artifact, ArtifactOutput, CodecId, Compiler, ContentId, Durable, EncodedRecord, Entity,
-		EntityId, ImplementationId, Input, InputValue, InvocationId, Many, MemoryStorage,
-		MemoryStorageError, Output, OutputValue, PersistableValue, PublishOutcome, Query, QueryShape,
-		RecordKey, ResolverImplementation, RevisionId, SchemaId, Set, ShapeId, Storage, StoreOutcome,
-		Transient, ValueDecodeError, ValueId, ValueIdentity,
+		Artifact, ArtifactOutput, CodecId, Compiler, ContentId, DependencyGeneration, Durable,
+		EncodedRecord, Entity, EntityId, ImplementationId, Input, InputValue, InvocationId, Many,
+		MemoryStorage, MemoryStorageError, ObservationEpoch, Output, OutputValue, PersistableValue,
+		PublishOutcome, Query, QueryShape, RecordKey, ResolverImplementation, RevisionId,
+		RevisionSequence, SchemaId, ServiceId, Set, ShapeId, Storage, StoreOutcome, Transient,
+		ValueDecodeError, ValueId, ValueIdentity,
 	};
 
 	fn block_on<F: Future>(future: F) -> F::Output {
@@ -1663,6 +1902,12 @@ mod tests {
 		Error(usize),
 	}
 
+	#[derive(Clone, Copy)]
+	enum ArtifactReadFailure {
+		Missing,
+		Error,
+	}
+
 	#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 	enum CacheWrite {
 		Artifact(RecordKey),
@@ -1673,8 +1918,12 @@ mod tests {
 	struct RecordingStorage {
 		inner: MemoryStorage,
 		writes: Arc<Mutex<Vec<CacheWrite>>>,
+		artifact_reads: Arc<Mutex<Vec<RecordKey>>>,
+		memo_reads: Arc<AtomicUsize>,
 		artifact_attempts: Arc<AtomicUsize>,
 		artifact_failure: Option<ArtifactWriteFailure>,
+		artifact_read_failure: Option<ArtifactReadFailure>,
+		fail_memo_read: bool,
 		fail_memo: bool,
 	}
 
@@ -1683,8 +1932,12 @@ mod tests {
 			Self {
 				inner: MemoryStorage::new(),
 				writes: Arc::new(Mutex::new(Vec::new())),
+				artifact_reads: Arc::new(Mutex::new(Vec::new())),
+				memo_reads: Arc::new(AtomicUsize::new(0)),
 				artifact_attempts: Arc::new(AtomicUsize::new(0)),
 				artifact_failure: None,
+				artifact_read_failure: None,
+				fail_memo_read: false,
 				fail_memo: false,
 			}
 		}
@@ -1710,12 +1963,34 @@ mod tests {
 				.expect("recording storage writes should remain readable")
 				.clone()
 		}
+
+		fn artifact_reads(&self) -> Vec<RecordKey> {
+			self
+				.artifact_reads
+				.lock()
+				.expect("recording storage reads should remain readable")
+				.clone()
+		}
 	}
 
 	impl Storage for RecordingStorage {
 		type Error = MemoryStorageError;
 
 		async fn load_record(&self, key: RecordKey) -> Result<Option<Arc<[u8]>>, Self::Error> {
+			if matches!(key, RecordKey::Artifact { .. }) {
+				self
+					.artifact_reads
+					.lock()
+					.map_err(|_| MemoryStorageError::Poisoned("test cache reads"))?
+					.push(key);
+				match self.artifact_read_failure {
+					Some(ArtifactReadFailure::Missing) => return Ok(None),
+					Some(ArtifactReadFailure::Error) => {
+						return Err(MemoryStorageError::Poisoned("test artifact read"));
+					}
+					None => {}
+				}
+			}
 			self.inner.load_record(key).await
 		}
 
@@ -1745,6 +2020,10 @@ mod tests {
 			invocation: InvocationId,
 			implementation: ImplementationId,
 		) -> Result<Option<Arc<[u8]>>, Self::Error> {
+			self.memo_reads.fetch_add(1, Ordering::SeqCst);
+			if self.fail_memo_read {
+				return Err(MemoryStorageError::Poisoned("test memo read"));
+			}
 			self
 				.inner
 				.load_memo_candidate(invocation, implementation)
@@ -1963,6 +2242,17 @@ mod tests {
 		block_on(builder.build()).expect("cached compiler should build")
 	}
 
+	fn counted_cached_compiler(storage: RecordingStorage, runs: Arc<AtomicUsize>) -> Compiler {
+		let resolver = move |input: Input<u8>| {
+			runs.fetch_add(1, Ordering::SeqCst);
+			cached_artifacts(input)
+		};
+		let mut builder = Compiler::builder();
+		builder.storage(storage);
+		builder.resolver(resolver).version(CACHED_VERSION);
+		block_on(builder.build()).expect("counted cached compiler should build")
+	}
+
 	fn cached_selector(input: u8) -> (InvocationId, ImplementationId) {
 		let query = Query::<u8, Many<CachedArtifact>>::QUERY_ID;
 		(
@@ -2022,12 +2312,41 @@ mod tests {
 	}
 
 	#[test]
+	fn durable_candidate_rehydrates_without_rerunning_the_resolver() {
+		let storage = RecordingStorage::new();
+		let runs = Arc::new(AtomicUsize::new(0));
+		let first = counted_cached_compiler(storage.clone(), runs.clone());
+		let expected = block_on(first.invoke::<Query<u8, Many<CachedArtifact>>>(7))
+			.expect("first compiler should populate the durable cache");
+		assert_eq!(runs.load(Ordering::SeqCst), 1);
+		let writes = storage.writes().len();
+
+		let reopened = counted_cached_compiler(storage.clone(), runs.clone());
+		let reused = block_on(reopened.invoke::<Query<u8, Many<CachedArtifact>>>(7))
+			.expect("reopened compiler should reuse the durable candidate");
+		assert_eq!(reused, expected);
+		assert_eq!(runs.load(Ordering::SeqCst), 1);
+		assert_eq!(storage.writes().len(), writes);
+		assert_eq!(storage.memo_reads.load(Ordering::SeqCst), 2);
+
+		let reads = storage.artifact_reads();
+		assert_eq!(reads.len(), 2);
+		assert!(
+			reads.windows(2).all(|pair| pair[0] < pair[1]),
+			"duplicate artifact contents should hydrate once in canonical key order",
+		);
+		assert_cached_output_loads(&reopened, &reused);
+	}
+
+	#[test]
 	fn persistence_ineligible_resolvers_perform_no_cache_work() {
 		let ephemeral_storage = RecordingStorage::new();
 		let ephemeral = cached_compiler(ephemeral_storage.clone(), false);
 		block_on(ephemeral.invoke::<Query<u8, Many<CachedArtifact>>>(3))
 			.expect("ephemeral durable output should still resolve");
 		assert!(ephemeral_storage.writes().is_empty());
+		assert_eq!(ephemeral_storage.memo_reads.load(Ordering::SeqCst), 0);
+		assert!(ephemeral_storage.artifact_reads().is_empty());
 
 		let transient_storage = RecordingStorage::new();
 		let mut builder = Compiler::builder();
@@ -2037,6 +2356,8 @@ mod tests {
 		block_on(transient.invoke::<Query<u32, Source>>(3))
 			.expect("durable resolver with transient output should resolve");
 		assert!(transient_storage.writes().is_empty());
+		assert_eq!(transient_storage.memo_reads.load(Ordering::SeqCst), 0);
+		assert!(transient_storage.artifact_reads().is_empty());
 	}
 
 	fn assert_cached_output_loads(compiler: &Compiler, output: &Many<Entity<CachedArtifact>>) {
@@ -2049,6 +2370,107 @@ mod tests {
 		}))
 		.expect("locally committed artifacts should remain loadable");
 		assert_eq!(loaded, vec![8, 7, 8]);
+	}
+
+	fn populated_counted_cache() -> (RecordingStorage, Arc<AtomicUsize>) {
+		let storage = RecordingStorage::new();
+		let runs = Arc::new(AtomicUsize::new(0));
+		let compiler = counted_cached_compiler(storage.clone(), runs.clone());
+		block_on(compiler.invoke::<Query<u8, Many<CachedArtifact>>>(7))
+			.expect("first compiler should populate the durable cache");
+		assert_eq!(runs.load(Ordering::SeqCst), 1);
+		(storage, runs)
+	}
+
+	#[test]
+	fn invalid_stale_and_incomplete_candidates_rerun_and_repair() {
+		let (malformed_storage, malformed_runs) = populated_counted_cache();
+		let (invocation, implementation) = cached_selector(7);
+		block_on(malformed_storage.inner.store_memo_candidate(
+			invocation,
+			implementation,
+			Arc::from(&b"not a memo"[..]),
+		))
+		.expect("test should replace the derived selector");
+		let malformed = counted_cached_compiler(malformed_storage.clone(), malformed_runs.clone());
+		let malformed_output = block_on(malformed.invoke::<Query<u8, Many<CachedArtifact>>>(7))
+			.expect("malformed candidate should fall back to resolution");
+		assert_eq!(malformed_runs.load(Ordering::SeqCst), 2);
+		assert_cached_output_loads(&malformed, &malformed_output);
+		let repaired = block_on(
+			malformed_storage
+				.inner
+				.load_memo_candidate(invocation, implementation),
+		)
+		.expect("repaired memo should remain readable")
+		.expect("successful rerun should replace the malformed candidate");
+		decode_memo(&repaired).expect("successful rerun should store a canonical memo");
+
+		let (stale_storage, stale_runs) = populated_counted_cache();
+		let stale_bytes = block_on(
+			stale_storage
+				.inner
+				.load_memo_candidate(invocation, implementation),
+		)
+		.expect("memo should remain readable")
+		.expect("first resolution should store a candidate");
+		let mut stale = decode_memo(&stale_bytes).expect("stored memo should decode");
+		stale.dependencies = Arc::from([DurableDependency::Service {
+			service: ServiceId::new([91; 32]),
+			key: ValueId::new([92; 32]),
+			generation: DependencyGeneration::new(
+				ObservationEpoch::new([93; 32]),
+				RevisionSequence::new(1),
+			),
+		}]);
+		let stale_bytes = encode_memo(&stale).expect("stale test memo should remain canonical");
+		block_on(
+			stale_storage
+				.inner
+				.store_memo_candidate(invocation, implementation, stale_bytes),
+		)
+		.expect("test should replace the derived selector");
+		let stale_compiler = counted_cached_compiler(stale_storage.clone(), stale_runs.clone());
+		let stale_output = block_on(stale_compiler.invoke::<Query<u8, Many<CachedArtifact>>>(7))
+			.expect("stale dependency should fall back to resolution");
+		assert_eq!(stale_runs.load(Ordering::SeqCst), 2);
+		assert_cached_output_loads(&stale_compiler, &stale_output);
+
+		let (hole_storage, hole_runs) = populated_counted_cache();
+		let hole_view = RecordingStorage {
+			artifact_read_failure: Some(ArtifactReadFailure::Missing),
+			..hole_storage.clone()
+		};
+		let hole_compiler = counted_cached_compiler(hole_view, hole_runs.clone());
+		let hole_output = block_on(hole_compiler.invoke::<Query<u8, Many<CachedArtifact>>>(7))
+			.expect("artifact hole should fall back to resolution");
+		assert_eq!(hole_runs.load(Ordering::SeqCst), 2);
+		assert_cached_output_loads(&hole_compiler, &hole_output);
+	}
+
+	#[test]
+	fn derived_cache_read_errors_do_not_gate_resolution() {
+		let (memo_storage, memo_runs) = populated_counted_cache();
+		let memo_error_view = RecordingStorage {
+			fail_memo_read: true,
+			..memo_storage.clone()
+		};
+		let memo_compiler = counted_cached_compiler(memo_error_view, memo_runs.clone());
+		let memo_output = block_on(memo_compiler.invoke::<Query<u8, Many<CachedArtifact>>>(7))
+			.expect("memo adapter error should fall back to resolution");
+		assert_eq!(memo_runs.load(Ordering::SeqCst), 2);
+		assert_cached_output_loads(&memo_compiler, &memo_output);
+
+		let (artifact_storage, artifact_runs) = populated_counted_cache();
+		let artifact_error_view = RecordingStorage {
+			artifact_read_failure: Some(ArtifactReadFailure::Error),
+			..artifact_storage.clone()
+		};
+		let artifact_compiler = counted_cached_compiler(artifact_error_view, artifact_runs.clone());
+		let artifact_output = block_on(artifact_compiler.invoke::<Query<u8, Many<CachedArtifact>>>(7))
+			.expect("artifact adapter error should fall back to resolution");
+		assert_eq!(artifact_runs.load(Ordering::SeqCst), 2);
+		assert_cached_output_loads(&artifact_compiler, &artifact_output);
 	}
 
 	#[test]

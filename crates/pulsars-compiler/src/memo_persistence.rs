@@ -1,8 +1,3 @@
-#![allow(
-	dead_code,
-	reason = "memo decoding is retained for the later durable candidate-loading checkpoint"
-)]
-
 use std::cmp::Ordering;
 use std::sync::Arc;
 

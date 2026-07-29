@@ -103,7 +103,6 @@ impl<T: Artifact> ArtifactCodec<T> {
 		(self.encode)(value)
 	}
 
-	#[allow(dead_code, reason = "consumed by later durable cache hydration")]
 	pub(crate) fn decode(&self, bytes: &[u8]) -> Result<T, ArtifactDecodeError> {
 		(self.decode)(bytes)
 	}
