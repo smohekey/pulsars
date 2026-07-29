@@ -6,7 +6,8 @@ use thiserror::Error;
 
 use crate::revision::{ErasedServiceState, Revision, RevisionBuildError, RevisionDelta};
 use crate::{
-	Compiler, DependencyKey, MutableService, Observations, Service, ServiceId, ValueIdentity,
+	Compiler, DependencyKey, HistoryError, MutableService, Observations, RevisionId, Service,
+	ServiceId, ValueIdentity,
 };
 
 /// Failure returned by [`Compiler::mutate`].
@@ -45,6 +46,46 @@ pub enum PublishError {
 		existing: &'static str,
 		/// Incompatible staged state type.
 		incoming: &'static str,
+	},
+
+	/// Durable history access, validation, or compatibility failed.
+	#[error("compiler history synchronization failed: {source}")]
+	History {
+		/// Storage or compatibility failure.
+		#[from]
+		#[source]
+		source: HistoryError,
+	},
+
+	/// Another writer published a revision after this mutation selected its base.
+	#[error(
+		"compiler revision publication conflicted: expected {expected}, \
+		 candidate {candidate}, actual {actual}"
+	)]
+	Conflict {
+		/// Revision against which the mutation callback staged its changes.
+		expected: RevisionId,
+		/// Complete candidate revision which was not published.
+		candidate: RevisionId,
+		/// Winning revision loaded and installed after the conflict.
+		actual: RevisionId,
+	},
+
+	/// A publication conflict occurred and its winning revision could not be installed.
+	#[error(
+		"compiler revision publication conflicted and revision {actual} could not be loaded: \
+		 {source}"
+	)]
+	ConflictRefresh {
+		/// Revision against which the mutation callback staged its changes.
+		expected: RevisionId,
+		/// Complete candidate revision which was not published.
+		candidate: RevisionId,
+		/// Winning revision reported by storage.
+		actual: RevisionId,
+		/// Failure while loading or accepting the winning revision.
+		#[source]
+		source: HistoryError,
 	},
 }
 

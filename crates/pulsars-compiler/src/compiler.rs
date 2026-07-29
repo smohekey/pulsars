@@ -45,7 +45,7 @@ impl ResolverImplementation {
 	}
 }
 
-/// Error returned while freezing a [`CompilerBuilder`].
+/// Error returned while constructing a compiler from a [`CompilerBuilder`].
 #[derive(Debug, Error)]
 pub enum BuildError {
 	/// This single-use builder has already attempted a build.
@@ -91,15 +91,20 @@ pub enum BuildError {
 		source: BoxError,
 	},
 
-	/// A backend operation or durable-record validation failed.
-	#[error("compiler storage initialization failed: {source}")]
-	Storage {
-		/// Contextual storage error preserving its concrete cause.
+	/// The attached history could not create or open a compatible revision.
+	#[error("compiler history initialization failed: {source}")]
+	History {
+		/// Storage or compatibility failure.
 		#[from]
 		#[source]
-		source: StorageError,
+		source: HistoryError,
 	},
+}
 
+/// A stored compiler history is incompatible with the current definition.
+#[derive(Clone, Copy, Debug, Error, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum HistoryCompatibilityError {
 	/// Stored history contains a service absent from this compiler definition.
 	#[error("stored compiler service {service_id} is not registered")]
 	StoredServiceNotRegistered {
@@ -129,6 +134,19 @@ pub enum BuildError {
 		/// Codec supported by the registered service.
 		registered: CodecId,
 	},
+}
+
+/// Failure while creating, loading, validating, or accepting compiler history.
+#[derive(Clone, Debug, Error)]
+#[non_exhaustive]
+pub enum HistoryError {
+	/// Backend access or durable-record validation failed.
+	#[error(transparent)]
+	Storage(#[from] StorageError),
+
+	/// Stored history is valid but incompatible with this compiler definition.
+	#[error(transparent)]
+	Compatibility(#[from] HistoryCompatibilityError),
 }
 
 /// Mutable, single-use definition of one compiler instance.
@@ -273,9 +291,15 @@ struct PreparedCompiler {
 
 impl PreparedCompiler {
 	async fn finish(self) -> Result<Compiler, BuildError> {
-		let current = self.compiler.inner.storage.current_revision().await?;
+		let current = self
+			.compiler
+			.inner
+			.storage
+			.current_revision()
+			.await
+			.map_err(HistoryError::from)?;
 		let revision = match current {
-			Some(revision) => self.load_revision(revision).await?,
+			Some(revision) => self.compiler.load_revision(revision).await?,
 			None => self.create_initial_revision().await?,
 		};
 		assert!(
@@ -294,8 +318,20 @@ impl PreparedCompiler {
 	async fn create_initial_revision(&self) -> Result<Arc<Revision>, BuildError> {
 		for record in self.initial.records() {
 			let key = record.key();
-			if self.compiler.inner.storage.store_record(record).await? == StoreOutcome::Conflict {
-				return Err(StorageError::corruption(StorageCorruption::ConflictingRecord { key }).into());
+			let outcome = self
+				.compiler
+				.inner
+				.storage
+				.store_record(record)
+				.await
+				.map_err(HistoryError::from)?;
+			if outcome == StoreOutcome::Conflict {
+				return Err(
+					HistoryError::from(StorageError::corruption(
+						StorageCorruption::ConflictingRecord { key },
+					))
+					.into(),
+				);
 			}
 		}
 
@@ -304,100 +340,21 @@ impl PreparedCompiler {
 			.inner
 			.storage
 			.compare_exchange_revision(None, self.initial.id())
-			.await?
+			.await
+			.map_err(HistoryError::from)?
 		{
 			PublishOutcome::Published => Ok(self.initial.clone()),
 			PublishOutcome::Conflict {
 				actual: Some(revision),
-			} => self.load_revision(revision).await,
+			} => Ok(self.compiler.load_revision(revision).await?),
 			PublishOutcome::Conflict { actual: None } => Err(
-				StorageError::protocol(
+				HistoryError::from(StorageError::protocol(
 					"storage rejected initial revision publication while reporting the expected \
 				 empty publication slot",
-				)
+				))
 				.into(),
 			),
 		}
-	}
-
-	async fn load_revision(&self, revision: RevisionId) -> Result<Arc<Revision>, BuildError> {
-		let key = RecordKey::Revision(revision);
-		let bytes = self.load_required_record(key).await?;
-		let manifest = decode_revision_record(revision, &bytes)?;
-		self.validate_manifest(&manifest)?;
-
-		let codecs = self
-			.compiler
-			.inner
-			.service_state_codecs
-			.get()
-			.expect("prepared compiler has a sealed state codec registry");
-		let mut states = HashMap::new();
-		for service in manifest.services() {
-			let key = RecordKey::ServiceState {
-				service: service.service,
-				codec: service.state_codec,
-				value: service.state_value,
-			};
-			let bytes = self.load_required_record(key).await?;
-			let state = codecs
-				.get(&service.service)
-				.expect("compatible manifest service has a registered codec")
-				.decode(service.state_value, &bytes)?;
-			states.insert(service.service, state);
-		}
-
-		let hydrated = Revision::hydrate(manifest, states);
-		assert_eq!(
-			hydrated.id(),
-			revision,
-			"validated canonical manifest reconstructs its addressed revision",
-		);
-		Ok(hydrated)
-	}
-
-	async fn load_required_record(&self, key: RecordKey) -> Result<Arc<[u8]>, BuildError> {
-		self
-			.compiler
-			.inner
-			.storage
-			.load_record(key)
-			.await?
-			.ok_or_else(|| StorageError::corruption(StorageCorruption::MissingRecord { key }).into())
-	}
-
-	fn validate_manifest(&self, manifest: &RevisionManifest) -> Result<(), BuildError> {
-		let codecs = self
-			.compiler
-			.inner
-			.service_state_codecs
-			.get()
-			.expect("prepared compiler has a sealed state codec registry");
-		let mut stored = BTreeSet::new();
-		for service in manifest.services() {
-			stored.insert(service.service);
-			let Some(codec) = codecs.get(&service.service) else {
-				return Err(BuildError::StoredServiceNotRegistered {
-					service_id: service.service,
-				});
-			};
-			if service.state_codec != codec.codec_id() {
-				return Err(BuildError::ServiceStateCodecMismatch {
-					service_id: service.service,
-					stored: service.state_codec,
-					registered: codec.codec_id(),
-				});
-			}
-		}
-		for codec in codecs.values() {
-			if !stored.contains(&codec.service_id()) {
-				return Err(BuildError::RegisteredServiceNotStored {
-					service_id: codec.service_id(),
-					service: codec.service_name(),
-				});
-			}
-		}
-		Ok(())
 	}
 }
 
@@ -483,6 +440,89 @@ impl Compiler {
 	#[must_use]
 	pub fn revision_id(&self) -> RevisionId {
 		self.current_revision().id()
+	}
+
+	pub(crate) async fn load_revision(
+		&self,
+		revision: RevisionId,
+	) -> Result<Arc<Revision>, HistoryError> {
+		let key = RecordKey::Revision(revision);
+		let bytes = self.load_required_record(key).await?;
+		let manifest = decode_revision_record(revision, &bytes)?;
+		self.validate_manifest(&manifest)?;
+
+		let codecs = self
+			.inner
+			.service_state_codecs
+			.get()
+			.expect("prepared compiler has a sealed state codec registry");
+		let mut states = HashMap::new();
+		for service in manifest.services() {
+			let key = RecordKey::ServiceState {
+				service: service.service,
+				codec: service.state_codec,
+				value: service.state_value,
+			};
+			let bytes = self.load_required_record(key).await?;
+			let state = codecs
+				.get(&service.service)
+				.expect("compatible manifest service has a registered codec")
+				.decode(service.state_value, &bytes)?;
+			states.insert(service.service, state);
+		}
+
+		let hydrated = Revision::hydrate(manifest, states);
+		assert_eq!(
+			hydrated.id(),
+			revision,
+			"validated canonical manifest reconstructs its addressed revision",
+		);
+		Ok(hydrated)
+	}
+
+	async fn load_required_record(&self, key: RecordKey) -> Result<Arc<[u8]>, HistoryError> {
+		self
+			.inner
+			.storage
+			.load_record(key)
+			.await?
+			.ok_or_else(|| StorageError::corruption(StorageCorruption::MissingRecord { key }).into())
+	}
+
+	fn validate_manifest(
+		&self,
+		manifest: &RevisionManifest,
+	) -> Result<(), HistoryCompatibilityError> {
+		let codecs = self
+			.inner
+			.service_state_codecs
+			.get()
+			.expect("prepared compiler has a sealed state codec registry");
+		let mut stored = BTreeSet::new();
+		for service in manifest.services() {
+			stored.insert(service.service);
+			let Some(codec) = codecs.get(&service.service) else {
+				return Err(HistoryCompatibilityError::StoredServiceNotRegistered {
+					service_id: service.service,
+				});
+			};
+			if service.state_codec != codec.codec_id() {
+				return Err(HistoryCompatibilityError::ServiceStateCodecMismatch {
+					service_id: service.service,
+					stored: service.state_codec,
+					registered: codec.codec_id(),
+				});
+			}
+		}
+		for codec in codecs.values() {
+			if !stored.contains(&codec.service_id()) {
+				return Err(HistoryCompatibilityError::RegisteredServiceNotStored {
+					service_id: codec.service_id(),
+					service: codec.service_name(),
+				});
+			}
+		}
+		Ok(())
 	}
 
 	pub(crate) fn current_revision(&self) -> Arc<Revision> {
@@ -659,7 +699,9 @@ mod tests {
 	use std::sync::Arc;
 	use std::task::{Context, Poll, Waker};
 
-	use super::{BuildError, Compiler, ResolverImplementation};
+	use super::{
+		BuildError, Compiler, HistoryCompatibilityError, HistoryError, ResolverImplementation,
+	};
 	use crate::{
 		Artifact, ArtifactOutput, ContentId, EncodedRecord, Entity, EntityId, ImplementationId, Input,
 		InputValue, InvocationId, Many, MemoryStorage, MemoryStorageError, Output, OutputMaterializer,
@@ -1071,8 +1113,12 @@ mod tests {
 		missing_registration.storage(stored_service.clone());
 		assert!(matches!(
 			block_on(missing_registration.build()),
-			Err(BuildError::StoredServiceNotRegistered {
-				service_id: StatefulService::SERVICE_ID,
+			Err(BuildError::History {
+				source: HistoryError::Compatibility(
+					HistoryCompatibilityError::StoredServiceNotRegistered {
+						service_id: StatefulService::SERVICE_ID,
+					},
+				),
 			}),
 		));
 
@@ -1087,9 +1133,13 @@ mod tests {
 			.service::<StatefulService>(Some(String::from("new")));
 		assert!(matches!(
 			block_on(missing_stored_service.build()),
-			Err(BuildError::RegisteredServiceNotStored {
-				service_id: StatefulService::SERVICE_ID,
-				..
+			Err(BuildError::History {
+				source: HistoryError::Compatibility(
+					HistoryCompatibilityError::RegisteredServiceNotStored {
+						service_id: StatefulService::SERVICE_ID,
+						..
+					},
+				),
 			}),
 		));
 
@@ -1115,10 +1165,14 @@ mod tests {
 			.service::<IncompatibleStatefulService>(None);
 		assert!(matches!(
 			block_on(incompatible.build()),
-			Err(BuildError::ServiceStateCodecMismatch {
-				service_id: StatefulService::SERVICE_ID,
-				stored,
-				registered,
+			Err(BuildError::History {
+				source: HistoryError::Compatibility(
+					HistoryCompatibilityError::ServiceStateCodecMismatch {
+						service_id: StatefulService::SERVICE_ID,
+						stored,
+						registered,
+					},
+				),
 			}) if stored == <String as PersistableValue>::CODEC_ID
 				&& registered == <u64 as PersistableValue>::CODEC_ID,
 		));
@@ -1137,7 +1191,10 @@ mod tests {
 			Ok(_) => panic!("missing manifest should fail"),
 			Err(error) => error,
 		};
-		let BuildError::Storage { source } = error else {
+		let BuildError::History {
+			source: HistoryError::Storage(source),
+		} = error
+		else {
 			panic!("unexpected build error");
 		};
 		assert!(matches!(
@@ -1156,7 +1213,10 @@ mod tests {
 			Ok(_) => panic!("conflicting manifest should fail"),
 			Err(error) => error,
 		};
-		let BuildError::Storage { source } = error else {
+		let BuildError::History {
+			source: HistoryError::Storage(source),
+		} = error
+		else {
 			panic!("unexpected build error");
 		};
 		assert!(matches!(

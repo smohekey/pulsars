@@ -3987,6 +3987,75 @@ Review gate:
 - add no public API or asynchronous runtime dependency; and
 - preserve serialized base selection and all existing mutation behavior.
 
+#### Stage 7.24: shared history loading and error boundary
+
+Move canonical revision loading, service compatibility validation, typed state hydration, and
+required-record handling from the construction-only adapter onto one private compiler operation.
+Build, mutation preflight, conflict refresh, and explicit read-side refresh then use exactly the
+same validation path.
+
+Expose the reusable failure distinction:
+
+```rust
+enum HistoryCompatibilityError {
+    StoredServiceNotRegistered { service_id: ServiceId },
+    RegisteredServiceNotStored {
+        service_id: ServiceId,
+        service: &'static str,
+    },
+    ServiceStateCodecMismatch {
+        service_id: ServiceId,
+        stored: CodecId,
+        registered: CodecId,
+    },
+}
+
+enum HistoryError {
+    Storage(StorageError),
+    Compatibility(HistoryCompatibilityError),
+}
+```
+
+`BuildError::History` replaces construction-only copies of the compatibility cases. Publication
+uses the same `HistoryError` for preflight and ordinary history operations. Its agreed conflict
+surface records all three relevant identities:
+
+```rust
+enum PublishError {
+    History { source: HistoryError },
+    Conflict {
+        expected: RevisionId,
+        candidate: RevisionId,
+        actual: RevisionId,
+    },
+    ConflictRefresh {
+        expected: RevisionId,
+        candidate: RevisionId,
+        actual: RevisionId,
+        source: HistoryError,
+    },
+    // Existing local revision-construction failures.
+}
+```
+
+`Conflict` means `actual` was completely loaded and installed before returning the error.
+`ConflictRefresh` means loading, validating, or accepting `actual` failed, so the prior local
+revision remains installed. Neither outcome returns the callback value, publishes the candidate,
+replays the callback, or automatically selects a fresh history.
+
+This checkpoint consolidates the loader and error vocabulary but does not yet perform mutation
+preflight, durable candidate storage, compare-and-swap publication, or conflict refresh.
+
+Review gate:
+
+- expose storage failure separately from valid-but-incompatible history;
+- preserve structured storage errors and exact compatibility details through error sources;
+- use one loader for construction and later synchronization paths;
+- keep canonical manifest, required-record, and typed state validation unchanged;
+- retain exact expected, candidate, and actual identities in publication conflicts;
+- distinguish a successfully installed winner from a failed conflict refresh; and
+- change no mutation publication behavior in this checkpoint.
+
 Stage 7 review gate:
 
 - accept its reachability, publication, corruption, and concurrent-update semantics independently

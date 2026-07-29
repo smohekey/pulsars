@@ -32,8 +32,8 @@ mod writer_gate;
 
 pub use self::{
 	compiler::{
-		BuildError, Compiler, CompilerBuilder, ResolverImplementation, ResolverRegistration,
-		WeakCompiler,
+		BuildError, Compiler, CompilerBuilder, HistoryCompatibilityError, HistoryError,
+		ResolverImplementation, ResolverRegistration, WeakCompiler,
 	},
 	execution::{invoke, load, observe, EngineError, OutputMaterializer, ResolveError},
 	identity::{
