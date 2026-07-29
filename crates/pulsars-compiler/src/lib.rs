@@ -13,8 +13,10 @@
 //! support storage-aware compiler construction: a build creates or reopens one
 //! scoped history and hydrates registered service state before becoming
 //! available. Mutations use a runtime-neutral asynchronous writer gate while
-//! preserving synchronous callbacks and serialized base selection. Durable
-//! mutation publication, memo reuse, artifact loading, and non-memory adapters
+//! preserving synchronous callbacks and serialized base selection. Successful
+//! mutations persist and compare-and-swap publish complete revisions, with
+//! mandatory preflight synchronization and conflict refresh. Durable memo
+//! reuse, artifact loading, explicit read-side refresh, and non-memory adapters
 //! follow in later slices.
 
 mod compiler;

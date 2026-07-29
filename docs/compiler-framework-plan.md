@@ -4056,6 +4056,56 @@ Review gate:
 - distinguish a successfully installed winner from a failed conflict refresh; and
 - change no mutation publication behavior in this checkpoint.
 
+#### Stage 7.25: durable mutation publication
+
+Hold the asynchronous writer permit across the complete mutation transaction:
+
+1. read the attachment's current published revision;
+2. when it differs from the local revision, completely load, validate, and install it;
+3. invoke the synchronous callback once against that selected base;
+4. construct the immutable successor revision;
+5. store every service-state record and its canonical manifest;
+6. compare-and-swap publish the candidate from the exact base identity; and
+7. install the candidate locally only after publication succeeds.
+
+A required publication slot unexpectedly returning `None`, an immutable record conflict, adapter
+failure, incompatible preflight revision, or malformed durable record becomes
+`PublishError::History`. Preflight failure leaves the existing local revision installed and does
+not invoke the callback. A callback or local successor-construction failure writes and publishes
+nothing.
+
+`PublishOutcome::Conflict { actual: Some(actual) }` discards the callback's successful value and
+candidate. The compiler loads `actual` through the shared history loader while still holding the
+writer permit. Successful loading installs the winner and returns `PublishError::Conflict` with
+the expected, candidate, and actual identities. Failed loading returns
+`PublishError::ConflictRefresh` with the same identities and `HistoryError` source while retaining
+the prior local revision. `actual: None` after an expected published base violates the storage
+publication contract and is reported as a history protocol failure.
+
+All candidate records precede CAS publication. A failed write or losing CAS may therefore leave
+immutable, unreachable records in storage without making them current. Later compaction may remove
+them. The compiler never deletes such records during the transaction, merges a losing candidate,
+returns its callback value, or replays its `FnOnce` callback.
+
+The default `MemoryStorage` follows this durable path too. Reopening its shared history reconstructs
+the most recently published service state and revision identity; it no longer relies on a
+process-only mutation path.
+
+Review gate:
+
+- synchronize storage before selecting the callback base;
+- avoid invoking the callback when preflight fails;
+- keep the writer permit through preflight, callback, writes, CAS, and conflict refresh;
+- write all immutable records before publishing their manifest identity;
+- leave the local base installed on write or CAS transport failure;
+- install the candidate only after successful exact CAS;
+- install a completely validated conflict winner before returning `Conflict`;
+- retain the prior local revision when conflict refresh fails;
+- preserve expected, candidate, and actual conflict identities;
+- never replay or merge the callback;
+- permit harmless unreachable records after failed publication; and
+- prove published mutations survive reopening the same history.
+
 Stage 7 review gate:
 
 - accept its reachability, publication, corruption, and concurrent-update semantics independently

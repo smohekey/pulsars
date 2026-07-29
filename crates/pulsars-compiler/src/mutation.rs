@@ -7,7 +7,7 @@ use thiserror::Error;
 use crate::revision::{ErasedServiceState, Revision, RevisionBuildError, RevisionDelta};
 use crate::{
 	Compiler, DependencyKey, HistoryError, MutableService, Observations, RevisionId, Service,
-	ServiceId, ValueIdentity,
+	ServiceId, StorageError, ValueIdentity,
 };
 
 /// Failure returned by [`Compiler::mutate`].
@@ -224,7 +224,28 @@ impl Compiler {
 		E: Error + Send + Sync + 'static,
 	{
 		let _writer = self.inner.writer.acquire().await;
-		let base = self.current_revision();
+		let local = self.current_revision();
+		let stored = self
+			.stored_revision_id()
+			.await
+			.map_err(|source| MutateError::Publish(source.into()))?;
+		let base = match stored {
+			Some(stored) if stored == local.id() => local,
+			Some(stored) => {
+				let revision = self
+					.load_revision(stored)
+					.await
+					.map_err(|source| MutateError::Publish(source.into()))?;
+				self.install_revision(revision.clone());
+				revision
+			}
+			None => {
+				let source = HistoryError::from(StorageError::protocol(
+					"compiler history lost its published revision before mutation preflight",
+				));
+				return Err(MutateError::Publish(source.into()));
+			}
+		};
 		let mut mutation = Mutation::new(self, base.clone());
 		let output = callback(&mut mutation).map_err(MutateError::Callback)?;
 		let Some(revision) = base
@@ -233,14 +254,47 @@ impl Compiler {
 		else {
 			return Ok(output);
 		};
-		*self
-			.inner
-			.current
-			.get()
-			.expect("a completed compiler has an initial revision")
-			.write()
-			.unwrap_or_else(std::sync::PoisonError::into_inner) = revision;
-		Ok(output)
+		self
+			.store_revision(&revision)
+			.await
+			.map_err(|source| MutateError::Publish(source.into()))?;
+		let expected = base.id();
+		let candidate = revision.id();
+		match self
+			.compare_exchange_revision(Some(expected), candidate)
+			.await
+			.map_err(|source| MutateError::Publish(source.into()))?
+		{
+			crate::PublishOutcome::Published => {
+				self.install_revision(revision);
+				Ok(output)
+			}
+			crate::PublishOutcome::Conflict {
+				actual: Some(actual),
+			} => match self.load_revision(actual).await {
+				Ok(winner) => {
+					self.install_revision(winner);
+					Err(MutateError::Publish(PublishError::Conflict {
+						expected,
+						candidate,
+						actual,
+					}))
+				}
+				Err(source) => Err(MutateError::Publish(PublishError::ConflictRefresh {
+					expected,
+					candidate,
+					actual,
+					source,
+				})),
+			},
+			crate::PublishOutcome::Conflict { actual: None } => {
+				let source = HistoryError::from(StorageError::protocol(format!(
+					"compiler history rejected publication from {expected} to {candidate} \
+					 while reporting an empty publication slot"
+				)));
+				Err(MutateError::Publish(source.into()))
+			}
+		}
 	}
 }
 
@@ -250,17 +304,18 @@ mod tests {
 	use std::fmt;
 	use std::future::Future;
 	use std::pin::pin;
-	use std::sync::atomic::{AtomicUsize, Ordering};
+	use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 	use std::sync::Arc;
 	use std::task::{Context, Poll, Waker};
 
-	use super::{MutateError, Mutation, ServiceUpdateError};
+	use super::{MutateError, Mutation, PublishError, ServiceUpdateError};
 	use crate::execution::{load, observe, OutputMaterializer, ResolutionDependency};
 	use crate::{
-		Artifact, Compiler, ContentId, DependencyKey, Entity, Input, InputValue, InvocationId,
+		Artifact, Compiler, ContentId, DependencyKey, EncodedRecord, Entity, HistoryError,
+		ImplementationId, Input, InputValue, InvocationId, MemoryStorage, MemoryStorageError,
 		MutableService, Observations, Output, OutputValue, PersistableValue, Query, QueryShape,
-		ResolveError, SchemaId, Service, ServiceAccessError, ServiceId, ShapeId, ValueId,
-		ValueIdentity, WeakCompiler,
+		RecordKey, ResolveError, RevisionId, SchemaId, Service, ServiceAccessError, ServiceId, ShapeId,
+		Storage, StorageCorruption, StoreOutcome, ValueId, ValueIdentity, WeakCompiler,
 	};
 
 	fn block_on<F: Future>(future: F) -> F::Output {
@@ -430,6 +485,69 @@ mod tests {
 		block_on(builder.build()).expect("compiler should build")
 	}
 
+	fn stored_compiler<S: Storage>(storage: S) -> Compiler {
+		let mut builder = Compiler::builder();
+		builder.storage(storage).service::<Editor>(None);
+		block_on(builder.build()).expect("stored compiler should build")
+	}
+
+	#[derive(Clone)]
+	struct LoadFailingStorage {
+		inner: MemoryStorage,
+		fail_loads: Arc<AtomicBool>,
+	}
+
+	impl Storage for LoadFailingStorage {
+		type Error = MemoryStorageError;
+
+		async fn load_record(&self, key: RecordKey) -> Result<Option<Arc<[u8]>>, Self::Error> {
+			if self.fail_loads.load(Ordering::SeqCst) {
+				Ok(None)
+			} else {
+				self.inner.load_record(key).await
+			}
+		}
+
+		async fn store_record(&self, record: EncodedRecord) -> Result<StoreOutcome, Self::Error> {
+			self.inner.store_record(record).await
+		}
+
+		async fn load_memo_candidate(
+			&self,
+			invocation: InvocationId,
+			implementation: ImplementationId,
+		) -> Result<Option<Arc<[u8]>>, Self::Error> {
+			self
+				.inner
+				.load_memo_candidate(invocation, implementation)
+				.await
+		}
+
+		async fn store_memo_candidate(
+			&self,
+			invocation: InvocationId,
+			implementation: ImplementationId,
+			memo: Arc<[u8]>,
+		) -> Result<(), Self::Error> {
+			self
+				.inner
+				.store_memo_candidate(invocation, implementation, memo)
+				.await
+		}
+
+		async fn current_revision(&self) -> Result<Option<RevisionId>, Self::Error> {
+			self.inner.current_revision().await
+		}
+
+		async fn compare_exchange_revision(
+			&self,
+			expected: Option<RevisionId>,
+			next: RevisionId,
+		) -> Result<crate::PublishOutcome, Self::Error> {
+			self.inner.compare_exchange_revision(expected, next).await
+		}
+	}
+
 	fn set_text(
 		mutation: &mut Mutation<'_>,
 		text: &'static str,
@@ -530,6 +648,193 @@ mod tests {
 
 		assert_eq!(output, 7);
 		assert_eq!(compiler.revision_id(), before);
+	}
+
+	#[test]
+	fn published_mutation_reopens_from_the_same_history() {
+		let storage = MemoryStorage::new();
+		let compiler = stored_compiler(storage.clone());
+		block_on(compiler.mutate(|mutation| {
+			set_text(mutation, "persisted").expect("service update should stage");
+			Ok::<_, Infallible>(())
+		}))
+		.expect("mutation should publish");
+		let published = compiler.revision_id();
+
+		let reopened = stored_compiler(storage);
+		assert_eq!(reopened.revision_id(), published);
+		assert_eq!(
+			reopened
+				.current_revision()
+				.state::<Editor>()
+				.expect("persisted editor state should hydrate")
+				.0
+				.as_ref(),
+			"persisted",
+		);
+	}
+
+	#[test]
+	fn mutation_preflight_adopts_external_revision_before_callback() {
+		let storage = MemoryStorage::new();
+		let first = stored_compiler(storage.clone());
+		let second = stored_compiler(storage.clone());
+
+		block_on(first.mutate(|mutation| {
+			set_text(mutation, "external").expect("external update should stage");
+			Ok::<_, Infallible>(())
+		}))
+		.expect("external update should publish");
+
+		block_on(second.mutate(|mutation| {
+			mutation
+				.update::<Editor, _, _, _>(|editor| {
+					editor.append("-local");
+					Ok::<_, Infallible>(())
+				})
+				.expect("local update should stage against refreshed state");
+			Ok::<_, Infallible>(())
+		}))
+		.expect("local update should publish after preflight");
+
+		assert_eq!(
+			second
+				.current_revision()
+				.state::<Editor>()
+				.expect("refreshed editor state should exist")
+				.0
+				.as_ref(),
+			"external-local",
+		);
+		assert_eq!(second.revision_id(), stored_compiler(storage).revision_id());
+	}
+
+	#[test]
+	fn publication_conflict_installs_the_winning_revision_without_replaying_callback() {
+		let storage = MemoryStorage::new();
+		let loser = stored_compiler(storage.clone());
+		let winner = stored_compiler(storage);
+		let expected = loser.revision_id();
+		let callback_runs = AtomicUsize::new(0);
+
+		let error = block_on(loser.mutate(|mutation| {
+			callback_runs.fetch_add(1, Ordering::SeqCst);
+			set_text(mutation, "loser").expect("losing update should stage");
+			block_on(winner.mutate(|mutation| {
+				set_text(mutation, "winner").expect("winning update should stage");
+				Ok::<_, Infallible>(())
+			}))
+			.expect("competing mutation should publish");
+			Ok::<_, Infallible>(())
+		}))
+		.expect_err("stale candidate should lose publication");
+
+		let MutateError::Publish(PublishError::Conflict {
+			expected: conflict_expected,
+			candidate,
+			actual,
+		}) = error
+		else {
+			panic!("unexpected mutation error");
+		};
+		assert_eq!(conflict_expected, expected);
+		assert_eq!(actual, winner.revision_id());
+		assert_ne!(candidate, expected);
+		assert_ne!(candidate, actual);
+		assert_eq!(loser.revision_id(), actual);
+		assert_eq!(callback_runs.load(Ordering::SeqCst), 1);
+		assert_eq!(
+			loser
+				.current_revision()
+				.state::<Editor>()
+				.expect("winning state should be installed")
+				.0
+				.as_ref(),
+			"winner",
+		);
+	}
+
+	#[test]
+	fn failed_conflict_refresh_retains_the_prior_local_revision() {
+		let storage = MemoryStorage::new();
+		let fail_loads = Arc::new(AtomicBool::new(false));
+		let loser = stored_compiler(LoadFailingStorage {
+			inner: storage.clone(),
+			fail_loads: fail_loads.clone(),
+		});
+		let winner = stored_compiler(storage);
+		let expected = loser.revision_id();
+
+		let error = block_on(loser.mutate(|mutation| {
+			set_text(mutation, "loser").expect("losing update should stage");
+			block_on(winner.mutate(|mutation| {
+				set_text(mutation, "winner").expect("winning update should stage");
+				Ok::<_, Infallible>(())
+			}))
+			.expect("competing mutation should publish");
+			fail_loads.store(true, Ordering::SeqCst);
+			Ok::<_, Infallible>(())
+		}))
+		.expect_err("winning revision should fail to refresh");
+
+		let MutateError::Publish(PublishError::ConflictRefresh {
+			expected: conflict_expected,
+			candidate,
+			actual,
+			source: HistoryError::Storage(source),
+		}) = error
+		else {
+			panic!("unexpected mutation error");
+		};
+		assert_eq!(conflict_expected, expected);
+		assert_eq!(actual, winner.revision_id());
+		assert_ne!(candidate, expected);
+		assert_eq!(loser.revision_id(), expected);
+		assert!(matches!(
+			source.downcast_ref::<StorageCorruption>(),
+			Some(StorageCorruption::MissingRecord {
+				key: RecordKey::Revision(missing),
+			}) if *missing == actual,
+		));
+	}
+
+	#[test]
+	fn failed_preflight_refresh_does_not_invoke_the_callback() {
+		let storage = MemoryStorage::new();
+		let fail_loads = Arc::new(AtomicBool::new(false));
+		let local = stored_compiler(LoadFailingStorage {
+			inner: storage.clone(),
+			fail_loads: fail_loads.clone(),
+		});
+		let external = stored_compiler(storage);
+		let expected = local.revision_id();
+		block_on(external.mutate(|mutation| {
+			set_text(mutation, "external").expect("external update should stage");
+			Ok::<_, Infallible>(())
+		}))
+		.expect("external update should publish");
+		fail_loads.store(true, Ordering::SeqCst);
+		let callback_runs = AtomicUsize::new(0);
+
+		let error = block_on(local.mutate(|_| {
+			callback_runs.fetch_add(1, Ordering::SeqCst);
+			Ok::<_, Infallible>(())
+		}))
+		.expect_err("preflight refresh should fail");
+
+		assert!(matches!(
+			error,
+			MutateError::Publish(PublishError::History {
+				source: HistoryError::Storage(ref source),
+			}) if matches!(
+				source.downcast_ref::<StorageCorruption>(),
+				Some(StorageCorruption::MissingRecord {
+					key: RecordKey::Revision(missing),
+				}) if *missing == external.revision_id(),
+			),
+		));
+		assert_eq!(callback_runs.load(Ordering::SeqCst), 0);
+		assert_eq!(local.revision_id(), expected);
 	}
 
 	#[test]

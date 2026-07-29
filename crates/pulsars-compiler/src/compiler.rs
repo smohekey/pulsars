@@ -291,13 +291,7 @@ struct PreparedCompiler {
 
 impl PreparedCompiler {
 	async fn finish(self) -> Result<Compiler, BuildError> {
-		let current = self
-			.compiler
-			.inner
-			.storage
-			.current_revision()
-			.await
-			.map_err(HistoryError::from)?;
+		let current = self.compiler.stored_revision_id().await?;
 		let revision = match current {
 			Some(revision) => self.compiler.load_revision(revision).await?,
 			None => self.create_initial_revision().await?,
@@ -316,32 +310,11 @@ impl PreparedCompiler {
 	}
 
 	async fn create_initial_revision(&self) -> Result<Arc<Revision>, BuildError> {
-		for record in self.initial.records() {
-			let key = record.key();
-			let outcome = self
-				.compiler
-				.inner
-				.storage
-				.store_record(record)
-				.await
-				.map_err(HistoryError::from)?;
-			if outcome == StoreOutcome::Conflict {
-				return Err(
-					HistoryError::from(StorageError::corruption(
-						StorageCorruption::ConflictingRecord { key },
-					))
-					.into(),
-				);
-			}
-		}
-
+		self.compiler.store_revision(&self.initial).await?;
 		match self
 			.compiler
-			.inner
-			.storage
 			.compare_exchange_revision(None, self.initial.id())
-			.await
-			.map_err(HistoryError::from)?
+			.await?
 		{
 			PublishOutcome::Published => Ok(self.initial.clone()),
 			PublishOutcome::Conflict {
@@ -442,6 +415,34 @@ impl Compiler {
 		self.current_revision().id()
 	}
 
+	pub(crate) async fn stored_revision_id(&self) -> Result<Option<RevisionId>, HistoryError> {
+		Ok(self.inner.storage.current_revision().await?)
+	}
+
+	pub(crate) async fn store_revision(&self, revision: &Revision) -> Result<(), HistoryError> {
+		for record in revision.records() {
+			let key = record.key();
+			if self.inner.storage.store_record(record).await? == StoreOutcome::Conflict {
+				return Err(StorageError::corruption(StorageCorruption::ConflictingRecord { key }).into());
+			}
+		}
+		Ok(())
+	}
+
+	pub(crate) async fn compare_exchange_revision(
+		&self,
+		expected: Option<RevisionId>,
+		next: RevisionId,
+	) -> Result<PublishOutcome, HistoryError> {
+		Ok(
+			self
+				.inner
+				.storage
+				.compare_exchange_revision(expected, next)
+				.await?,
+		)
+	}
+
 	pub(crate) async fn load_revision(
 		&self,
 		revision: RevisionId,
@@ -534,6 +535,16 @@ impl Compiler {
 			.read()
 			.unwrap_or_else(std::sync::PoisonError::into_inner)
 			.clone()
+	}
+
+	pub(crate) fn install_revision(&self, revision: Arc<Revision>) {
+		*self
+			.inner
+			.current
+			.get()
+			.expect("a completed compiler has an initial revision")
+			.write()
+			.unwrap_or_else(std::sync::PoisonError::into_inner) = revision;
 	}
 
 	#[cfg(test)]
