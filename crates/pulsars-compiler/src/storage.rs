@@ -289,7 +289,48 @@ impl Storage for MemoryStorage {
 	}
 }
 
-/// Cloneable contextual error produced after erasing a concrete storage adapter.
+/// Compiler-detected corruption in one durable semantic record.
+#[derive(Debug, Error)]
+#[non_exhaustive]
+pub enum StorageCorruption {
+	/// Stored bytes could not be decoded by the codec named in their key.
+	#[error("storage record {key:?} could not be decoded: {source}")]
+	Decode {
+		/// Semantic key whose bytes were decoded.
+		key: RecordKey,
+		/// Concrete codec failure.
+		#[source]
+		source: Box<dyn Error + Send + Sync + 'static>,
+	},
+	/// A decoded artifact did not reconstruct the content named by its key.
+	#[error(
+		"artifact record {key:?} reconstructed content {actual} instead of its declared content"
+	)]
+	ArtifactContentMismatch {
+		/// Semantic artifact key being validated.
+		key: RecordKey,
+		/// Content identity reconstructed from the stored bytes.
+		actual: ContentId,
+	},
+	/// A decoded service state did not reconstruct the value named by its key.
+	#[error(
+		"service-state record {key:?} reconstructed value {actual} instead of its declared value"
+	)]
+	ServiceStateValueMismatch {
+		/// Semantic service-state key being validated.
+		key: RecordKey,
+		/// Value identity reconstructed from the stored bytes.
+		actual: ValueId,
+	},
+	/// Stored bytes decode successfully but are not the codec's canonical encoding.
+	#[error("storage record {key:?} uses a non-canonical encoding")]
+	NonCanonicalEncoding {
+		/// Semantic key whose bytes were not canonical.
+		key: RecordKey,
+	},
+}
+
+/// Cloneable contextual error produced by storage access or record validation.
 #[derive(Clone)]
 pub struct StorageError(Arc<anyhow::Error>);
 
@@ -326,6 +367,10 @@ impl StorageError {
 		E: Error + Send + Sync + 'static,
 	{
 		Self(Arc::new(anyhow::Error::new(error).context(context)))
+	}
+
+	pub(crate) fn corruption(corruption: StorageCorruption) -> Self {
+		Self(Arc::new(anyhow::Error::new(corruption)))
 	}
 }
 

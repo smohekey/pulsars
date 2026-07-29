@@ -3395,7 +3395,10 @@ After successful I/O, the compiler validates canonical encoding and semantic ide
 referenced record which is absent, malformed, undecodable, or inconsistent with its declared key
 produces a structured, non-exhaustive `StorageCorruption` carried through `StorageError`. This
 distinguishes corrupt durable state from both an optional cache miss and the adapter's concrete
-transport failure while retaining one contextual error-chain interface.
+transport failure while retaining one contextual error-chain interface. Validation decodes the
+typed value, checks its reconstructed content or value identity against the requested key, and
+then re-encodes it byte-for-byte. The final comparison rejects alternative representations
+accepted by a permissive decoder instead of allowing two encodings to claim one immutable key.
 
 Review gate:
 
@@ -3749,6 +3752,37 @@ Review gate:
 - derive an artifact output codec from the identical payload codec identity;
 - keep the public `Artifact` authoring choice unchanged; and
 - retain all existing compiler and storage behavior.
+
+#### Stage 7.19: typed immutable-record validation
+
+Implement compiler-owned artifact and service-state record codecs independently of storage I/O:
+
+- encode durable artifacts as `RecordKey::Artifact` plus their typed codec bytes;
+- encode service states as `RecordKey::ServiceState` plus `PersistableValue` bytes;
+- decode bytes with the codec selected by the requested Rust type;
+- validate the reconstructed artifact `ContentId` or service-state `ValueId` against the key;
+- re-encode the reconstructed value and require exact canonical bytes; and
+- expose structured, non-exhaustive `StorageCorruption` through cloneable `StorageError`.
+
+The initial corruption variants distinguish codec failure, artifact-content mismatch,
+service-state-value mismatch, and non-canonical encoding. A decode failure retains the concrete
+codec error in the same error chain, so both the framework corruption category and the
+language-owned source remain downcastable. Later integration may extend the non-exhaustive enum
+for missing required records and immutable write conflicts.
+
+These helpers receive bytes which a caller has already loaded for an exact semantic key. They do
+not call `Storage`, interpret absence, install hydrated values, alter revisions, or change compiler
+construction. Optional absence remains a cache-policy decision at the calling layer.
+
+Review gate:
+
+- construct exact artifact and service-state semantic keys;
+- round-trip both typed record families;
+- retain and downcast a concrete codec failure;
+- reject decoded artifact content which differs from its key;
+- reject decoded service state whose value differs from its key;
+- reject non-canonical bytes even when the selected decoder accepts them; and
+- retain all existing storage-adapter and compiler behavior.
 
 Stage 7 review gate:
 
