@@ -88,11 +88,46 @@ pub trait PersistableArtifact: Artifact + PersistableValue {}
 
 impl<T> PersistableArtifact for T where T: Artifact + PersistableValue {}
 
-mod persistence {
-	use crate::CodecId;
+pub struct ArtifactCodec<T: Artifact> {
+	id: CodecId,
+	encode: fn(&T) -> Arc<[u8]>,
+	decode: fn(&[u8]) -> Result<T, ArtifactDecodeError>,
+}
 
+impl<T: Artifact> ArtifactCodec<T> {
+	pub(crate) const fn id(&self) -> CodecId {
+		self.id
+	}
+
+	#[allow(
+		dead_code,
+		reason = "consumed by artifact records when compiler storage integration lands"
+	)]
+	pub(crate) fn encode(&self, value: &T) -> Arc<[u8]> {
+		(self.encode)(value)
+	}
+
+	#[allow(
+		dead_code,
+		reason = "consumed by artifact records when compiler storage integration lands"
+	)]
+	pub(crate) fn decode(&self, bytes: &[u8]) -> Result<T, ArtifactDecodeError> {
+		(self.decode)(bytes)
+	}
+}
+
+#[derive(Debug, Error)]
+#[error("artifact {schema} using codec {codec} failed to decode: {source}")]
+pub(crate) struct ArtifactDecodeError {
+	schema: SchemaId,
+	codec: CodecId,
+	#[source]
+	source: Box<dyn std::error::Error + Send + Sync + 'static>,
+}
+
+mod persistence {
 	pub trait Sealed<T: super::Artifact> {
-		const CODEC_ID: Option<CodecId>;
+		fn codec() -> Option<super::ArtifactCodec<T>>;
 	}
 }
 
@@ -101,26 +136,39 @@ mod persistence {
 /// Artifact implementations select either [`Transient`] or [`Durable`].
 /// `Durable` is available only when the artifact also implements
 /// [`PersistableArtifact`].
-pub trait ArtifactPersistence<T: Artifact>: persistence::Sealed<T> + Send + Sync + 'static {
-	/// Codec selected by this policy, or `None` for transient artifacts.
-	#[doc(hidden)]
-	const CODEC_ID: Option<CodecId>;
-}
+pub trait ArtifactPersistence<T: Artifact>: persistence::Sealed<T> + Send + Sync + 'static {}
 
 impl<T, P> ArtifactPersistence<T> for P
 where
 	T: Artifact,
 	P: persistence::Sealed<T> + Send + Sync + 'static,
 {
-	const CODEC_ID: Option<CodecId> = <P as persistence::Sealed<T>>::CODEC_ID;
 }
 
 impl<T: Artifact> persistence::Sealed<T> for Transient {
-	const CODEC_ID: Option<CodecId> = None;
+	fn codec() -> Option<ArtifactCodec<T>> {
+		None
+	}
 }
 
 impl<T: PersistableArtifact> persistence::Sealed<T> for Durable {
-	const CODEC_ID: Option<CodecId> = Some(T::CODEC_ID);
+	fn codec() -> Option<ArtifactCodec<T>> {
+		Some(ArtifactCodec {
+			id: T::CODEC_ID,
+			encode: |value| value.encode().into(),
+			decode: |bytes| {
+				T::decode(bytes).map_err(|source| ArtifactDecodeError {
+					schema: T::SCHEMA_ID,
+					codec: T::CODEC_ID,
+					source: Box::new(source),
+				})
+			},
+		})
+	}
+}
+
+pub(crate) fn artifact_codec<T: Artifact>() -> Option<ArtifactCodec<T>> {
+	<T::Persistence as persistence::Sealed<T>>::codec()
 }
 
 /// Decode failure for framework-defined persistable scalar values.
@@ -770,7 +818,7 @@ mod tests {
 	use std::sync::Arc;
 
 	use super::{
-		Artifact, Durable, Many, PersistableArtifact, PersistableValue, Set, Transient,
+		artifact_codec, Artifact, Durable, Many, PersistableArtifact, PersistableValue, Set, Transient,
 		ValueDecodeError, ValueIdentity,
 	};
 	use crate::{CodecId, ContentId, SchemaId, ValueId};
@@ -958,8 +1006,25 @@ mod tests {
 	fn artifact_persistence_is_an_explicit_compile_time_choice() {
 		assert_transient::<Syntax>();
 		assert_durable::<Hir>();
+		assert!(artifact_codec::<Syntax>().is_none());
 
 		let hir = Hir(Arc::from("command"));
-		assert_eq!(Hir::decode(&hir.encode()).expect("HIR should decode"), hir);
+		let codec = artifact_codec::<Hir>().expect("durable artifact should expose its codec");
+		assert_eq!(codec.id(), <Hir as PersistableValue>::CODEC_ID);
+
+		let first = codec.encode(&hir);
+		let second = codec.encode(&hir);
+		assert_eq!(first, second);
+		assert_eq!(codec.decode(&first).expect("HIR should decode"), hir);
+
+		let error = codec
+			.decode(&[0xff])
+			.expect_err("invalid UTF-8 should retain the leaf error");
+		assert_eq!(error.schema, Hir::SCHEMA_ID);
+		assert_eq!(error.codec, <Hir as PersistableValue>::CODEC_ID);
+		assert!(error
+			.source
+			.downcast_ref::<std::string::FromUtf8Error>()
+			.is_some());
 	}
 }

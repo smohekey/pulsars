@@ -3,9 +3,10 @@ use std::sync::Arc;
 
 use thiserror::Error;
 
+use crate::value::artifact_codec;
 use crate::{
-	Artifact, ArtifactPersistence, CodecId, Entity, EntityId, Many, OutputValue, PersistableValue,
-	Set, Transient, ValueId, ValueIdentity,
+	Artifact, CodecId, Entity, EntityId, Many, OutputValue, PersistableValue, Set, Transient,
+	ValueId, ValueIdentity,
 };
 
 type BoxError = Box<dyn Error + Send + Sync + 'static>;
@@ -95,9 +96,9 @@ where
 	O: Artifact + OutputValue<Resolved = Entity<O>>,
 {
 	fn codec() -> Option<OutputCodec<O>> {
-		let artifact_codec = <<O as Artifact>::Persistence as ArtifactPersistence<O>>::CODEC_ID?;
+		let artifact_codec = artifact_codec::<O>()?;
 		Some(OutputCodec {
-			id: CodecId::output(O::SHAPE_ID, &[artifact_codec]),
+			id: CodecId::output(O::SHAPE_ID, &[artifact_codec.id()]),
 			encode: |entity, encoder| encoder.write(entity.id().as_bytes()),
 			decode: |decoder| {
 				let mut bytes = [0; 32];
@@ -522,6 +523,13 @@ mod tests {
 			Some(CodecId::output(
 				<u32 as OutputValue>::SHAPE_ID,
 				&[<u32 as PersistableValue>::CODEC_ID],
+			)),
+		);
+		assert_eq!(
+			<ArtifactOutput as OutputPersistence<Hir>>::codec_id(),
+			Some(CodecId::output(
+				<Hir as OutputValue>::SHAPE_ID,
+				&[<Hir as PersistableValue>::CODEC_ID],
 			)),
 		);
 		assert!(<CompositeOutput as OutputPersistence<Many<u32>>>::codec_id().is_some());

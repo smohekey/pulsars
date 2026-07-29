@@ -1001,8 +1001,12 @@ Handwritten artifact types implement that same group explicitly.
 Artifact persistence is an explicit sealed descriptor rather than an inferred trait capability.
 The derive selects `Transient` by default; `#[artifact(persistable)]` selects `Durable` and compiles
 only when the artifact also implements `PersistableValue`. Handwritten `Artifact` implementations
-set the same associated type directly. This keeps identity independent of persistence and avoids
-runtime trait probing or a manual compiler codec catalogue.
+set the same associated type directly. Internally, `Transient` supplies no artifact codec while
+`Durable` supplies one typed codec containing the declared `CodecId` and functions which delegate
+to that artifact's `PersistableValue` implementation. The same codec object supplies artifact
+record encoding, hydration, and the leaf codec identity used by recursive output persistence, so
+those operations cannot select inconsistent versions. This keeps identity independent of
+persistence and avoids runtime trait probing or a manual compiler codec catalogue.
 
 `ValueId` is a typed, domain-separated deterministic identity suitable for equality, hashing, and
 canonical ordering. `SchemaId` is the durable identity of an artifact kind's incremental-value
@@ -3718,6 +3722,33 @@ Review gate:
 - reject invalid option tags, truncation, trailing bytes, and non-canonical set membership;
 - preserve concrete leaf decode failures; and
 - retain all existing in-process query, mutation, and cutoff behavior.
+
+#### Stage 7.18: typed artifact payload codecs
+
+Replace the artifact descriptor's codec-ID-only hook with one sealed typed codec object:
+
+- `Transient` returns no codec;
+- `Durable` returns a codec only through its existing `PersistableArtifact` constraint;
+- the codec carries its `CodecId` together with typed encode and decode operations;
+- encoding delegates to `PersistableValue` and yields immutable shared bytes;
+- decoding reconstructs the concrete artifact and preserves its concrete leaf error; and
+- `ArtifactOutput` derives its leaf identity from this same codec object.
+
+This gives a later generic `load<T: Artifact>` enough type-driven behavior to hydrate durable
+artifacts without requiring `T: PersistableValue` unconditionally, specialization, runtime trait
+probing, or a codec catalogue. Compiler integration will use the codec ID to address
+`RecordKey::Artifact`, decode the returned bytes, and then verify the reconstructed artifact's
+`ContentId` against that key. The verification and all storage I/O remain outside this slice.
+
+Review gate:
+
+- prove transient artifacts expose no codec;
+- round-trip a durable artifact through its descriptor rather than by naming `PersistableValue`;
+- prove deterministic encoding and exact codec identity;
+- preserve and downcast the concrete artifact decode error;
+- derive an artifact output codec from the identical payload codec identity;
+- keep the public `Artifact` authoring choice unchanged; and
+- retain all existing compiler and storage behavior.
 
 Stage 7 review gate:
 

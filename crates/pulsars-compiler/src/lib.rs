@@ -8,9 +8,9 @@
 //! observation-continuity reset. Resolvers may forward already-resolved
 //! outputs, allowing caller-defined roots to compose splitting pipelines
 //! without rematerializing their final artifacts. A backend-neutral storage
-//! contract, in-memory adapter, and canonical typed output codecs are available
-//! independently; compiler integration and durable adapters follow in later
-//! slices.
+//! contract, in-memory adapter, typed artifact payload codecs, and canonical
+//! output codecs are available independently; compiler integration and durable
+//! adapters follow in later slices.
 
 mod compiler;
 mod execution;
