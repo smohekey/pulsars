@@ -149,6 +149,25 @@ pub enum HistoryError {
 	Compatibility(#[from] HistoryCompatibilityError),
 }
 
+/// Result of synchronizing a compiler with its attached history.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum RefreshOutcome {
+	/// The local compiler already used the history's published revision.
+	Unchanged {
+		/// Revision which remains current.
+		current: RevisionId,
+	},
+
+	/// A different published revision was loaded and installed.
+	Updated {
+		/// Revision which was current before synchronization.
+		previous: RevisionId,
+		/// Revision installed by synchronization.
+		current: RevisionId,
+	},
+}
+
 /// Mutable, single-use definition of one compiler instance.
 pub struct CompilerBuilder {
 	state: Option<BuilderState>,
@@ -415,8 +434,44 @@ impl Compiler {
 		self.current_revision().id()
 	}
 
+	/// Synchronizes this compiler with its attached history's published revision.
+	///
+	/// Existing read scopes retain their pinned revision. If loading or
+	/// validating a different published revision fails, the local revision is
+	/// left unchanged.
+	pub async fn refresh(&self) -> Result<RefreshOutcome, HistoryError> {
+		let _writer = self.inner.writer.acquire().await;
+		let (_, outcome) = self.refresh_under_writer().await?;
+		Ok(outcome)
+	}
+
 	pub(crate) async fn stored_revision_id(&self) -> Result<Option<RevisionId>, HistoryError> {
 		Ok(self.inner.storage.current_revision().await?)
+	}
+
+	pub(crate) async fn refresh_under_writer(
+		&self,
+	) -> Result<(Arc<Revision>, RefreshOutcome), HistoryError> {
+		let local = self.current_revision();
+		let Some(stored) = self.stored_revision_id().await? else {
+			return Err(
+				StorageError::protocol(
+					"compiler history lost its published revision during synchronization",
+				)
+				.into(),
+			);
+		};
+		if stored == local.id() {
+			return Ok((local, RefreshOutcome::Unchanged { current: stored }));
+		}
+
+		let revision = self.load_revision(stored).await?;
+		let outcome = RefreshOutcome::Updated {
+			previous: local.id(),
+			current: stored,
+		};
+		self.install_revision(revision.clone());
+		Ok((revision, outcome))
 	}
 
 	pub(crate) async fn store_revision(&self, revision: &Revision) -> Result<(), HistoryError> {

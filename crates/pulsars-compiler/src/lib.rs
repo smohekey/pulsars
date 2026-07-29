@@ -15,9 +15,10 @@
 //! available. Mutations use a runtime-neutral asynchronous writer gate while
 //! preserving synchronous callbacks and serialized base selection. Successful
 //! mutations persist and compare-and-swap publish complete revisions, with
-//! mandatory preflight synchronization and conflict refresh. Durable memo
-//! reuse, artifact loading, explicit read-side refresh, and non-memory adapters
-//! follow in later slices.
+//! mandatory preflight synchronization and conflict refresh. Explicit
+//! writer-gated refresh lets applications choose their read-side freshness
+//! policy without adding storage I/O to ordinary reads. Durable memo reuse,
+//! artifact loading, and non-memory adapters follow in later slices.
 
 mod compiler;
 mod execution;
@@ -34,7 +35,7 @@ mod writer_gate;
 
 pub use self::{
 	compiler::{
-		BuildError, Compiler, CompilerBuilder, HistoryCompatibilityError, HistoryError,
+		BuildError, Compiler, CompilerBuilder, HistoryCompatibilityError, HistoryError, RefreshOutcome,
 		ResolverImplementation, ResolverRegistration, WeakCompiler,
 	},
 	execution::{invoke, load, observe, EngineError, OutputMaterializer, ResolveError},

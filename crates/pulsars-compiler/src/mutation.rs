@@ -224,28 +224,10 @@ impl Compiler {
 		E: Error + Send + Sync + 'static,
 	{
 		let _writer = self.inner.writer.acquire().await;
-		let local = self.current_revision();
-		let stored = self
-			.stored_revision_id()
+		let (base, _) = self
+			.refresh_under_writer()
 			.await
 			.map_err(|source| MutateError::Publish(source.into()))?;
-		let base = match stored {
-			Some(stored) if stored == local.id() => local,
-			Some(stored) => {
-				let revision = self
-					.load_revision(stored)
-					.await
-					.map_err(|source| MutateError::Publish(source.into()))?;
-				self.install_revision(revision.clone());
-				revision
-			}
-			None => {
-				let source = HistoryError::from(StorageError::protocol(
-					"compiler history lost its published revision before mutation preflight",
-				));
-				return Err(MutateError::Publish(source.into()));
-			}
-		};
 		let mut mutation = Mutation::new(self, base.clone());
 		let output = callback(&mut mutation).map_err(MutateError::Callback)?;
 		let Some(revision) = base
@@ -314,8 +296,9 @@ mod tests {
 		Artifact, Compiler, ContentId, DependencyKey, EncodedRecord, Entity, HistoryError,
 		ImplementationId, Input, InputValue, InvocationId, MemoryStorage, MemoryStorageError,
 		MutableService, Observations, Output, OutputValue, PersistableValue, Query, QueryShape,
-		RecordKey, ResolveError, RevisionId, SchemaId, Service, ServiceAccessError, ServiceId, ShapeId,
-		Storage, StorageCorruption, StoreOutcome, ValueId, ValueIdentity, WeakCompiler,
+		RecordKey, RefreshOutcome, ResolveError, RevisionId, SchemaId, Service, ServiceAccessError,
+		ServiceId, ShapeId, Storage, StorageCorruption, StoreOutcome, ValueId, ValueIdentity,
+		WeakCompiler,
 	};
 
 	fn block_on<F: Future>(future: F) -> F::Output {
@@ -838,6 +821,119 @@ mod tests {
 	}
 
 	#[test]
+	fn unchanged_refresh_does_not_load_revision_records() {
+		let storage = MemoryStorage::new();
+		let fail_loads = Arc::new(AtomicBool::new(false));
+		let compiler = stored_compiler(LoadFailingStorage {
+			inner: storage,
+			fail_loads: fail_loads.clone(),
+		});
+		let current = compiler.revision_id();
+		fail_loads.store(true, Ordering::SeqCst);
+
+		let outcome = block_on(compiler.refresh()).expect("matching revision should not be loaded");
+
+		assert_eq!(outcome, RefreshOutcome::Unchanged { current });
+		assert_eq!(compiler.revision_id(), current);
+	}
+
+	#[test]
+	fn refresh_installs_an_external_revision() {
+		let storage = MemoryStorage::new();
+		let local = stored_compiler(storage.clone());
+		let external = stored_compiler(storage);
+		let previous = local.revision_id();
+		block_on(external.mutate(|mutation| {
+			set_text(mutation, "external").expect("external update should stage");
+			Ok::<_, Infallible>(())
+		}))
+		.expect("external update should publish");
+		let current = external.revision_id();
+
+		let outcome = block_on(local.refresh()).expect("external revision should refresh");
+
+		assert_eq!(outcome, RefreshOutcome::Updated { previous, current });
+		assert_eq!(local.revision_id(), current);
+		assert_eq!(
+			local
+				.current_revision()
+				.state::<Editor>()
+				.expect("refreshed editor state should exist")
+				.0
+				.as_ref(),
+			"external",
+		);
+	}
+
+	#[test]
+	fn failed_refresh_retains_the_prior_local_revision() {
+		let storage = MemoryStorage::new();
+		let fail_loads = Arc::new(AtomicBool::new(false));
+		let local = stored_compiler(LoadFailingStorage {
+			inner: storage.clone(),
+			fail_loads: fail_loads.clone(),
+		});
+		let external = stored_compiler(storage);
+		let previous = local.revision_id();
+		block_on(external.mutate(|mutation| {
+			set_text(mutation, "external").expect("external update should stage");
+			Ok::<_, Infallible>(())
+		}))
+		.expect("external update should publish");
+		fail_loads.store(true, Ordering::SeqCst);
+
+		let error = block_on(local.refresh()).expect_err("external revision should fail to load");
+
+		assert!(matches!(
+			error,
+			HistoryError::Storage(ref source) if matches!(
+				source.downcast_ref::<StorageCorruption>(),
+				Some(StorageCorruption::MissingRecord {
+					key: RecordKey::Revision(missing),
+				}) if *missing == external.revision_id(),
+			),
+		));
+		assert_eq!(local.revision_id(), previous);
+	}
+
+	#[test]
+	fn refresh_preserves_an_existing_read_scope_snapshot() {
+		let storage = MemoryStorage::new();
+		let local = stored_compiler(storage.clone());
+		let external = stored_compiler(storage);
+		let previous = local.revision_id();
+
+		let (before, pinned_after, outcome) = block_on(local.read(async || {
+			let before = observe::<Editor, _, _, _>(DocumentKey(1), |_, state| state.0.clone())
+				.expect("initial state should be observable");
+			external
+				.mutate(|mutation| {
+					set_text(mutation, "external").expect("external update should stage");
+					Ok::<_, Infallible>(())
+				})
+				.await
+				.expect("external update should publish");
+			let outcome = local
+				.refresh()
+				.await
+				.expect("external revision should refresh");
+			let pinned_after = observe::<Editor, _, _, _>(DocumentKey(1), |_, state| state.0.clone())
+				.expect("pinned state should remain observable");
+			(before, pinned_after, outcome)
+		}));
+		let current = external.revision_id();
+
+		assert_eq!(before.as_ref(), "before");
+		assert_eq!(pinned_after.as_ref(), "before");
+		assert_eq!(outcome, RefreshOutcome::Updated { previous, current });
+		let newly_pinned = block_on(local.read(async || {
+			observe::<Editor, _, _, _>(DocumentKey(1), |_, state| state.0.clone())
+				.expect("refreshed state should be observable")
+		}));
+		assert_eq!(newly_pinned.as_ref(), "external");
+	}
+
+	#[test]
 	fn service_observation_requires_an_ambient_read_scope() {
 		let error = observe::<Editor, _, _, _>(DocumentKey(1), |_, state| state.0.clone())
 			.expect_err("service observation should require a read scope");
@@ -1309,10 +1405,11 @@ mod tests {
 	}
 
 	#[test]
-	fn mutation_future_is_send() {
+	fn writer_operation_futures_are_send() {
 		fn assert_send<T: Send>(_: T) {}
 
 		let compiler = compiler(Arc::new(AtomicUsize::new(0)));
 		assert_send(compiler.mutate(|_| Ok::<_, Infallible>(())));
+		assert_send(compiler.refresh());
 	}
 }

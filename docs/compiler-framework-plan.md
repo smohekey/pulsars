@@ -4106,6 +4106,56 @@ Review gate:
 - permit harmless unreachable records after failed publication; and
 - prove published mutations survive reopening the same history.
 
+#### Stage 7.26: explicit read-side refresh
+
+Expose application-controlled synchronization without adding hidden storage I/O to ordinary reads:
+
+```rust
+pub enum RefreshOutcome {
+    Unchanged {
+        current: RevisionId,
+    },
+    Updated {
+        previous: RevisionId,
+        current: RevisionId,
+    },
+}
+
+impl Compiler {
+    pub async fn refresh(&self) -> Result<RefreshOutcome, HistoryError>;
+}
+```
+
+`refresh` acquires the same asynchronous writer permit as mutation and then uses the same internal
+synchronization operation as mutation preflight. A matching storage identity returns `Unchanged`
+without loading its manifest or state records. A different identity is completely loaded,
+validated, and hydrated before it replaces the local current revision and returns `Updated`.
+
+The identities in `Updated` describe the exact local transition and avoid a second, potentially
+racy inspection. Revision identities are content addresses rather than ordered version numbers, so
+the outcome says `previous` and `current`, not older and newer.
+
+An absent publication slot after successful compiler construction is a storage protocol failure.
+Any slot read, record load, canonical validation, or compiler-definition compatibility failure
+returns `HistoryError` and leaves the previous local revision installed. Refresh does not resolve
+queries, mutate services, publish records, compare-and-swap the slot, or retry.
+
+Already-open read scopes retain their pinned `Arc<Revision>`. Reads opened after successful refresh
+pin the installed revision. Applications may therefore refresh before a build, in a polling loop,
+or after a backend-specific notification without changing snapshot isolation.
+
+Review gate:
+
+- share one synchronization operation with mutation preflight;
+- serialize refresh against local mutation and other refresh calls;
+- return exact unchanged or previous/current identities;
+- avoid loading records when the published identity is unchanged;
+- install only a completely loaded and validated revision;
+- leave local state unchanged on every refresh failure;
+- preserve already-pinned read snapshots;
+- keep ordinary reads and root invocations free of storage I/O; and
+- keep the public refresh future runtime-neutral and `Send`.
+
 Stage 7 review gate:
 
 - accept its reachability, publication, corruption, and concurrent-update semantics independently
