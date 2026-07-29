@@ -4255,6 +4255,53 @@ Review gate:
 - apply the same memo atomicity to predecessor promotion; and
 - perform no durable cache I/O in this checkpoint.
 
+#### Stage 7.29: best-effort durable resolution writes
+
+Connect successful local resolution to the write half of the derived cache without yet loading or
+reusing a durable candidate. Persistence is eligible only when both conditions hold:
+
+- the registered resolver has a durable `ImplementationId`; and
+- the complete output shape has a recursive durable output codec.
+
+The engine passes only that eligibility decision across its private erased-resolver boundary. The
+typed wrapper then prepares canonical artifact records while materializing produced artifact leaves
+and encodes the resolved output. Ephemeral implementations and output shapes containing any
+transient leaf perform neither encoding nor cache I/O.
+
+After resolver success, the engine captures dependencies and atomically commits the staged
+resolution locally before accessing storage. A failed or losing local commit writes nothing. Once
+the local result is accepted, the engine constructs a private `DurableMemo` from the accepted
+output identity, complete dependency observations, artifact bindings, resolved-input identity, and
+prepared output bytes.
+
+Artifact records are deduplicated and written in canonical `RecordKey` order. A repeated key with
+identical bytes is one write; the internally inconsistent case of one key with different bytes
+abandons the cache attempt before storage access. Only `Stored` and `Unchanged` permit the next
+record. An immutable-record `Conflict` or adapter error stops the attempt and leaves no memo
+candidate for that resolution. Earlier successful artifact writes may remain as harmless,
+content-addressed partial cache population.
+
+The opaque memo candidate is written only after every artifact record was accepted. Memo-adapter
+failure may therefore leave a complete set of unreachable artifact records. Every record conflict,
+encoding rejection, and adapter failure is derived-cache failure: it does not become a
+`ResolveError`, roll back local state, emit a language diagnostic, or change the successful value
+returned to the caller. Writes remain awaited in this checkpoint; background policy requires a
+separate runtime and lifecycle decision.
+
+Review gate:
+
+- keep the public resolver signature unchanged;
+- require both durable implementation identity and a completely durable output shape;
+- perform no artifact encoding or cache I/O for ineligible resolutions;
+- atomically accept the local result before the first cache write;
+- persist only the locally accepted resolution;
+- encode the self-describing memo from complete input, output, dependency, and artifact identities;
+- write deduplicated artifact records once in canonical key order;
+- write the memo candidate only after every artifact write is `Stored` or `Unchanged`;
+- tolerate partial artifact population without publishing an incomplete memo;
+- isolate record conflicts and all derived-cache adapter failures from resolution success; and
+- defer durable candidate loading, validation, hydration, and reuse.
+
 Stage 7 review gate:
 
 - accept its reachability, publication, corruption, and concurrent-update semantics independently

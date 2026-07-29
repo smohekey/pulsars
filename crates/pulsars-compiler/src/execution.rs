@@ -13,11 +13,16 @@ use std::task::{Context, Poll};
 
 use thiserror::Error;
 
+use crate::memo_persistence::{encode_memo, ArtifactBinding, DurableDependency, DurableMemo};
+use crate::output_persistence::{encode_output, output_codec_id};
+use crate::records::encode_artifact_record;
 use crate::revision::Revision;
+use crate::value::artifact_codec;
 use crate::{
-	Artifact, Compiler, ContentId, DependencyGeneration, DependencyKey, Entity, EntityId, Input,
-	InputValue, InvocationId, OutputValue, QueryId, QueryShape, Resolver, ResolverImplementation,
-	SchemaId, Service, ServiceAccessError, ServiceId, ValueId, ValueIdentity,
+	Artifact, CodecId, Compiler, ContentId, DependencyGeneration, DependencyKey, EncodedRecord,
+	Entity, EntityId, ImplementationId, Input, InputValue, InvocationId, OutputValue, QueryId,
+	QueryShape, Resolver, ResolverImplementation, SchemaId, Service, ServiceAccessError, ServiceId,
+	StoreOutcome, ValueId, ValueIdentity,
 };
 
 pub(crate) type ErasedValue = dyn Any + Send + Sync + 'static;
@@ -262,6 +267,7 @@ struct StoredContents {
 #[derive(Clone)]
 struct InvocationRecipe {
 	query: QueryId,
+	input_id: ValueId,
 	input: Arc<ErasedValue>,
 	input_type: TypeId,
 	input_name: &'static str,
@@ -284,6 +290,7 @@ impl ContentStore {
 	where
 		I: ValueIdentity + Clone + Send + Sync + 'static,
 	{
+		let input_id = input.value_id();
 		let mut invocations = self
 			.invocations
 			.write()
@@ -300,6 +307,7 @@ impl ContentStore {
 		}
 		let recipe = InvocationRecipe {
 			query,
+			input_id,
 			input: Arc::new(input),
 			input_type: TypeId::of::<I>(),
 			input_name: type_name::<I>(),
@@ -341,14 +349,22 @@ pub(crate) struct StagedArtifact {
 	entity: EntityId,
 	producer: InvocationId,
 	content: ContentId,
+	record: Option<EncodedRecord>,
 	value: Arc<ErasedValue>,
 	type_id: TypeId,
 	type_name: &'static str,
 }
 
+struct StagedPersistence {
+	output_codec: CodecId,
+	output: Arc<[u8]>,
+	records: Vec<EncodedRecord>,
+}
+
 pub(crate) struct StagedResolution {
 	resolution: ResolvedInvocation,
 	artifacts: Vec<StagedArtifact>,
+	persistence: Option<StagedPersistence>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -429,6 +445,7 @@ impl ExecutionState {
 		let StagedResolution {
 			resolution,
 			artifacts,
+			persistence: _,
 		} = staged;
 		let memo = ResolutionMemo {
 			query,
@@ -784,14 +801,20 @@ pub struct OutputMaterializer<'a> {
 	invocation: InvocationId,
 	path: Vec<u8>,
 	staged: &'a mut Vec<StagedArtifact>,
+	persist_artifacts: bool,
 }
 
 impl<'a> OutputMaterializer<'a> {
-	fn root(invocation: InvocationId, staged: &'a mut Vec<StagedArtifact>) -> Self {
+	fn root(
+		invocation: InvocationId,
+		staged: &'a mut Vec<StagedArtifact>,
+		persist_artifacts: bool,
+	) -> Self {
 		Self {
 			invocation,
 			path: Vec::new(),
 			staged,
+			persist_artifacts,
 		}
 	}
 
@@ -799,11 +822,17 @@ impl<'a> OutputMaterializer<'a> {
 	pub fn artifact<T: Artifact>(&mut self, value: T) -> Result<Entity<T>, ResolveError> {
 		let entity = EntityId::output(self.invocation, &self.path);
 		let content = value.content_id();
+		let record = self.persist_artifacts.then(|| {
+			let codec =
+				artifact_codec::<T>().expect("a durable output shape has durable artifact leaves");
+			encode_artifact_record(&codec, &value)
+		});
 		self.staged.push(StagedArtifact {
 			schema: T::SCHEMA_ID,
 			entity,
 			producer: self.invocation,
 			content,
+			record,
 			value: Arc::new(value),
 			type_id: TypeId::of::<T>(),
 			type_name: type_name::<T>(),
@@ -836,6 +865,7 @@ impl<'a> OutputMaterializer<'a> {
 			invocation: self.invocation,
 			path,
 			staged: self.staged,
+			persist_artifacts: self.persist_artifacts,
 		}
 	}
 }
@@ -846,6 +876,7 @@ pub(crate) trait ErasedResolver: Send + Sync + 'static {
 		frame: AmbientFrame,
 		invocation: InvocationId,
 		input: Arc<ErasedValue>,
+		persistence_requested: bool,
 	) -> BoxFuture<Result<StagedResolution, ResolveError>>;
 }
 
@@ -873,6 +904,7 @@ where
 		frame: AmbientFrame,
 		invocation: InvocationId,
 		input: Arc<ErasedValue>,
+		persistence_requested: bool,
 	) -> BoxFuture<Result<StagedResolution, ResolveError>> {
 		let input = match input.downcast::<<Q::Input as InputValue>::Resolved>() {
 			Ok(input) => input.as_ref().clone(),
@@ -891,8 +923,9 @@ where
 		Box::pin(async move {
 			let output = ScopedResolverFuture::new(future, resolver_frame).await?;
 			let output = output.map_err(|error| ResolveError::resolver(Q::QUERY_ID, error))?;
+			let persist_output = persistence_requested && output_codec_id::<Q::Output>().is_some();
 			let mut staged = Vec::new();
-			let mut materializer = OutputMaterializer::root(invocation, &mut staged);
+			let mut materializer = OutputMaterializer::root(invocation, &mut staged, persist_output);
 			let resolved = output.materialize(&mut materializer)?;
 			let output_id = resolved.value_id();
 			let artifacts: Arc<[EntityObservation]> = staged
@@ -903,6 +936,24 @@ where
 					content: artifact.content,
 				})
 				.collect();
+			let persistence = persist_output.then(|| {
+				let (output_codec, output) = encode_output::<Q::Output>(&resolved)
+					.expect("a persistable output shape retains its codec");
+				let records = staged
+					.iter()
+					.map(|artifact| {
+						artifact
+							.record
+							.clone()
+							.expect("a durable materialized artifact has a record")
+					})
+					.collect();
+				StagedPersistence {
+					output_codec,
+					output,
+					records,
+				}
+			});
 			Ok(StagedResolution {
 				resolution: ResolvedInvocation {
 					output: Arc::new(resolved),
@@ -910,6 +961,7 @@ where
 					artifacts,
 				},
 				artifacts: staged,
+				persistence,
 			})
 		})
 	}
@@ -1198,6 +1250,7 @@ async fn resolve_invocation(
 		.get(&recipe.query)
 		.ok_or_else(|| ResolveError::engine(EngineError::MissingResolver(recipe.query)))?;
 	let implementation = resolver.implementation;
+	let implementation_id = implementation.id(recipe.query);
 	let resolver = resolver.resolver.clone();
 	let revision = frame.scope()?.revision.clone();
 	if let Some(memo) = revision
@@ -1221,19 +1274,132 @@ async fn resolve_invocation(
 		return Ok(resolution);
 	}
 
-	let staged = resolver
-		.resolve(child.clone(), invocation, recipe.input)
+	let mut staged = resolver
+		.resolve(
+			child.clone(),
+			invocation,
+			recipe.input,
+			implementation_id.is_some(),
+		)
 		.await?;
+	let persistence = staged.persistence.take();
 	let dependencies = child.dependencies()?;
 	let revision = frame.scope()?.revision.clone();
-	revision.execution.commit_resolution(
+	let resolution = revision.execution.commit_resolution(
 		&compiler.inner.contents,
 		invocation,
 		staged,
-		dependencies,
+		dependencies.clone(),
 		recipe.query,
 		implementation,
-	)
+	)?;
+	if let (Some(implementation), Some(persistence)) = (implementation_id, persistence) {
+		store_durable_resolution(
+			compiler,
+			DurableWrite {
+				invocation,
+				query: recipe.query,
+				input: recipe.input_id,
+				implementation,
+				dependencies: &dependencies,
+				resolution: &resolution,
+				persistence,
+			},
+		)
+		.await;
+	}
+	Ok(resolution)
+}
+
+struct DurableWrite<'a> {
+	invocation: InvocationId,
+	query: QueryId,
+	input: ValueId,
+	implementation: ImplementationId,
+	dependencies: &'a [ResolutionDependency],
+	resolution: &'a ResolvedInvocation,
+	persistence: StagedPersistence,
+}
+
+async fn store_durable_resolution(compiler: &Compiler, write: DurableWrite<'_>) {
+	let Some(records) = canonical_records(write.persistence.records) else {
+		return;
+	};
+	let memo = DurableMemo {
+		invocation: write.invocation,
+		query: write.query,
+		implementation: write.implementation,
+		input: write.input,
+		output_codec: write.persistence.output_codec,
+		output_identity: write.resolution.output_id,
+		dependencies: write
+			.dependencies
+			.iter()
+			.copied()
+			.map(|dependency| match dependency {
+				ResolutionDependency::Entity(observation) => DurableDependency::Entity {
+					schema: observation.schema,
+					entity: observation.entity,
+					content: observation.content,
+				},
+				ResolutionDependency::Invocation { invocation, output } => {
+					DurableDependency::Invocation { invocation, output }
+				}
+				ResolutionDependency::Service {
+					service,
+					key,
+					generation,
+				} => DurableDependency::Service {
+					service,
+					key,
+					generation,
+				},
+			})
+			.collect(),
+		artifacts: write
+			.resolution
+			.artifacts
+			.iter()
+			.map(|artifact| ArtifactBinding {
+				schema: artifact.schema,
+				entity: artifact.entity,
+				content: artifact.content,
+			})
+			.collect(),
+		output: write.persistence.output,
+	};
+	let Ok(memo) = encode_memo(&memo) else {
+		return;
+	};
+
+	for record in records {
+		match compiler.inner.storage.store_record(record).await {
+			Ok(StoreOutcome::Stored | StoreOutcome::Unchanged) => {}
+			Ok(StoreOutcome::Conflict) | Err(_) => return,
+		}
+	}
+	let _ = compiler
+		.inner
+		.storage
+		.store_memo_candidate(write.invocation, write.implementation, memo)
+		.await;
+}
+
+fn canonical_records(mut records: Vec<EncodedRecord>) -> Option<Vec<EncodedRecord>> {
+	records.sort_by_key(EncodedRecord::key);
+	let mut canonical = Vec::<EncodedRecord>::with_capacity(records.len());
+	for record in records {
+		if let Some(previous) = canonical.last()
+			&& previous.key() == record.key()
+		{
+			if previous.bytes() != record.bytes() {
+				return None;
+			}
+			continue;
+		}
+		canonical.push(record);
+	}
+	Some(canonical)
 }
 
 /// Invokes a typed query through the current ambient read scope.
@@ -1359,7 +1525,7 @@ mod tests {
 	use std::future::Future;
 	use std::pin::{pin, Pin};
 	use std::sync::atomic::{AtomicUsize, Ordering};
-	use std::sync::Arc;
+	use std::sync::{Arc, Mutex};
 	use std::task::{Context, Poll, Waker};
 
 	use super::{
@@ -1367,10 +1533,14 @@ mod tests {
 		OutputMaterializer, ResolutionDependency, ResolveError, ResolvedInvocation, StagedArtifact,
 		StagedResolution,
 	};
+	use crate::memo_persistence::decode_memo;
+	use crate::output_persistence::decode_output;
 	use crate::{
-		Artifact, ArtifactOutput, Compiler, ContentId, Entity, EntityId, Input, InputValue,
-		InvocationId, Many, Output, OutputValue, Query, QueryShape, ResolverImplementation, SchemaId,
-		Set, ShapeId, Transient, ValueId, ValueIdentity,
+		Artifact, ArtifactOutput, CodecId, Compiler, ContentId, Durable, EncodedRecord, Entity,
+		EntityId, ImplementationId, Input, InputValue, InvocationId, Many, MemoryStorage,
+		MemoryStorageError, Output, OutputValue, PersistableValue, PublishOutcome, Query, QueryShape,
+		RecordKey, ResolverImplementation, RevisionId, SchemaId, Set, ShapeId, Storage, StoreOutcome,
+		Transient, ValueDecodeError, ValueId, ValueIdentity,
 	};
 
 	fn block_on<F: Future>(future: F) -> F::Output {
@@ -1428,6 +1598,192 @@ mod tests {
 	struct Source(Arc<str>);
 	artifact!(Source, 11);
 
+	#[derive(Clone, Debug, Eq, PartialEq)]
+	struct CachedArtifact(u8);
+
+	impl ValueIdentity for CachedArtifact {
+		fn value_id(&self) -> ValueId {
+			ValueId::artifact(Self::SCHEMA_ID, self.content_id())
+		}
+	}
+
+	impl Artifact for CachedArtifact {
+		type Persistence = Durable;
+
+		const SCHEMA_ID: SchemaId = SchemaId::new([14; 32]);
+
+		fn content_id(&self) -> ContentId {
+			ContentId::of_bytes(&[self.0])
+		}
+	}
+
+	impl PersistableValue for CachedArtifact {
+		const CODEC_ID: CodecId = CodecId::declared("pulsars/compiler/test/cached-artifact", 1);
+
+		type DecodeError = ValueDecodeError;
+
+		fn encode(&self) -> Vec<u8> {
+			vec![self.0]
+		}
+
+		fn decode(bytes: &[u8]) -> Result<Self, Self::DecodeError> {
+			match bytes {
+				[value] => Ok(Self(*value)),
+				_ => Err(ValueDecodeError::InvalidLength {
+					value: "cached artifact",
+					expected: 1,
+					actual: bytes.len(),
+				}),
+			}
+		}
+	}
+
+	impl InputValue for CachedArtifact {
+		const SHAPE_ID: ShapeId = ShapeId::artifact(Self::SCHEMA_ID);
+		type Resolved = Entity<Self>;
+	}
+
+	impl OutputValue for CachedArtifact {
+		type Persistence = ArtifactOutput;
+
+		const SHAPE_ID: ShapeId = ShapeId::artifact(Self::SCHEMA_ID);
+		type Resolved = Entity<Self>;
+
+		fn materialize(
+			self,
+			materializer: &mut OutputMaterializer<'_>,
+		) -> Result<Self::Resolved, ResolveError> {
+			materializer.artifact(self)
+		}
+	}
+
+	#[derive(Clone, Copy)]
+	enum ArtifactWriteFailure {
+		Conflict(usize),
+		Error(usize),
+	}
+
+	#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+	enum CacheWrite {
+		Artifact(RecordKey),
+		Memo,
+	}
+
+	#[derive(Clone)]
+	struct RecordingStorage {
+		inner: MemoryStorage,
+		writes: Arc<Mutex<Vec<CacheWrite>>>,
+		artifact_attempts: Arc<AtomicUsize>,
+		artifact_failure: Option<ArtifactWriteFailure>,
+		fail_memo: bool,
+	}
+
+	impl RecordingStorage {
+		fn new() -> Self {
+			Self {
+				inner: MemoryStorage::new(),
+				writes: Arc::new(Mutex::new(Vec::new())),
+				artifact_attempts: Arc::new(AtomicUsize::new(0)),
+				artifact_failure: None,
+				fail_memo: false,
+			}
+		}
+
+		fn artifact_failure(failure: ArtifactWriteFailure) -> Self {
+			Self {
+				artifact_failure: Some(failure),
+				..Self::new()
+			}
+		}
+
+		fn memo_failure() -> Self {
+			Self {
+				fail_memo: true,
+				..Self::new()
+			}
+		}
+
+		fn writes(&self) -> Vec<CacheWrite> {
+			self
+				.writes
+				.lock()
+				.expect("recording storage writes should remain readable")
+				.clone()
+		}
+	}
+
+	impl Storage for RecordingStorage {
+		type Error = MemoryStorageError;
+
+		async fn load_record(&self, key: RecordKey) -> Result<Option<Arc<[u8]>>, Self::Error> {
+			self.inner.load_record(key).await
+		}
+
+		async fn store_record(&self, record: EncodedRecord) -> Result<StoreOutcome, Self::Error> {
+			if matches!(record.key(), RecordKey::Artifact { .. }) {
+				self
+					.writes
+					.lock()
+					.map_err(|_| MemoryStorageError::Poisoned("test cache writes"))?
+					.push(CacheWrite::Artifact(record.key()));
+				let attempt = self.artifact_attempts.fetch_add(1, Ordering::SeqCst);
+				match self.artifact_failure {
+					Some(ArtifactWriteFailure::Conflict(index)) if index == attempt => {
+						return Ok(StoreOutcome::Conflict);
+					}
+					Some(ArtifactWriteFailure::Error(index)) if index == attempt => {
+						return Err(MemoryStorageError::Poisoned("test artifact write"));
+					}
+					_ => {}
+				}
+			}
+			self.inner.store_record(record).await
+		}
+
+		async fn load_memo_candidate(
+			&self,
+			invocation: InvocationId,
+			implementation: ImplementationId,
+		) -> Result<Option<Arc<[u8]>>, Self::Error> {
+			self
+				.inner
+				.load_memo_candidate(invocation, implementation)
+				.await
+		}
+
+		async fn store_memo_candidate(
+			&self,
+			invocation: InvocationId,
+			implementation: ImplementationId,
+			memo: Arc<[u8]>,
+		) -> Result<(), Self::Error> {
+			self
+				.writes
+				.lock()
+				.map_err(|_| MemoryStorageError::Poisoned("test cache writes"))?
+				.push(CacheWrite::Memo);
+			if self.fail_memo {
+				return Err(MemoryStorageError::Poisoned("test memo write"));
+			}
+			self
+				.inner
+				.store_memo_candidate(invocation, implementation, memo)
+				.await
+		}
+
+		async fn current_revision(&self) -> Result<Option<RevisionId>, Self::Error> {
+			self.inner.current_revision().await
+		}
+
+		async fn compare_exchange_revision(
+			&self,
+			expected: Option<RevisionId>,
+			next: RevisionId,
+		) -> Result<PublishOutcome, Self::Error> {
+			self.inner.compare_exchange_revision(expected, next).await
+		}
+	}
+
 	fn staged_sources(
 		invocation: InvocationId,
 		output: EntityId,
@@ -1443,6 +1799,7 @@ mod tests {
 				entity: *entity,
 				producer: invocation,
 				content,
+				record: None,
 				value: Arc::new(value),
 				type_id: TypeId::of::<Source>(),
 				type_name: type_name::<Source>(),
@@ -1461,6 +1818,7 @@ mod tests {
 				artifacts: observations.into(),
 			},
 			artifacts: staged,
+			persistence: None,
 		}
 	}
 
@@ -1582,6 +1940,182 @@ mod tests {
 				.content,
 			ContentId::of_bytes(b"first"),
 		);
+	}
+
+	const CACHED_VERSION: u64 = 9;
+
+	async fn cached_artifacts(input: Input<u8>) -> Result<Output<Many<CachedArtifact>>, Infallible> {
+		let value = input.into_inner();
+		Ok(Output::new(Many::new(vec![
+			CachedArtifact(value.wrapping_add(1)),
+			CachedArtifact(value),
+			CachedArtifact(value.wrapping_add(1)),
+		])))
+	}
+
+	fn cached_compiler(storage: RecordingStorage, durable: bool) -> Compiler {
+		let mut builder = Compiler::builder();
+		builder.storage(storage);
+		let registration = builder.resolver(cached_artifacts);
+		if durable {
+			registration.version(CACHED_VERSION);
+		}
+		block_on(builder.build()).expect("cached compiler should build")
+	}
+
+	fn cached_selector(input: u8) -> (InvocationId, ImplementationId) {
+		let query = Query::<u8, Many<CachedArtifact>>::QUERY_ID;
+		(
+			InvocationId::of(query, input.value_id()),
+			ImplementationId::version(query, CACHED_VERSION),
+		)
+	}
+
+	#[test]
+	fn durable_resolution_writes_canonical_artifacts_before_its_memo() {
+		let storage = RecordingStorage::new();
+		let compiler = cached_compiler(storage.clone(), true);
+		let output = block_on(compiler.invoke::<Query<u8, Many<CachedArtifact>>>(7))
+			.expect("durable query should resolve");
+
+		let writes = storage.writes();
+		let artifact_keys: Vec<RecordKey> = writes
+			.iter()
+			.filter_map(|write| match write {
+				CacheWrite::Artifact(key) => Some(*key),
+				CacheWrite::Memo => None,
+			})
+			.collect();
+		assert_eq!(artifact_keys.len(), 2);
+		assert_eq!(writes.len(), artifact_keys.len() + 1);
+		assert_eq!(writes.last(), Some(&CacheWrite::Memo));
+		assert!(
+			artifact_keys.windows(2).all(|pair| pair[0] < pair[1]),
+			"artifact records should be written once in canonical key order",
+		);
+		for key in &artifact_keys {
+			assert!(block_on(storage.inner.load_record(*key))
+				.expect("artifact cache should remain readable")
+				.is_some(),);
+		}
+
+		let (invocation, implementation) = cached_selector(7);
+		let memo_bytes = block_on(
+			storage
+				.inner
+				.load_memo_candidate(invocation, implementation),
+		)
+		.expect("memo cache should remain readable")
+		.expect("complete durable resolution should store a memo candidate");
+		let memo = decode_memo(&memo_bytes).expect("stored memo should be canonical");
+		assert_eq!(memo.invocation, invocation);
+		assert_eq!(memo.query, Query::<u8, Many<CachedArtifact>>::QUERY_ID);
+		assert_eq!(memo.implementation, implementation);
+		assert_eq!(memo.input, 7_u8.value_id());
+		assert_eq!(memo.output_identity, output.value_id());
+		assert!(memo.dependencies.is_empty());
+		assert_eq!(memo.artifacts.len(), 3);
+		let decoded = decode_output::<Many<CachedArtifact>>(memo.output_codec, &memo.output)
+			.expect("stored output should decode")
+			.expect("stored output codec should match");
+		assert_eq!(decoded, output);
+	}
+
+	#[test]
+	fn persistence_ineligible_resolvers_perform_no_cache_work() {
+		let ephemeral_storage = RecordingStorage::new();
+		let ephemeral = cached_compiler(ephemeral_storage.clone(), false);
+		block_on(ephemeral.invoke::<Query<u8, Many<CachedArtifact>>>(3))
+			.expect("ephemeral durable output should still resolve");
+		assert!(ephemeral_storage.writes().is_empty());
+
+		let transient_storage = RecordingStorage::new();
+		let mut builder = Compiler::builder();
+		builder.storage(transient_storage.clone());
+		builder.resolver(source).version(CACHED_VERSION);
+		let transient = block_on(builder.build()).expect("transient compiler should build");
+		block_on(transient.invoke::<Query<u32, Source>>(3))
+			.expect("durable resolver with transient output should resolve");
+		assert!(transient_storage.writes().is_empty());
+	}
+
+	fn assert_cached_output_loads(compiler: &Compiler, output: &Many<Entity<CachedArtifact>>) {
+		let loaded = block_on(compiler.read(async || {
+			let mut loaded = Vec::new();
+			for entity in output.iter().copied() {
+				loaded.push(load(entity).await?.0);
+			}
+			Ok::<_, ResolveError>(loaded)
+		}))
+		.expect("locally committed artifacts should remain loadable");
+		assert_eq!(loaded, vec![8, 7, 8]);
+	}
+
+	#[test]
+	fn derived_cache_failures_do_not_gate_local_resolution() {
+		let conflict_storage = RecordingStorage::artifact_failure(ArtifactWriteFailure::Conflict(1));
+		let conflict_compiler = cached_compiler(conflict_storage.clone(), true);
+		let conflict_output = block_on(conflict_compiler.invoke::<Query<u8, Many<CachedArtifact>>>(7))
+			.expect("artifact cache conflict should not fail resolution");
+		assert_cached_output_loads(&conflict_compiler, &conflict_output);
+		let conflict_writes = conflict_storage.writes();
+		assert_eq!(conflict_writes.len(), 2);
+		assert!(conflict_writes
+			.iter()
+			.all(|write| matches!(write, CacheWrite::Artifact(_))),);
+		let conflict_keys: Vec<RecordKey> = conflict_writes
+			.iter()
+			.map(|write| match write {
+				CacheWrite::Artifact(key) => *key,
+				CacheWrite::Memo => unreachable!("memo write was excluded above"),
+			})
+			.collect();
+		assert!(
+			block_on(conflict_storage.inner.load_record(conflict_keys[0]))
+				.expect("partial cache should remain readable")
+				.is_some(),
+		);
+		assert!(
+			block_on(conflict_storage.inner.load_record(conflict_keys[1]))
+				.expect("partial cache should remain readable")
+				.is_none(),
+		);
+		let (invocation, implementation) = cached_selector(7);
+		assert!(block_on(
+			conflict_storage
+				.inner
+				.load_memo_candidate(invocation, implementation),
+		)
+		.expect("memo cache should remain readable")
+		.is_none(),);
+
+		let error_storage = RecordingStorage::artifact_failure(ArtifactWriteFailure::Error(0));
+		let error_compiler = cached_compiler(error_storage.clone(), true);
+		let error_output = block_on(error_compiler.invoke::<Query<u8, Many<CachedArtifact>>>(7))
+			.expect("artifact adapter error should not fail resolution");
+		assert_cached_output_loads(&error_compiler, &error_output);
+		assert_eq!(error_storage.writes().len(), 1);
+		assert!(block_on(
+			error_storage
+				.inner
+				.load_memo_candidate(invocation, implementation),
+		)
+		.expect("memo cache should remain readable")
+		.is_none(),);
+
+		let memo_storage = RecordingStorage::memo_failure();
+		let memo_compiler = cached_compiler(memo_storage.clone(), true);
+		let memo_output = block_on(memo_compiler.invoke::<Query<u8, Many<CachedArtifact>>>(7))
+			.expect("memo adapter error should not fail resolution");
+		assert_cached_output_loads(&memo_compiler, &memo_output);
+		assert_eq!(memo_storage.writes().last(), Some(&CacheWrite::Memo));
+		assert!(block_on(
+			memo_storage
+				.inner
+				.load_memo_candidate(invocation, implementation),
+		)
+		.expect("memo cache should remain readable")
+		.is_none(),);
 	}
 
 	#[derive(Clone, Debug, Eq, PartialEq)]

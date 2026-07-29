@@ -1,6 +1,6 @@
 #![allow(
 	dead_code,
-	reason = "artifact record codecs are retained for later execution integration"
+	reason = "record decoding is retained for later durable cache hydration"
 )]
 
 use crate::value::ArtifactCodec;

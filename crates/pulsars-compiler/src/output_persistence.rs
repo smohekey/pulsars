@@ -238,10 +238,10 @@ fn output_codec<O: OutputValue>() -> Option<OutputCodec<O>> {
 	<O::Persistence as sealed::Sealed<O>>::codec()
 }
 
-#[allow(
-	dead_code,
-	reason = "consumed by durable memos when compiler storage integration lands"
-)]
+pub(crate) fn output_codec_id<O: OutputValue>() -> Option<CodecId> {
+	output_codec::<O>().map(|codec| codec.id)
+}
+
 pub(crate) fn encode_output<O: OutputValue>(value: &O::Resolved) -> Option<(CodecId, Arc<[u8]>)> {
 	let codec = output_codec::<O>()?;
 	let mut encoder = Encoder::default();

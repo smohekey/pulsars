@@ -1,6 +1,6 @@
 #![allow(
 	dead_code,
-	reason = "the canonical memo codec lands before durable execution integration"
+	reason = "memo decoding is retained for the later durable candidate-loading checkpoint"
 )]
 
 use std::cmp::Ordering;

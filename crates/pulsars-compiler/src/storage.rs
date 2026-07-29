@@ -420,7 +420,7 @@ type StorageFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, StorageError>>
 
 #[allow(
 	dead_code,
-	reason = "durable memo operations are retained for later execution integration"
+	reason = "durable candidate loading is retained for later reuse integration"
 )]
 pub(crate) trait ErasedStorage: Send + Sync {
 	fn load_record(&self, key: RecordKey) -> StorageFuture<'_, Option<Arc<[u8]>>>;

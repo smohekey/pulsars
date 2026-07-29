@@ -17,8 +17,12 @@
 //! mutations persist and compare-and-swap publish complete revisions, with
 //! mandatory preflight synchronization and conflict refresh. Explicit
 //! writer-gated refresh lets applications choose their read-side freshness
-//! policy without adding storage I/O to ordinary reads. Durable memo reuse,
-//! artifact loading, and non-memory adapters follow in later slices.
+//! policy without adding storage I/O to ordinary reads. Durably identified
+//! resolvers with completely persistable output shapes write canonical
+//! artifact records and memo candidates after atomic local commit; this
+//! derived-cache path is best effort and cannot fail successful resolution.
+//! Durable memo loading and reuse, artifact hydration, and non-memory adapters
+//! follow in later slices.
 
 mod compiler;
 mod execution;

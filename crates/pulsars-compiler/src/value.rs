@@ -99,18 +99,11 @@ impl<T: Artifact> ArtifactCodec<T> {
 		self.id
 	}
 
-	#[allow(
-		dead_code,
-		reason = "consumed by artifact records when compiler storage integration lands"
-	)]
 	pub(crate) fn encode(&self, value: &T) -> Arc<[u8]> {
 		(self.encode)(value)
 	}
 
-	#[allow(
-		dead_code,
-		reason = "consumed by artifact records when compiler storage integration lands"
-	)]
+	#[allow(dead_code, reason = "consumed by later durable cache hydration")]
 	pub(crate) fn decode(&self, bytes: &[u8]) -> Result<T, ArtifactDecodeError> {
 		(self.decode)(bytes)
 	}
