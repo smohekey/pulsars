@@ -6,13 +6,15 @@ use thiserror::Error;
 
 use crate::execution::{ErasedValue, ExecutionState};
 use crate::{
-	DependencyGeneration, ObservationEpoch, PersistableValue, RevisionId, RevisionSequence, Service,
-	ServiceId, ValueId, ValueIdentity,
+	CodecId, DependencyGeneration, EncodedRecord, ObservationEpoch, PersistableValue, RecordKey,
+	RevisionId, RevisionSequence, Service, ServiceId, StorageCorruption, StorageError, ValueId,
+	ValueIdentity,
 };
 
 #[derive(Clone)]
 pub(crate) struct ErasedServiceState {
 	pub(crate) service_id: ServiceId,
+	pub(crate) codec_id: CodecId,
 	pub(crate) value_id: ValueId,
 	#[allow(
 		dead_code,
@@ -29,6 +31,7 @@ impl ErasedServiceState {
 	pub(crate) fn new<S: Service>(state: S::State) -> Self {
 		Self {
 			service_id: S::SERVICE_ID,
+			codec_id: S::State::CODEC_ID,
 			value_id: state.value_id(),
 			encoded: state.encode().into(),
 			value: Arc::new(state),
@@ -249,12 +252,15 @@ impl Revision {
 		service_types: HashMap<ServiceId, TypeId>,
 		execution: ExecutionState,
 	) -> Self {
-		let manifest = encode_manifest(sequence, &services);
-		let id = RevisionId::of_manifest(&manifest);
+		let record = encode_revision_record(&RevisionManifest::from_services(sequence, &services));
+		let RecordKey::Revision(id) = record.key() else {
+			unreachable!("revision manifest encoder always produces a revision record");
+		};
+		let (_, manifest) = record.into_parts();
 		Self {
 			id,
 			sequence,
-			manifest: manifest.into(),
+			manifest,
 			services,
 			service_types,
 			execution,
@@ -262,27 +268,463 @@ impl Revision {
 	}
 }
 
-fn encode_manifest(
-	sequence: RevisionSequence,
-	services: &HashMap<TypeId, ServiceRevision>,
-) -> Vec<u8> {
-	let mut ordered: Vec<&ServiceRevision> = services.values().collect();
-	ordered.sort_by_key(|service| service.state.service_id);
+const MANIFEST_MAGIC: &[u8] = b"pulsars-compiler-revision-manifest";
+const MANIFEST_VERSION: u64 = 1;
 
-	let mut manifest = Vec::new();
-	manifest.extend_from_slice(b"pulsars-compiler-revision-manifest");
-	manifest.extend_from_slice(&1_u64.to_le_bytes());
-	manifest.extend_from_slice(&sequence.get().to_le_bytes());
-	manifest.extend_from_slice(&(ordered.len() as u64).to_le_bytes());
-	for service in ordered {
-		manifest.extend_from_slice(service.state.service_id.as_bytes());
-		manifest.extend_from_slice(service.state.value_id.as_bytes());
-		manifest.extend_from_slice(service.epoch.as_bytes());
-		manifest.extend_from_slice(&(service.generations.len() as u64).to_le_bytes());
-		for (key, generation) in &service.generations {
-			manifest.extend_from_slice(key.as_bytes());
-			manifest.extend_from_slice(&generation.get().to_le_bytes());
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct RevisionManifest {
+	sequence: RevisionSequence,
+	services: Vec<ManifestService>,
+}
+
+impl RevisionManifest {
+	fn from_services(
+		sequence: RevisionSequence,
+		services: &HashMap<TypeId, ServiceRevision>,
+	) -> Self {
+		let mut services: Vec<ManifestService> = services
+			.values()
+			.map(|service| ManifestService {
+				service: service.state.service_id,
+				state_codec: service.state.codec_id,
+				state_value: service.state.value_id,
+				epoch: service.epoch,
+				generations: service
+					.generations
+					.iter()
+					.map(|(key, generation)| (*key, *generation))
+					.collect(),
+			})
+			.collect();
+		services.sort_by_key(|service| service.service);
+		Self { sequence, services }
+	}
+
+	fn encode(&self) -> Vec<u8> {
+		let mut bytes = Vec::new();
+		bytes.extend_from_slice(MANIFEST_MAGIC);
+		bytes.extend_from_slice(&MANIFEST_VERSION.to_le_bytes());
+		bytes.extend_from_slice(&self.sequence.get().to_le_bytes());
+		write_len(&mut bytes, self.services.len());
+		for service in &self.services {
+			bytes.extend_from_slice(service.service.as_bytes());
+			bytes.extend_from_slice(service.state_codec.as_bytes());
+			bytes.extend_from_slice(service.state_value.as_bytes());
+			bytes.extend_from_slice(service.epoch.as_bytes());
+			write_len(&mut bytes, service.generations.len());
+			for (key, generation) in &service.generations {
+				bytes.extend_from_slice(key.as_bytes());
+				bytes.extend_from_slice(&generation.get().to_le_bytes());
+			}
+		}
+		bytes
+	}
+
+	fn decode(bytes: &[u8]) -> Result<Self, ManifestDecodeError> {
+		let mut decoder = ManifestDecoder::new(bytes);
+		if decoder.read_exact(MANIFEST_MAGIC.len())? != MANIFEST_MAGIC {
+			return Err(ManifestDecodeError::InvalidMagic);
+		}
+		let version = decoder.read_u64()?;
+		if version != MANIFEST_VERSION {
+			return Err(ManifestDecodeError::UnsupportedVersion(version));
+		}
+
+		let sequence = RevisionSequence::new(decoder.read_u64()?);
+		let service_count = decoder.read_len("service")?;
+		let mut services = Vec::new();
+		let mut previous_service = None;
+		for index in 0..service_count {
+			let service = ServiceId::new(decoder.read_identity()?);
+			if let Some(previous) = previous_service
+				&& previous >= service
+			{
+				return Err(ManifestDecodeError::NonCanonicalServiceOrder {
+					index,
+					previous,
+					current: service,
+				});
+			}
+			previous_service = Some(service);
+
+			let state_codec = CodecId::new(decoder.read_identity()?);
+			let state_value = ValueId::new(decoder.read_identity()?);
+			let epoch = ObservationEpoch::new(decoder.read_identity()?);
+			let generation_count = decoder.read_len("generation")?;
+			let mut generations = Vec::new();
+			let mut previous_key = None;
+			for generation_index in 0..generation_count {
+				let key = ValueId::new(decoder.read_identity()?);
+				if let Some(previous) = previous_key
+					&& previous >= key
+				{
+					return Err(ManifestDecodeError::NonCanonicalGenerationOrder {
+						service,
+						index: generation_index,
+						previous,
+						current: key,
+					});
+				}
+				previous_key = Some(key);
+
+				let generation = RevisionSequence::new(decoder.read_u64()?);
+				if generation.get() == 0 || generation > sequence {
+					return Err(ManifestDecodeError::InvalidGenerationSequence {
+						service,
+						key,
+						generation,
+						revision: sequence,
+					});
+				}
+				generations.push((key, generation));
+			}
+
+			services.push(ManifestService {
+				service,
+				state_codec,
+				state_value,
+				epoch,
+				generations,
+			});
+		}
+
+		if decoder.remaining() != 0 {
+			return Err(ManifestDecodeError::TrailingBytes {
+				remaining: decoder.remaining(),
+			});
+		}
+		Ok(Self { sequence, services })
+	}
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct ManifestService {
+	service: ServiceId,
+	state_codec: CodecId,
+	state_value: ValueId,
+	epoch: ObservationEpoch,
+	generations: Vec<(ValueId, RevisionSequence)>,
+}
+
+pub(crate) fn encode_revision_record(manifest: &RevisionManifest) -> EncodedRecord {
+	let bytes = manifest.encode();
+	let id = RevisionId::of_manifest(&bytes);
+	EncodedRecord::new(RecordKey::Revision(id), bytes)
+}
+
+#[allow(
+	dead_code,
+	reason = "consumed when compiler construction loads a durable revision"
+)]
+pub(crate) fn decode_revision_record(
+	expected: RevisionId,
+	bytes: &[u8],
+) -> Result<RevisionManifest, StorageError> {
+	let key = RecordKey::Revision(expected);
+	let manifest = RevisionManifest::decode(bytes).map_err(|source| {
+		StorageError::corruption(StorageCorruption::Decode {
+			key,
+			source: Box::new(source),
+		})
+	})?;
+	if manifest.encode().as_slice() != bytes {
+		return Err(StorageError::corruption(
+			StorageCorruption::NonCanonicalEncoding { key },
+		));
+	}
+	let actual = RevisionId::of_manifest(bytes);
+	if actual != expected {
+		return Err(StorageError::corruption(
+			StorageCorruption::RevisionIdentityMismatch { expected, actual },
+		));
+	}
+	Ok(manifest)
+}
+
+fn write_len(bytes: &mut Vec<u8>, length: usize) {
+	let length = u64::try_from(length).expect("revision manifest length cannot exceed u64::MAX");
+	bytes.extend_from_slice(&length.to_le_bytes());
+}
+
+struct ManifestDecoder<'a> {
+	bytes: &'a [u8],
+	offset: usize,
+}
+
+impl<'a> ManifestDecoder<'a> {
+	fn new(bytes: &'a [u8]) -> Self {
+		Self { bytes, offset: 0 }
+	}
+
+	fn remaining(&self) -> usize {
+		self.bytes.len() - self.offset
+	}
+
+	fn read_u64(&mut self) -> Result<u64, ManifestDecodeError> {
+		let mut bytes = [0; 8];
+		bytes.copy_from_slice(self.read_exact(8)?);
+		Ok(u64::from_le_bytes(bytes))
+	}
+
+	fn read_len(&mut self, item: &'static str) -> Result<usize, ManifestDecodeError> {
+		let length = self.read_u64()?;
+		usize::try_from(length).map_err(|_| ManifestDecodeError::LengthOverflow { item, length })
+	}
+
+	fn read_identity(&mut self) -> Result<[u8; 32], ManifestDecodeError> {
+		let mut bytes = [0; 32];
+		bytes.copy_from_slice(self.read_exact(32)?);
+		Ok(bytes)
+	}
+
+	fn read_exact(&mut self, length: usize) -> Result<&'a [u8], ManifestDecodeError> {
+		let remaining = self.remaining();
+		if remaining < length {
+			return Err(ManifestDecodeError::UnexpectedEnd {
+				offset: self.offset,
+				needed: length,
+				remaining,
+			});
+		}
+		let start = self.offset;
+		self.offset += length;
+		Ok(&self.bytes[start..self.offset])
+	}
+}
+
+#[derive(Debug, Error)]
+enum ManifestDecodeError {
+	#[error(
+		"revision manifest ended at byte {offset}: needed {needed} bytes but only {remaining} remain"
+	)]
+	UnexpectedEnd {
+		offset: usize,
+		needed: usize,
+		remaining: usize,
+	},
+	#[error("revision manifest magic is invalid")]
+	InvalidMagic,
+	#[error("revision manifest version {0} is not supported")]
+	UnsupportedVersion(u64),
+	#[error("revision manifest {item} count {length} exceeds this process's addressable size")]
+	LengthOverflow { item: &'static str, length: u64 },
+	#[error(
+		"revision manifest service {index} is not in strict identity order \
+		 ({previous} then {current})"
+	)]
+	NonCanonicalServiceOrder {
+		index: usize,
+		previous: ServiceId,
+		current: ServiceId,
+	},
+	#[error(
+		"revision manifest generation {index} for service {service} is not in strict key order \
+		 ({previous} then {current})"
+	)]
+	NonCanonicalGenerationOrder {
+		service: ServiceId,
+		index: usize,
+		previous: ValueId,
+		current: ValueId,
+	},
+	#[error(
+		"revision manifest generation for service {service} key {key} is {generation:?}, \
+		 outside revision {revision:?}"
+	)]
+	InvalidGenerationSequence {
+		service: ServiceId,
+		key: ValueId,
+		generation: RevisionSequence,
+		revision: RevisionSequence,
+	},
+	#[error("revision manifest has {remaining} trailing bytes")]
+	TrailingBytes { remaining: usize },
+}
+
+#[cfg(test)]
+mod tests {
+	use super::{
+		decode_revision_record, encode_revision_record, ManifestDecodeError, ManifestService,
+		RevisionManifest, MANIFEST_MAGIC,
+	};
+	use crate::{
+		CodecId, ObservationEpoch, RecordKey, RevisionId, RevisionSequence, ServiceId,
+		StorageCorruption, ValueId,
+	};
+
+	fn sample_manifest() -> RevisionManifest {
+		RevisionManifest {
+			sequence: RevisionSequence::new(5),
+			services: vec![ManifestService {
+				service: ServiceId::new([0x11; 32]),
+				state_codec: CodecId::new([0x22; 32]),
+				state_value: ValueId::new([0x33; 32]),
+				epoch: ObservationEpoch::new([0x44; 32]),
+				generations: vec![
+					(ValueId::new([0x55; 32]), RevisionSequence::new(2)),
+					(ValueId::new([0x66; 32]), RevisionSequence::new(5)),
+				],
+			}],
 		}
 	}
-	manifest
+
+	fn service(byte: u8, generations: Vec<(ValueId, RevisionSequence)>) -> ManifestService {
+		ManifestService {
+			service: ServiceId::new([byte; 32]),
+			state_codec: CodecId::new([byte.wrapping_add(1); 32]),
+			state_value: ValueId::new([byte.wrapping_add(2); 32]),
+			epoch: ObservationEpoch::new([byte.wrapping_add(3); 32]),
+			generations,
+		}
+	}
+
+	fn u64_at(bytes: &[u8], offset: usize) -> u64 {
+		u64::from_le_bytes(bytes[offset..offset + 8].try_into().expect("eight bytes"))
+	}
+
+	#[test]
+	fn manifest_encoding_matches_the_fixed_width_layout() {
+		let manifest = sample_manifest();
+		let record = encode_revision_record(&manifest);
+		let RecordKey::Revision(id) = record.key() else {
+			panic!("manifest should produce a revision record");
+		};
+		let bytes = record.bytes();
+
+		assert_eq!(bytes.len(), 274);
+		assert_eq!(&bytes[0x0000..0x0022], MANIFEST_MAGIC);
+		assert_eq!(u64_at(bytes, 0x0022), 1);
+		assert_eq!(u64_at(bytes, 0x002a), 5);
+		assert_eq!(u64_at(bytes, 0x0032), 1);
+		assert_eq!(&bytes[0x003a..0x005a], &[0x11; 32]);
+		assert_eq!(&bytes[0x005a..0x007a], &[0x22; 32]);
+		assert_eq!(&bytes[0x007a..0x009a], &[0x33; 32]);
+		assert_eq!(&bytes[0x009a..0x00ba], &[0x44; 32]);
+		assert_eq!(u64_at(bytes, 0x00ba), 2);
+		assert_eq!(&bytes[0x00c2..0x00e2], &[0x55; 32]);
+		assert_eq!(u64_at(bytes, 0x00e2), 2);
+		assert_eq!(&bytes[0x00ea..0x010a], &[0x66; 32]);
+		assert_eq!(u64_at(bytes, 0x010a), 5);
+
+		assert_eq!(
+			decode_revision_record(id, bytes).expect("canonical manifest should decode"),
+			manifest,
+		);
+	}
+
+	#[test]
+	fn service_and_generation_entries_require_strict_identity_order() {
+		for services in [
+			vec![service(2, Vec::new()), service(1, Vec::new())],
+			vec![service(1, Vec::new()), service(1, Vec::new())],
+		] {
+			let manifest = RevisionManifest {
+				sequence: RevisionSequence::new(1),
+				services,
+			};
+			let record = encode_revision_record(&manifest);
+			let RecordKey::Revision(id) = record.key() else {
+				panic!("manifest should produce a revision record");
+			};
+			let error = decode_revision_record(id, record.bytes())
+				.expect_err("unordered or duplicate services should be rejected");
+			assert!(matches!(
+				error.downcast_ref::<ManifestDecodeError>(),
+				Some(ManifestDecodeError::NonCanonicalServiceOrder { index: 1, .. }),
+			));
+		}
+
+		for keys in [[2, 1], [1, 1]] {
+			let manifest = RevisionManifest {
+				sequence: RevisionSequence::new(2),
+				services: vec![service(
+					1,
+					keys
+						.into_iter()
+						.enumerate()
+						.map(|(index, key)| {
+							(
+								ValueId::new([key; 32]),
+								RevisionSequence::new(index as u64 + 1),
+							)
+						})
+						.collect(),
+				)],
+			};
+			let record = encode_revision_record(&manifest);
+			let RecordKey::Revision(id) = record.key() else {
+				panic!("manifest should produce a revision record");
+			};
+			let error = decode_revision_record(id, record.bytes())
+				.expect_err("unordered or duplicate generation keys should be rejected");
+			assert!(matches!(
+				error.downcast_ref::<ManifestDecodeError>(),
+				Some(ManifestDecodeError::NonCanonicalGenerationOrder { index: 1, .. }),
+			));
+			assert!(matches!(
+				error.downcast_ref::<StorageCorruption>(),
+				Some(StorageCorruption::Decode { .. }),
+			));
+		}
+	}
+
+	#[test]
+	fn generation_sequences_must_be_present_in_the_revision_history() {
+		for invalid in [0, 6] {
+			let manifest = RevisionManifest {
+				sequence: RevisionSequence::new(5),
+				services: vec![service(
+					1,
+					vec![(ValueId::new([1; 32]), RevisionSequence::new(invalid))],
+				)],
+			};
+			let record = encode_revision_record(&manifest);
+			let RecordKey::Revision(id) = record.key() else {
+				panic!("manifest should produce a revision record");
+			};
+			let error = decode_revision_record(id, record.bytes())
+				.expect_err("invalid generation sequence should be rejected");
+			assert!(matches!(
+				error.downcast_ref::<ManifestDecodeError>(),
+				Some(ManifestDecodeError::InvalidGenerationSequence { generation, .. })
+					if generation.get() == invalid,
+			));
+		}
+	}
+
+	#[test]
+	fn manifest_bytes_must_be_complete_and_match_their_revision_key() {
+		let record = encode_revision_record(&sample_manifest());
+		let (_, bytes) = record.into_parts();
+
+		let expected = RevisionId::new([0x99; 32]);
+		let error = decode_revision_record(expected, &bytes)
+			.expect_err("different revision identity should be rejected");
+		assert!(matches!(
+			error.downcast_ref::<StorageCorruption>(),
+			Some(StorageCorruption::RevisionIdentityMismatch {
+				expected: declared,
+				actual,
+			}) if *declared == expected && *actual == RevisionId::of_manifest(&bytes),
+		));
+
+		let mut trailing = bytes.to_vec();
+		trailing.push(0);
+		let id = RevisionId::of_manifest(&trailing);
+		let error =
+			decode_revision_record(id, &trailing).expect_err("trailing bytes should be rejected");
+		assert!(matches!(
+			error.downcast_ref::<ManifestDecodeError>(),
+			Some(ManifestDecodeError::TrailingBytes { remaining: 1 }),
+		));
+
+		let truncated = &bytes[..bytes.len() - 1];
+		let id = RevisionId::of_manifest(truncated);
+		let error =
+			decode_revision_record(id, truncated).expect_err("truncated bytes should be rejected");
+		assert!(matches!(
+			error.downcast_ref::<ManifestDecodeError>(),
+			Some(ManifestDecodeError::UnexpectedEnd { .. }),
+		));
+	}
 }

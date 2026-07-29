@@ -9,8 +9,9 @@
 //! outputs, allowing caller-defined roots to compose splitting pipelines
 //! without rematerializing their final artifacts. A backend-neutral storage
 //! contract, in-memory adapter, typed artifact payload codecs, canonical output
-//! codecs, and semantic-record validation are available independently;
-//! compiler integration and durable adapters follow in later slices.
+//! codecs, semantic-record validation, and a canonical revision-manifest codec
+//! are available independently; compiler integration and durable adapters
+//! follow in later slices.
 
 mod compiler;
 mod execution;

@@ -3784,6 +3784,68 @@ Review gate:
 - reject non-canonical bytes even when the selected decoder accepts them; and
 - retain all existing storage-adapter and compiler behavior.
 
+#### Stage 7.20: canonical revision manifest codec
+
+Replace the incomplete internal manifest encoder with a versioned, type-neutral value and strict
+decoder before revision records participate in storage. One manifest contains its
+`RevisionSequence` and a strictly `ServiceId`-ordered list of:
+
+- `ServiceId`;
+- service-state `CodecId`;
+- service-state `ValueId`;
+- `ObservationEpoch`; and
+- strictly `ValueId`-ordered dependency generations.
+
+The version-one byte layout is:
+
+```text
+manifest :=
+    b"pulsars-compiler-revision-manifest"
+    u64_le(format_version)
+    u64_le(revision_sequence)
+    u64_le(service_count)
+    service*
+
+service :=
+    service_id[32]
+    state_codec_id[32]
+    state_value_id[32]
+    observation_epoch[32]
+    u64_le(generation_count)
+    generation*
+
+generation :=
+    dependency_value_id[32]
+    u64_le(invalidation_sequence)
+```
+
+Generation entries are present only after an invalidation, so their sequences must be nonzero and
+no greater than the manifest sequence. The decoder rejects duplicate or descending identities,
+unsupported versions, count overflow, truncation, and trailing bytes, then requires exact
+canonical re-encoding.
+
+Canonical bytes are stored under `RecordKey::Revision(RevisionId)`. `RevisionId` is not embedded
+inside its own manifest: the compiler recomputes it from the complete canonical bytes and compares
+it with the record key. A mismatch is structured `StorageCorruption`. Each service triple
+`(ServiceId, CodecId, ValueId)` references a separate service-state record; state payloads are not
+embedded in the manifest.
+
+This corrected layout remains format version one because no durable compiler integration has
+consumed the prior incomplete internal encoder. The slice changes no storage I/O, typed
+service-state hydration, compiler construction, or publication behavior.
+
+Review gate:
+
+- prove the fixed byte offsets with a complete annotated fixture;
+- include every service state's exact codec identity;
+- round-trip one canonical manifest;
+- reject unordered or duplicate services and dependency generations;
+- reject zero and future generation sequences;
+- reject truncation and trailing bytes;
+- reject canonical bytes addressed by a different `RevisionId`;
+- embed neither `RevisionId` nor service-state payload bytes; and
+- retain all existing revision, mutation, and storage behavior.
+
 Stage 7 review gate:
 
 - accept its reachability, publication, corruption, and concurrent-update semantics independently

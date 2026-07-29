@@ -328,6 +328,14 @@ pub enum StorageCorruption {
 		/// Semantic key whose bytes were not canonical.
 		key: RecordKey,
 	},
+	/// Canonical manifest bytes do not have the revision identity used to address them.
+	#[error("revision record declares {expected} but its canonical bytes identify {actual}")]
+	RevisionIdentityMismatch {
+		/// Revision identity used to address the manifest.
+		expected: RevisionId,
+		/// Revision identity reconstructed from the manifest bytes.
+		actual: RevisionId,
+	},
 }
 
 /// Cloneable contextual error produced by storage access or record validation.
