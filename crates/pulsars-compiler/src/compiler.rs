@@ -9,7 +9,7 @@ use thiserror::Error;
 
 use crate::{
 	execution::{ContentStore, ErasedResolver, ErasedValue, TypedResolver},
-	revision::{ErasedServiceState, Revision},
+	revision::{ErasedServiceState, ErasedServiceStateCodec, Revision},
 	ImplementationId, InputValue, OutputValue, Query, QueryId, QueryShape, Resolver, RevisionId,
 	Service, ServiceId,
 };
@@ -156,6 +156,7 @@ impl CompilerBuilder {
 		let inner = Arc::new(CompilerInner {
 			ready: AtomicBool::new(false),
 			services: OnceLock::new(),
+			service_state_codecs: OnceLock::new(),
 			current: OnceLock::new(),
 			writer: Mutex::new(()),
 			resolvers,
@@ -166,6 +167,7 @@ impl CompilerBuilder {
 		};
 
 		let mut services = HashMap::new();
+		let mut service_state_codecs = HashMap::new();
 		let mut service_states = Vec::new();
 		for factory in state.services {
 			let service_name = factory.service_name();
@@ -176,12 +178,17 @@ impl CompilerBuilder {
 					source,
 				})?;
 			services.insert(created.service_type, created.runtime);
+			service_state_codecs.insert(created.state_codec.service_id(), created.state_codec);
 			service_states.push(created.state);
 		}
 
 		assert!(
 			inner.services.set(services).is_ok(),
 			"service registry is initialized exactly once",
+		);
+		assert!(
+			inner.service_state_codecs.set(service_state_codecs).is_ok(),
+			"service state codec registry is initialized exactly once",
 		);
 		assert!(
 			inner
@@ -302,6 +309,16 @@ impl Compiler {
 	fn service_state<S: Service>(&self) -> Option<Arc<S::State>> {
 		self.current_revision().state::<S>()
 	}
+
+	#[cfg(test)]
+	fn service_state_codec<S: Service>(&self) -> Option<ErasedServiceStateCodec> {
+		self
+			.inner
+			.service_state_codecs
+			.get()?
+			.get(&S::SERVICE_ID)
+			.copied()
+	}
 }
 
 /// Non-owning compiler handle retained by compiler-owned services.
@@ -325,6 +342,7 @@ impl WeakCompiler {
 pub(crate) struct CompilerInner {
 	ready: AtomicBool,
 	services: OnceLock<HashMap<TypeId, Arc<ErasedValue>>>,
+	pub(crate) service_state_codecs: OnceLock<HashMap<ServiceId, ErasedServiceStateCodec>>,
 	pub(crate) current: OnceLock<RwLock<Arc<Revision>>>,
 	pub(crate) writer: Mutex<()>,
 	pub(crate) resolvers: HashMap<QueryId, ResolverEntry>,
@@ -415,6 +433,7 @@ impl<S: Service> ErasedServiceFactory for ServiceFactory<S> {
 		Ok(CreatedService {
 			service_type: TypeId::of::<S>(),
 			runtime: Arc::new(runtime),
+			state_codec: ErasedServiceStateCodec::new::<S>(),
 			state: ErasedServiceState::new::<S>(state),
 		})
 	}
@@ -423,6 +442,7 @@ impl<S: Service> ErasedServiceFactory for ServiceFactory<S> {
 struct CreatedService {
 	service_type: TypeId,
 	runtime: Arc<ErasedValue>,
+	state_codec: ErasedServiceStateCodec,
 	state: ErasedServiceState,
 }
 
@@ -435,8 +455,9 @@ mod tests {
 	use super::{BuildError, Compiler, ResolverImplementation};
 	use crate::{
 		Artifact, ArtifactOutput, ContentId, Entity, EntityId, Input, InputValue, Many, Output,
-		OutputMaterializer, OutputValue, Query, ResolveError, RevisionId, SchemaId, Service, ServiceId,
-		Set, ShapeId, Transient, ValueId, ValueIdentity, WeakCompiler,
+		OutputMaterializer, OutputValue, PersistableValue, Query, ResolveError, RevisionId, SchemaId,
+		Service, ServiceId, Set, ShapeId, StorageCorruption, Transient, ValueId, ValueIdentity,
+		WeakCompiler,
 	};
 
 	#[derive(Clone)]
@@ -598,6 +619,41 @@ mod tests {
 			.build()
 			.expect("empty compiler should build");
 		assert!(compiler.service::<TestService>().is_none());
+	}
+
+	#[test]
+	fn registered_service_state_codecs_hydrate_through_type_erasure() {
+		let mut builder = Compiler::builder();
+		builder.service::<TestService>(None);
+		let compiler = builder.build().expect("compiler should build");
+		let codec = compiler
+			.service_state_codec::<TestService>()
+			.expect("registered service should retain its state codec");
+
+		assert_eq!(codec.service_id(), TestService::SERVICE_ID);
+		assert_eq!(codec.codec_id(), <String as PersistableValue>::CODEC_ID);
+
+		let restored = String::from("restored");
+		let hydrated = codec
+			.decode(restored.value_id(), &restored.encode())
+			.expect("canonical state should hydrate");
+		assert_eq!(
+			hydrated
+				.typed::<TestService>()
+				.expect("hydrated state should retain its concrete type")
+				.as_str(),
+			"restored",
+		);
+
+		let error = match codec.decode(restored.value_id(), &[0xff]) {
+			Ok(_) => panic!("invalid UTF-8 should fail"),
+			Err(error) => error,
+		};
+		assert!(matches!(
+			error.downcast_ref::<StorageCorruption>(),
+			Some(StorageCorruption::Decode { .. }),
+		));
+		assert!(error.is::<std::string::FromUtf8Error>());
 	}
 
 	#[test]

@@ -3846,6 +3846,48 @@ Review gate:
 - embed neither `RevisionId` nor service-state payload bytes; and
 - retain all existing revision, mutation, and storage behavior.
 
+#### Stage 7.21: erased typed service-state hydration
+
+Retain one private hydration descriptor for every registered service:
+
+```rust
+struct ServiceStateCodec {
+    service: ServiceId,
+    codec: CodecId,
+    decode: fn(
+        expected: ValueId,
+        bytes: &[u8],
+    ) -> Result<ErasedServiceState, StorageError>,
+}
+```
+
+`builder.service::<S>()` derives the descriptor from `S::SERVICE_ID`,
+`S::State::CODEC_ID`, and a monomorphized decoder which delegates to the typed service-state record
+validator before wrapping the result as `ErasedServiceState`. The completed compiler retains these
+descriptors by `ServiceId`, independently of its `TypeId`-keyed runtime-service registry. This
+provides the manifest-facing durable lookup while preserving ordinary `compiler.service::<S>()`
+and `revision.state::<S>()` access.
+
+A later storage-aware build will compare each manifest service and codec with this registry before
+loading and decoding its referenced state record. An unknown or missing registered service, or a
+well-formed manifest naming a state codec unsupported by the current service implementation, is a
+compiler compatibility failure rather than `StorageCorruption`. Multiple historical codecs and
+state migration remain a future service-level extension.
+
+This slice changes no public service authoring API, performs no storage I/O, makes no compiler
+future asynchronous, and continues constructing the initial in-memory revision exactly as before.
+
+Review gate:
+
+- retain one descriptor for every successfully constructed service;
+- key hydration descriptors by durable `ServiceId`;
+- expose the exact registered state `CodecId` internally;
+- hydrate canonical bytes into the correct erased concrete state;
+- preserve typed revision-state downcasting;
+- retain both structured corruption and the concrete state decode error;
+- retain empty, failed, and duplicate service construction behavior; and
+- add no storage read or asynchronous builder transition.
+
 Stage 7 review gate:
 
 - accept its reachability, publication, corruption, and concurrent-update semantics independently

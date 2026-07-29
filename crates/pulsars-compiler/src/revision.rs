@@ -5,6 +5,7 @@ use std::sync::Arc;
 use thiserror::Error;
 
 use crate::execution::{ErasedValue, ExecutionState};
+use crate::records::decode_service_state_record;
 use crate::{
 	CodecId, DependencyGeneration, EncodedRecord, ObservationEpoch, PersistableValue, RecordKey,
 	RevisionId, RevisionSequence, Service, ServiceId, StorageCorruption, StorageError, ValueId,
@@ -43,6 +44,49 @@ impl ErasedServiceState {
 
 	pub(crate) fn typed<S: Service>(&self) -> Option<Arc<S::State>> {
 		self.value.clone().downcast().ok()
+	}
+}
+
+#[allow(
+	dead_code,
+	reason = "retained by the compiler for durable service-state hydration"
+)]
+#[derive(Clone, Copy)]
+pub(crate) struct ErasedServiceStateCodec {
+	service_id: ServiceId,
+	codec_id: CodecId,
+	decode: fn(ValueId, &[u8]) -> Result<ErasedServiceState, StorageError>,
+}
+
+#[allow(
+	dead_code,
+	reason = "retained by the compiler for durable service-state hydration"
+)]
+impl ErasedServiceStateCodec {
+	pub(crate) fn new<S: Service>() -> Self {
+		Self {
+			service_id: S::SERVICE_ID,
+			codec_id: S::State::CODEC_ID,
+			decode: |expected, bytes| {
+				decode_service_state_record::<S>(expected, bytes).map(ErasedServiceState::new::<S>)
+			},
+		}
+	}
+
+	pub(crate) const fn service_id(self) -> ServiceId {
+		self.service_id
+	}
+
+	pub(crate) const fn codec_id(self) -> CodecId {
+		self.codec_id
+	}
+
+	pub(crate) fn decode(
+		self,
+		expected: ValueId,
+		bytes: &[u8],
+	) -> Result<ErasedServiceState, StorageError> {
+		(self.decode)(expected, bytes)
 	}
 }
 
