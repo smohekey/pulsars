@@ -11,8 +11,8 @@ use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 
 use pulsars_compiler::{
-	invoke, load, Artifact, Compiler, ContentId, Entity, EntityId, Input, InputValue, Output,
-	OutputMaterializer, OutputValue, Query, QueryShape, ResolveError, SchemaId, Set, ShapeId,
+	invoke, load, Artifact, ArtifactOutput, Compiler, ContentId, Entity, EntityId, Input, InputValue,
+	Output, OutputMaterializer, OutputValue, Query, QueryShape, ResolveError, SchemaId, Set, ShapeId,
 	Transient, ValueId, ValueIdentity,
 };
 
@@ -84,6 +84,8 @@ macro_rules! text_artifact {
 		}
 
 		impl OutputValue for $type {
+			type Persistence = ArtifactOutput;
+
 			const SHAPE_ID: ShapeId = ShapeId::artifact(Self::SCHEMA_ID);
 			type Resolved = Entity<Self>;
 
@@ -135,6 +137,8 @@ impl InputValue for ModuleGraph {
 }
 
 impl OutputValue for ModuleGraph {
+	type Persistence = ArtifactOutput;
+
 	const SHAPE_ID: ShapeId = ShapeId::artifact(Self::SCHEMA_ID);
 	type Resolved = Entity<Self>;
 

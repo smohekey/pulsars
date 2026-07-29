@@ -8,13 +8,15 @@
 //! observation-continuity reset. Resolvers may forward already-resolved
 //! outputs, allowing caller-defined roots to compose splitting pipelines
 //! without rematerializing their final artifacts. A backend-neutral storage
-//! contract and in-memory adapter are available independently; compiler
-//! integration and durable adapters follow in later slices.
+//! contract, in-memory adapter, and canonical typed output codecs are available
+//! independently; compiler integration and durable adapters follow in later
+//! slices.
 
 mod compiler;
 mod execution;
 mod identity;
 mod mutation;
+mod output_persistence;
 mod query;
 mod revision;
 mod service;
@@ -32,6 +34,7 @@ pub use self::{
 		ObservationEpoch, QueryId, RevisionId, RevisionSequence, SchemaId, ServiceId, ShapeId, ValueId,
 	},
 	mutation::{MutateError, Mutation, PublishError, ServiceUpdateError},
+	output_persistence::{ArtifactOutput, CompositeOutput, InlineOutput, OutputPersistence},
 	query::{Input, Output, Query, QueryShape, Resolver},
 	service::{DependencyKey, MutableService, Observations, Service, ServiceAccessError},
 	storage::{

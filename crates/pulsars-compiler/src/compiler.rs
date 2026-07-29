@@ -434,9 +434,9 @@ mod tests {
 
 	use super::{BuildError, Compiler, ResolverImplementation};
 	use crate::{
-		Artifact, ContentId, Entity, EntityId, Input, InputValue, Many, Output, OutputMaterializer,
-		OutputValue, Query, ResolveError, RevisionId, SchemaId, Service, ServiceId, Set, ShapeId,
-		Transient, ValueId, ValueIdentity, WeakCompiler,
+		Artifact, ArtifactOutput, ContentId, Entity, EntityId, Input, InputValue, Many, Output,
+		OutputMaterializer, OutputValue, Query, ResolveError, RevisionId, SchemaId, Service, ServiceId,
+		Set, ShapeId, Transient, ValueId, ValueIdentity, WeakCompiler,
 	};
 
 	#[derive(Clone)]
@@ -464,6 +464,8 @@ mod tests {
 	}
 
 	impl OutputValue for Source {
+		type Persistence = ArtifactOutput;
+
 		const SHAPE_ID: ShapeId = ShapeId::artifact(Self::SCHEMA_ID);
 		type Resolved = Entity<Self>;
 
@@ -500,6 +502,8 @@ mod tests {
 	}
 
 	impl OutputValue for Ast {
+		type Persistence = ArtifactOutput;
+
 		const SHAPE_ID: ShapeId = ShapeId::artifact(Self::SCHEMA_ID);
 		type Resolved = Entity<Self>;
 

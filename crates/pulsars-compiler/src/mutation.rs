@@ -364,6 +364,8 @@ mod tests {
 	}
 
 	impl OutputValue for Source {
+		type Persistence = crate::ArtifactOutput;
+
 		const SHAPE_ID: ShapeId = ShapeId::artifact(Self::SCHEMA_ID);
 		type Resolved = Entity<Self>;
 

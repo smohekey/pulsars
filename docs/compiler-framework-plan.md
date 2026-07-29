@@ -1131,6 +1131,8 @@ Output shape and resolved representation are related by `OutputValue`:
 
 ```rust
 trait OutputValue: ValueIdentity + Clone + Send + Sync + 'static {
+    type Persistence: OutputPersistence<Self>;
+
     const SHAPE_ID: ShapeId;
 
     type Resolved: ValueIdentity + Clone + Send + Sync + 'static;
@@ -1159,6 +1161,8 @@ while scalar-like values remain inline.
 
 ```rust
 impl OutputValue for Ast {
+    type Persistence = ArtifactOutput;
+
     const SHAPE_ID: ShapeId = ShapeId::artifact(Self::SCHEMA_ID);
 
     type Resolved = Entity<Self>;
@@ -1172,6 +1176,8 @@ impl OutputValue for Ast {
 }
 
 impl OutputValue for bool {
+    type Persistence = InlineOutput;
+
     const SHAPE_ID: ShapeId = ShapeId::BOOL;
 
     type Resolved = bool;
@@ -1185,6 +1191,8 @@ impl OutputValue for bool {
 }
 
 impl OutputValue for u32 {
+    type Persistence = InlineOutput;
+
     const SHAPE_ID: ShapeId = ShapeId::U32;
 
     type Resolved = u32;
@@ -1203,18 +1211,24 @@ struct Many<T>(std::sync::Arc<[T]>);
 struct Set<T>(std::sync::Arc<[T]>);
 
 impl<A: OutputValue, B: OutputValue> OutputValue for (A, B) {
+    type Persistence = CompositeOutput;
+
     const SHAPE_ID: ShapeId = ShapeId::tuple(&[A::SHAPE_ID, B::SHAPE_ID]);
 
     type Resolved = (A::Resolved, B::Resolved);
 }
 
 impl<T: OutputValue> OutputValue for Many<T> {
+    type Persistence = CompositeOutput;
+
     const SHAPE_ID: ShapeId = ShapeId::many(T::SHAPE_ID);
 
     type Resolved = Many<T::Resolved>;
 }
 
 impl<T: OutputValue> OutputValue for Set<T> {
+    type Persistence = CompositeOutput;
+
     const SHAPE_ID: ShapeId = ShapeId::set(T::SHAPE_ID);
 
     type Resolved = Set<T::Resolved>;
@@ -1232,15 +1246,21 @@ For example, `Output<Ast>` contains the produced `Ast`, while successful invocat
 `Output<Set<Ast>>` resolves to a canonically ordered, duplicate-free `Set<Entity<Ast>>`.
 
 `ValueIdentity` supplies stable incremental identity, while each `OutputValue` implementation
-supplies the engine's recursive materialization behavior. Entity-backed produced leaves are
-content-addressed and interned, then associated with the stable output entity identities owned by
-that resolver invocation; inline leaves retain their canonical scalar identity. On a rerun the
-output entity IDs remain stable while their revisioned `ContentId`s may change. Materialization
-happens only after the complete resolver returns `Ok(Output<O>)`, and the engine publishes the
-resolution memo only after the entire shape materializes successfully. A resolver error therefore
-cannot expose a partial output. Persistence remains independent. A non-persistable inline result is
-valid in memory but must be recomputed after restart when no durable representation can reconstruct
-it.
+supplies the engine's recursive materialization behavior and selects one sealed persistence
+descriptor for its resolved shape. Entity-backed produced leaves are content-addressed and
+interned, then associated with the stable output entity identities owned by that resolver
+invocation; inline leaves retain their canonical scalar identity. On a rerun the output entity IDs
+remain stable while their revisioned `ContentId`s may change. Materialization happens only after
+the complete resolver returns `Ok(Output<O>)`, and the engine publishes the resolution memo only
+after the entire shape materializes successfully. A resolver error therefore cannot expose a
+partial output.
+
+Output persistence is all-or-nothing for the complete resolved shape. `InlineOutput` delegates to
+the leaf's `PersistableValue` codec, `ArtifactOutput` records the stable `EntityId` only when the
+artifact selects `Durable`, and `CompositeOutput` recursively frames framework-owned `Option`,
+tuple, `Many`, and `Set` shapes. `Transient` remains available for unsupported custom shapes. A
+transient leaf makes its enclosing output transient, so the output remains valid in memory but must
+be recomputed after restart.
 
 Input shape and resolved representation are described separately by `InputValue` because inputs
 also have selection and aggregation semantics:
@@ -3662,6 +3682,42 @@ Review gate:
 - prove repeated encoding is deterministic;
 - prove signed, unsigned, and boolean codec identities remain distinct; and
 - retain shared semantic and codec identities for `String` and `Arc<str>`.
+
+#### Stage 7.17: canonical recursive output codecs
+
+Add a sealed persistence descriptor to every `OutputValue` and implement the framework-owned
+encoding of complete resolved output shapes:
+
+- `InlineOutput` for persistable scalar-like leaves;
+- `ArtifactOutput` for stable entity handles whose artifact selects `Durable`;
+- `CompositeOutput` for `Option`, tuples, `Many`, and `Set`;
+- `Transient` for unsupported custom shapes and artifacts without durable payloads;
+- all-or-nothing persistence when any recursive child is transient; and
+- recursive output `CodecId` derivation from the output `ShapeId`, framework format version, and
+  child codec identities.
+
+The canonical payload uses a length-prefixed leaf codec value, a fixed-width `EntityId` for an
+artifact handle, a zero-or-one option tag, an element count followed by recursively encoded
+members for collections, and declaration order for tuple fields. Decoding must consume the entire
+payload. Stored `Set` members must already be in strict `ValueId` order with no duplicate
+identities; malformed order is corruption rather than silently canonicalized input.
+
+An output codec mismatch is a stale memo candidate and therefore returns a cache miss without
+decoding its bytes. A structurally malformed payload or leaf-codec failure is corruption. Artifact
+payload bytes remain separate immutable records and are not embedded in this output encoding.
+This slice supplies the typed codec substrate only: compiler execution still performs no storage
+load or store.
+
+Review gate:
+
+- round-trip scalar, durable-artifact, optional, tuple, `Many`, and `Set` outputs;
+- prove repeated encoding and recursive codec identity are deterministic;
+- distinguish output shapes with different structural semantics;
+- make a transient leaf render the complete output transient;
+- treat a codec mismatch as a cache miss;
+- reject invalid option tags, truncation, trailing bytes, and non-canonical set membership;
+- preserve concrete leaf decode failures; and
+- retain all existing in-process query, mutation, and cutoff behavior.
 
 Stage 7 review gate:
 

@@ -171,6 +171,16 @@ impl CodecId {
 		hasher.write_u64(version);
 		Self(hasher.finish())
 	}
+
+	pub(crate) fn output(shape: ShapeId, children: &[Self]) -> Self {
+		let mut hasher = StableHasher::new(b"pulsars/compiler/output-codec/v1");
+		hasher.write_bytes(shape.as_bytes());
+		hasher.write_u64(children.len() as u64);
+		for child in children {
+			hasher.write_bytes(child.as_bytes());
+		}
+		Self(hasher.finish())
+	}
 }
 
 impl ShapeId {

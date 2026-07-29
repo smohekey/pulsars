@@ -7,7 +7,8 @@ use std::sync::Arc;
 use thiserror::Error;
 
 use crate::{
-	CodecId, ContentId, EntityId, OutputMaterializer, ResolveError, SchemaId, ShapeId, ValueId,
+	CodecId, CompositeOutput, ContentId, EntityId, InlineOutput, OutputMaterializer,
+	OutputPersistence, ResolveError, SchemaId, ShapeId, ValueId,
 };
 
 /// Stable incremental identity shared by values, entities, and composites.
@@ -88,7 +89,11 @@ pub trait PersistableArtifact: Artifact + PersistableValue {}
 impl<T> PersistableArtifact for T where T: Artifact + PersistableValue {}
 
 mod persistence {
-	pub trait Sealed<T: super::Artifact> {}
+	use crate::CodecId;
+
+	pub trait Sealed<T: super::Artifact> {
+		const CODEC_ID: Option<CodecId>;
+	}
 }
 
 /// Sealed persistence policy accepted by one artifact type.
@@ -96,17 +101,27 @@ mod persistence {
 /// Artifact implementations select either [`Transient`] or [`Durable`].
 /// `Durable` is available only when the artifact also implements
 /// [`PersistableArtifact`].
-pub trait ArtifactPersistence<T: Artifact>: persistence::Sealed<T> + Send + Sync + 'static {}
+pub trait ArtifactPersistence<T: Artifact>: persistence::Sealed<T> + Send + Sync + 'static {
+	/// Codec selected by this policy, or `None` for transient artifacts.
+	#[doc(hidden)]
+	const CODEC_ID: Option<CodecId>;
+}
 
 impl<T, P> ArtifactPersistence<T> for P
 where
 	T: Artifact,
 	P: persistence::Sealed<T> + Send + Sync + 'static,
 {
+	const CODEC_ID: Option<CodecId> = <P as persistence::Sealed<T>>::CODEC_ID;
 }
 
-impl<T: Artifact> persistence::Sealed<T> for Transient {}
-impl<T: PersistableArtifact> persistence::Sealed<T> for Durable {}
+impl<T: Artifact> persistence::Sealed<T> for Transient {
+	const CODEC_ID: Option<CodecId> = None;
+}
+
+impl<T: PersistableArtifact> persistence::Sealed<T> for Durable {
+	const CODEC_ID: Option<CodecId> = Some(T::CODEC_ID);
+}
 
 /// Decode failure for framework-defined persistable scalar values.
 #[derive(Debug, Error)]
@@ -214,6 +229,9 @@ pub trait InputValue: Clone + Send + Sync + 'static {
 
 /// Value shape produced by a successful resolver.
 pub trait OutputValue: ValueIdentity + Clone + Send + Sync + 'static {
+	/// Canonical durable-output policy for this complete shape.
+	type Persistence: OutputPersistence<Self>;
+
 	/// Stable identity of this complete output shape.
 	const SHAPE_ID: ShapeId;
 
@@ -303,6 +321,8 @@ impl<T: InputValue> InputValue for Many<T> {
 }
 
 impl<T: OutputValue> OutputValue for Many<T> {
+	type Persistence = CompositeOutput;
+
 	const SHAPE_ID: ShapeId = ShapeId::composite("many", &[T::SHAPE_ID]);
 	type Resolved = Many<T::Resolved>;
 
@@ -407,6 +427,8 @@ impl<T: InputValue> InputValue for Set<T> {
 }
 
 impl<T: OutputValue> OutputValue for Set<T> {
+	type Persistence = CompositeOutput;
+
 	const SHAPE_ID: ShapeId = ShapeId::composite("set", &[T::SHAPE_ID]);
 	type Resolved = Set<T::Resolved>;
 
@@ -441,6 +463,8 @@ impl<T: InputValue> InputValue for Option<T> {
 }
 
 impl<T: OutputValue> OutputValue for Option<T> {
+	type Persistence = CompositeOutput;
+
 	const SHAPE_ID: ShapeId = ShapeId::composite("option", &[T::SHAPE_ID]);
 	type Resolved = Option<T::Resolved>;
 
@@ -479,6 +503,8 @@ macro_rules! scalar_value {
 		}
 
 		impl OutputValue for $type {
+			type Persistence = InlineOutput;
+
 			const SHAPE_ID: ShapeId = ShapeId::named($shape);
 			type Resolved = Self;
 
@@ -594,6 +620,8 @@ impl InputValue for String {
 }
 
 impl OutputValue for String {
+	type Persistence = InlineOutput;
+
 	const SHAPE_ID: ShapeId = ShapeId::named("pulsars/compiler/shape/string/v1");
 	type Resolved = Self;
 
@@ -628,6 +656,8 @@ impl InputValue for Arc<str> {
 }
 
 impl OutputValue for Arc<str> {
+	type Persistence = InlineOutput;
+
 	const SHAPE_ID: ShapeId = ShapeId::named("pulsars/compiler/shape/string/v1");
 	type Resolved = Self;
 
@@ -662,6 +692,8 @@ impl InputValue for Arc<[u8]> {
 }
 
 impl OutputValue for Arc<[u8]> {
+	type Persistence = InlineOutput;
+
 	const SHAPE_ID: ShapeId = ShapeId::named("pulsars/compiler/shape/bytes/v1");
 	type Resolved = Self;
 
@@ -704,6 +736,8 @@ macro_rules! tuple_value {
 		}
 
 		impl<$($type: OutputValue),+> OutputValue for ($($type,)+) {
+			type Persistence = CompositeOutput;
+
 			const SHAPE_ID: ShapeId = ShapeId::composite(
 				concat!("tuple/", $domain),
 				&[$($type::SHAPE_ID),+],

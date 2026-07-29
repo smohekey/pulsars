@@ -1337,9 +1337,9 @@ mod tests {
 		ResolveError,
 	};
 	use crate::{
-		Artifact, Compiler, ContentId, Entity, EntityId, Input, InputValue, InvocationId, Many, Output,
-		OutputValue, Query, QueryShape, ResolverImplementation, SchemaId, Set, ShapeId, Transient,
-		ValueId, ValueIdentity,
+		Artifact, ArtifactOutput, Compiler, ContentId, Entity, EntityId, Input, InputValue,
+		InvocationId, Many, Output, OutputValue, Query, QueryShape, ResolverImplementation, SchemaId,
+		Set, ShapeId, Transient, ValueId, ValueIdentity,
 	};
 
 	fn block_on<F: Future>(future: F) -> F::Output {
@@ -1378,6 +1378,8 @@ mod tests {
 			}
 
 			impl OutputValue for $type {
+				type Persistence = ArtifactOutput;
+
 				const SHAPE_ID: ShapeId = ShapeId::artifact(Self::SCHEMA_ID);
 				type Resolved = Entity<Self>;
 
