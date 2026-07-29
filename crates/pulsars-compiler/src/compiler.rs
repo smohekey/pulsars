@@ -4,7 +4,7 @@ use std::error::Error;
 use std::future::Future;
 use std::marker::PhantomData;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
+use std::sync::{Arc, OnceLock, RwLock, Weak};
 
 use thiserror::Error;
 
@@ -14,6 +14,7 @@ use crate::{
 		decode_revision_record, ErasedServiceState, ErasedServiceStateCodec, Revision, RevisionManifest,
 	},
 	storage::{erase_storage, ErasedStorage},
+	writer_gate::WriterGate,
 	CodecId, ImplementationId, InputValue, MemoryStorage, OutputValue, PublishOutcome, Query,
 	QueryId, QueryShape, RecordKey, Resolver, RevisionId, Service, ServiceId, Storage,
 	StorageCorruption, StorageError, StoreOutcome,
@@ -218,7 +219,7 @@ impl CompilerBuilder {
 			services: OnceLock::new(),
 			service_state_codecs: OnceLock::new(),
 			current: OnceLock::new(),
-			writer: Mutex::new(()),
+			writer: WriterGate::default(),
 			resolvers,
 			contents: ContentStore::default(),
 			storage: state.storage,
@@ -534,7 +535,7 @@ pub(crate) struct CompilerInner {
 	services: OnceLock<HashMap<TypeId, Arc<ErasedValue>>>,
 	pub(crate) service_state_codecs: OnceLock<BTreeMap<ServiceId, ErasedServiceStateCodec>>,
 	pub(crate) current: OnceLock<RwLock<Arc<Revision>>>,
-	pub(crate) writer: Mutex<()>,
+	pub(crate) writer: WriterGate,
 	pub(crate) resolvers: HashMap<QueryId, ResolverEntry>,
 	pub(crate) contents: ContentStore,
 	pub(crate) storage: Arc<dyn ErasedStorage>,

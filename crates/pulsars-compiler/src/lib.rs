@@ -12,8 +12,10 @@
 //! codecs, semantic-record validation, and a canonical revision-manifest codec
 //! support storage-aware compiler construction: a build creates or reopens one
 //! scoped history and hydrates registered service state before becoming
-//! available. Durable mutation publication, memo reuse, artifact loading, and
-//! non-memory adapters follow in later slices.
+//! available. Mutations use a runtime-neutral asynchronous writer gate while
+//! preserving synchronous callbacks and serialized base selection. Durable
+//! mutation publication, memo reuse, artifact loading, and non-memory adapters
+//! follow in later slices.
 
 mod compiler;
 mod execution;
@@ -26,6 +28,7 @@ mod revision;
 mod service;
 mod storage;
 mod value;
+mod writer_gate;
 
 pub use self::{
 	compiler::{

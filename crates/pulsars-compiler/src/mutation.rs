@@ -182,11 +182,7 @@ impl Compiler {
 		R: Send,
 		E: Error + Send + Sync + 'static,
 	{
-		let _writer = self
-			.inner
-			.writer
-			.lock()
-			.unwrap_or_else(std::sync::PoisonError::into_inner);
+		let _writer = self.inner.writer.acquire().await;
 		let base = self.current_revision();
 		let mut mutation = Mutation::new(self, base.clone());
 		let output = callback(&mut mutation).map_err(MutateError::Callback)?;

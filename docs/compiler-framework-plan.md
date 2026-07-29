@@ -3948,6 +3948,45 @@ Review gate:
 - initialize process-local execution state empty on reopen; and
 - retain all existing service, resolver, query, and mutation behavior.
 
+#### Stage 7.23: runtime-neutral asynchronous writer gate
+
+Replace the mutation path's blocking writer mutex with a private FIFO asynchronous gate. The gate
+uses a standard mutex only while inspecting or changing its short-lived queue state. Once acquired,
+a logical `WriterPermit` contains no mutex guard, is `Send`, and may remain alive across storage
+await points:
+
+```rust
+let _writer = compiler.writer.acquire().await;
+
+compiler.preflight().await?;
+let candidate = compiler.stage(callback)?;
+compiler.store(&candidate).await?;
+compiler.publish(&candidate).await?;
+```
+
+An acquisition future registers its current `Waker` when the permit is held. Releasing a permit
+wakes the front waiter. A newly polled writer cannot bypass queued writers, and dropping a queued
+acquisition removes it; cancelling the front waiter while the gate is available wakes its
+successor. Dropping a held permit always releases the gate. These rules make ordinary future
+cancellation safe without introducing a Tokio, async-std, or executor-specific dependency.
+
+The gate remains compiler-private synchronization machinery. This checkpoint changes only local
+mutation acquisition: callbacks still run synchronously, revisions still publish to the current
+process exactly as before, and durable record writes, preflight refresh, compare-and-swap
+publication, and conflict refresh remain later slices.
+
+Review gate:
+
+- hold no `std::sync::MutexGuard` across an await point;
+- return a `Send` acquisition future and logical permit;
+- acquire queued writers in FIFO order;
+- prevent newly arriving writers from bypassing the queue;
+- remove cancelled waiters and wake a newly exposed front waiter;
+- release ownership when a held permit is dropped;
+- retain poison recovery for short internal mutex operations;
+- add no public API or asynchronous runtime dependency; and
+- preserve serialized base selection and all existing mutation behavior.
+
 Stage 7 review gate:
 
 - accept its reachability, publication, corruption, and concurrent-update semantics independently
