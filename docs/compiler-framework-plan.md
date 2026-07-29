@@ -4519,6 +4519,65 @@ Review gate:
 - defer recipe reclamation, a strong hydration LRU, public cache instrumentation, and durable
   compaction.
 
+#### Stage 7.34: observational compiler statistics
+
+Expose one read-only `Compiler::stats() -> CompilerStats` snapshot without callbacks, an async
+runtime, or integration with a particular logging or metrics crate. Statistics are operational
+state: reading or updating them never enters revision identity, dependency capture, invalidation,
+or durable storage. In particular, statistics are not compiler services because services describe
+semantic inputs and runtime capabilities visible to the compiler graph.
+
+Separate cumulative activity from current usage:
+
+```rust
+let before = compiler.stats();
+let executable = compiler
+    .invoke::<Query<BuildRequest, Executable>>(request)
+    .await?;
+let activity = compiler.stats().since(&before);
+```
+
+`CompilerStats::since` subtracts only cumulative counters with saturating arithmetic and returns
+`CompilerActivity`; it does not subtract usage gauges. The snapshot groups current memo retention,
+content retention, and stable producer-recipe retention independently. Each subsystem produces a
+coherent local snapshot using its existing synchronization, but the complete compiler snapshot is
+observational rather than a transaction: compilation may progress between sampling subsystems.
+
+Resolution activity distinguishes requests satisfied by current local memos, in-flight leaders,
+validated predecessor candidates, validated durable candidates, and actual calls into user
+resolver code. Candidate attempts count only when validation or durable lookup actually begins.
+Coalesced completions include shared failures because they measure followers receiving the leader's
+result rather than successful memo reuse.
+
+Memo activity reports admissions, budget evictions, rejected admissions, and entries purged with
+dead process-local layers. Its usage snapshot reports the configured budget, retained estimated
+bytes, retained entries, and live layers. Content activity reports live-allocation interner reuse,
+new allocations, final-allocation retirement, and reclaimed weak keys; its usage snapshot reports
+indexed keys, live allocations, and queued reclamations. Recipe usage reports compiler-global typed
+invocation recipes and entity-to-producer associations. Durable activity counts distinct artifact
+records and encoded artifact bytes actually returned by storage during candidate hydration.
+
+The first implementation is deliberately aggregate and bounded. It does not retain counters keyed
+by `QueryId`, `SchemaId`, or storage error; does not record timings or histograms; and invokes no
+user observer on hot paths. These richer facilities may be added after aggregate evidence
+demonstrates a need and without changing snapshot semantics.
+
+Review gate:
+
+- expose public non-exhaustive, copyable statistics and activity value types from the crate root;
+- keep cumulative activity separate from current usage gauges;
+- make `since` return only saturating activity deltas;
+- classify local reuse, coalescing, predecessor reuse, durable reuse, and resolver execution at
+  their exact resolution branches;
+- report memo capacity decisions inside the existing memo-cache critical section;
+- report content allocation, retirement, weak-key cleanup, and current whole-allocation retention;
+- report durable artifact record loads and encoded bytes only after storage returned a record;
+- expose retained compiler-global recipe and entity-producer counts;
+- recover internal statistics locks consistently and hold no synchronization guard across await;
+- preserve semantic behavior, cache policy, lock order, and persistence behavior; and
+- defer labels, timings, histograms, observers, external telemetry adapters, and a strong hydration
+  LRU.
+
 Stage 7 review gate:
 
 - accept its reachability, publication, corruption, and concurrent-update semantics independently

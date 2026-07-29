@@ -30,8 +30,9 @@
 //! across asynchronous work. Completed memos from every live revision layer
 //! share one compiler-wide weighted LRU with a configurable estimated-byte
 //! budget; active values remain alive independently through their `Arc`
-//! ownership. Artifact-content reclamation and non-memory adapters follow in
-//! later slices.
+//! ownership. Revision-local bindings own immutable artifact allocations
+//! shared through a weak content-addressed interner; expired interner metadata
+//! is reclaimed by later local commits without a background task.
 
 mod compiler;
 mod execution;
@@ -45,6 +46,7 @@ mod query;
 mod records;
 mod revision;
 mod service;
+mod stats;
 mod storage;
 mod value;
 mod writer_gate;
@@ -63,6 +65,10 @@ pub use self::{
 	output_persistence::{ArtifactOutput, CompositeOutput, InlineOutput, OutputPersistence},
 	query::{Input, Output, Query, QueryShape, Resolver},
 	service::{DependencyKey, MutableService, Observations, Service, ServiceAccessError},
+	stats::{
+		CompilerActivity, CompilerStats, ContentActivity, ContentUsage, DurableActivity, MemoActivity,
+		MemoUsage, RecipeUsage, ResolutionActivity,
+	},
 	storage::{
 		EncodedRecord, MemoryStorage, MemoryStorageError, PublishOutcome, RecordKey, Storage,
 		StorageCorruption, StorageError, StoreOutcome,

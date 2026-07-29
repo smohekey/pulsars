@@ -25,10 +25,11 @@ use crate::records::encode_artifact_record;
 use crate::revision::Revision;
 use crate::value::artifact_codec;
 use crate::{
-	Artifact, CodecId, Compiler, ContentId, DependencyGeneration, DependencyKey, EncodedRecord,
-	Entity, EntityId, ImplementationId, Input, InputValue, InvocationId, OutputValue, QueryId,
-	QueryShape, RecordKey, Resolver, ResolverImplementation, SchemaId, Service, ServiceAccessError,
-	ServiceId, StoreOutcome, ValueId, ValueIdentity,
+	Artifact, CodecId, Compiler, ContentActivity, ContentId, ContentUsage, DependencyGeneration,
+	DependencyKey, EncodedRecord, Entity, EntityId, ImplementationId, Input, InputValue,
+	InvocationId, OutputValue, QueryId, QueryShape, RecipeUsage, RecordKey, Resolver,
+	ResolverImplementation, SchemaId, Service, ServiceAccessError, ServiceId, StoreOutcome, ValueId,
+	ValueIdentity,
 };
 
 pub(crate) type ErasedValue = dyn Any + Send + Sync + 'static;
@@ -275,6 +276,7 @@ struct StoredContents {
 	schema_types: HashMap<SchemaId, (TypeId, &'static str)>,
 	contents: HashMap<ContentKey, Weak<StoredContent>>,
 	producers: HashMap<EntityKey, InvocationId>,
+	activity: ContentActivity,
 }
 
 impl StoredContents {
@@ -284,8 +286,9 @@ impl StoredContents {
 				.contents
 				.get(&key)
 				.is_some_and(|stored| stored.strong_count() == 0)
+				&& self.contents.remove(&key).is_some()
 			{
-				self.contents.remove(&key);
+				self.activity.reclaimed_keys = self.activity.reclaimed_keys.saturating_add(1);
 			}
 		}
 	}
@@ -293,25 +296,50 @@ impl StoredContents {
 
 #[derive(Default)]
 struct ContentReclamationQueue {
-	expired: Mutex<Vec<ContentKey>>,
+	state: Mutex<ContentReclamationState>,
+}
+
+#[derive(Default)]
+struct ContentReclamationState {
+	expired: Vec<ContentKey>,
+	retired: u64,
+	live: usize,
 }
 
 impl ContentReclamationQueue {
-	fn enqueue(&self, key: ContentKey) {
-		self
-			.expired
+	fn admit(&self) {
+		let mut state = self
+			.state
 			.lock()
-			.unwrap_or_else(|poisoned| poisoned.into_inner())
-			.push(key);
+			.unwrap_or_else(|poisoned| poisoned.into_inner());
+		state.live = state.live.saturating_add(1);
+	}
+
+	fn enqueue(&self, key: ContentKey) {
+		let mut state = self
+			.state
+			.lock()
+			.unwrap_or_else(|poisoned| poisoned.into_inner());
+		debug_assert!(state.live > 0);
+		state.live = state.live.saturating_sub(1);
+		state.retired = state.retired.saturating_add(1);
+		state.expired.push(key);
 	}
 
 	fn drain(&self) -> Vec<ContentKey> {
-		std::mem::take(
-			&mut *self
-				.expired
-				.lock()
-				.unwrap_or_else(|poisoned| poisoned.into_inner()),
-		)
+		let mut state = self
+			.state
+			.lock()
+			.unwrap_or_else(|poisoned| poisoned.into_inner());
+		std::mem::take(&mut state.expired)
+	}
+
+	fn stats(&self) -> (u64, usize, usize) {
+		let state = self
+			.state
+			.lock()
+			.unwrap_or_else(|poisoned| poisoned.into_inner());
+		(state.retired, state.expired.len(), state.live)
 	}
 }
 
@@ -333,6 +361,32 @@ pub(crate) struct ContentStore {
 }
 
 impl ContentStore {
+	pub(crate) fn stats(&self) -> (ContentActivity, ContentUsage, RecipeUsage) {
+		let contents = self
+			.contents
+			.read()
+			.unwrap_or_else(|poisoned| poisoned.into_inner());
+		let invocations = self
+			.invocations
+			.read()
+			.unwrap_or_else(|poisoned| poisoned.into_inner());
+		let (retired_allocations, queued_reclamations, live_allocations) = self.reclamation.stats();
+		let mut activity = contents.activity;
+		activity.retired_allocations = retired_allocations;
+		(
+			activity,
+			ContentUsage {
+				indexed_keys: contents.contents.len(),
+				live_allocations,
+				queued_reclamations,
+			},
+			RecipeUsage {
+				invocations: invocations.len(),
+				entity_producers: contents.producers.len(),
+			},
+		)
+	}
+
 	fn register_invocation<I>(
 		&self,
 		invocation: InvocationId,
@@ -641,11 +695,13 @@ impl ExecutionState {
 				.schema_types
 				.entry(artifact.schema)
 				.or_insert((artifact.type_id, artifact.type_name));
-			let stored = contents
-				.contents
-				.get(&content_key)
-				.and_then(Weak::upgrade)
-				.unwrap_or_else(|| {
+			let stored = match contents.contents.get(&content_key).and_then(Weak::upgrade) {
+				Some(stored) => {
+					contents.activity.interner_reuses = contents.activity.interner_reuses.saturating_add(1);
+					stored
+				}
+				None => {
+					contents.activity.allocations = contents.activity.allocations.saturating_add(1);
 					let stored = Arc::new(StoredContent {
 						key: content_key,
 						reclamation: Arc::downgrade(&content_store.reclamation),
@@ -653,11 +709,13 @@ impl ExecutionState {
 						type_id: artifact.type_id,
 						type_name: artifact.type_name,
 					});
+					content_store.reclamation.admit();
 					contents
 						.contents
 						.insert(content_key, Arc::downgrade(&stored));
 					stored
-				});
+				}
+			};
 			let entity_key = EntityKey {
 				schema: artifact.schema,
 				entity: artifact.entity,
@@ -1477,6 +1535,7 @@ async fn load_durable_candidate(
 	let mut hydrated = HashMap::with_capacity(records.len());
 	for (key, (content, hydrator)) in records {
 		let bytes = compiler.inner.storage.load_record(key).await.ok()??;
+		compiler.inner.stats.record_loaded(bytes.len());
 		let artifact = hydrator.hydrate(content, &bytes).ok()?;
 		if artifact.type_id != hydrator.type_id {
 			return None;
@@ -1541,6 +1600,7 @@ async fn resolve_invocation(
 	invocation: InvocationId,
 	recipe: InvocationRecipe,
 ) -> Result<ResolvedInvocation, ResolveError> {
+	compiler.inner.stats.request();
 	let child = frame.child(invocation)?;
 	let resolver = compiler
 		.inner
@@ -1555,6 +1615,7 @@ async fn resolve_invocation(
 		.execution
 		.memo(invocation, recipe.query, implementation)?
 	{
+		compiler.inner.stats.local_reuse();
 		return Ok(memo.resolution);
 	}
 
@@ -1576,12 +1637,16 @@ async fn resolve_invocation(
 				return result;
 			}
 			Claim::Follower(follower) => match follower.await {
-				Followed::Completed(result) => return result,
+				Followed::Completed(result) => {
+					compiler.inner.stats.coalesced_completion();
+					return result;
+				}
 				Followed::Abandoned => {
 					if let Some(memo) = revision
 						.execution
 						.memo(invocation, recipe.query, implementation)?
 					{
+						compiler.inner.stats.local_reuse();
 						return Ok(memo.resolution);
 					}
 				}
@@ -1606,12 +1671,15 @@ async fn resolve_invocation_as_leader(
 		.execution
 		.memo(invocation, recipe.query, implementation)?
 	{
+		compiler.inner.stats.local_reuse();
 		return Ok(memo.resolution);
 	}
 	if let Some(memo) = revision
 		.execution
 		.candidate_memo(invocation, recipe.query, implementation)?
-		&& let Some(resolution) = validate_candidate(
+	{
+		compiler.inner.stats.predecessor_attempt();
+		if let Some(resolution) = validate_candidate(
 			compiler.clone(),
 			child.clone(),
 			revision.clone(),
@@ -1619,12 +1687,16 @@ async fn resolve_invocation_as_leader(
 			memo,
 		)
 		.await?
-	{
-		return Ok(resolution);
+		{
+			compiler.inner.stats.predecessor_reuse();
+			return Ok(resolution);
+		}
 	}
 	if let (Some(implementation_id), Some(output_codec)) =
 		(implementation_id, resolver.durable_output_codec())
-		&& let Some(resolution) = load_durable_candidate(
+	{
+		compiler.inner.stats.durable_attempt();
+		if let Some(resolution) = load_durable_candidate(
 			compiler,
 			DurableCandidateRequest {
 				frame: child,
@@ -1638,10 +1710,13 @@ async fn resolve_invocation_as_leader(
 			},
 		)
 		.await
-	{
-		return Ok(resolution);
+		{
+			compiler.inner.stats.durable_reuse();
+			return Ok(resolution);
+		}
 	}
 
+	compiler.inner.stats.resolver_run();
 	let mut staged = resolver
 		.clone()
 		.resolve(
@@ -2413,6 +2488,16 @@ mod tests {
 			.expect("shared content should be interned")
 			.clone();
 		assert!(first_allocation.upgrade().is_some());
+		let (activity, usage, recipes) = contents.stats();
+		assert_eq!(activity.interner_reuses, 1);
+		assert_eq!(activity.allocations, 2);
+		assert_eq!(activity.retired_allocations, 0);
+		assert_eq!(activity.reclaimed_keys, 0);
+		assert_eq!(usage.indexed_keys, 2);
+		assert_eq!(usage.live_allocations, 2);
+		assert_eq!(usage.queued_reclamations, 0);
+		assert_eq!(recipes.invocations, 0);
+		assert_eq!(recipes.entity_producers, 3);
 
 		drop(first_execution);
 		assert!(first_allocation.upgrade().is_none());
@@ -2422,6 +2507,10 @@ mod tests {
 			.expect("content interner should remain readable")
 			.contents
 			.contains_key(&orphan_key));
+		let (activity, usage, _) = contents.stats();
+		assert_eq!(activity.retired_allocations, 2);
+		assert_eq!(usage.live_allocations, 0);
+		assert_eq!(usage.queued_reclamations, 2);
 		assert_eq!(
 			contents
 				.producer(Source::SCHEMA_ID, first_entity)
@@ -2462,8 +2551,23 @@ mod tests {
 			.expect("content interner should remain readable")
 			.contents
 			.contains_key(&orphan_key));
+		let (activity, usage, recipes) = contents.stats();
+		assert_eq!(activity.interner_reuses, 1);
+		assert_eq!(activity.allocations, 3);
+		assert_eq!(activity.retired_allocations, 2);
+		assert_eq!(activity.reclaimed_keys, 2);
+		assert_eq!(usage.indexed_keys, 1);
+		assert_eq!(usage.live_allocations, 1);
+		assert_eq!(usage.queued_reclamations, 0);
+		assert_eq!(recipes.entity_producers, 4);
 
-		contents.reclamation.enqueue(content_key);
+		contents
+			.reclamation
+			.state
+			.lock()
+			.expect("reclamation queue should remain available")
+			.expired
+			.push(content_key);
 		let cleanup_execution = ExecutionState::default();
 		let cleanup_invocation = InvocationId::of(query, 3_u32.value_id());
 		let cleanup_entity = EntityId::output(cleanup_invocation, &[1]);
@@ -2490,10 +2594,20 @@ mod tests {
 			.expect("a queued key must not remove its live replacement")
 			.clone();
 		assert!(Weak::ptr_eq(&replacement_allocation, &retained_allocation));
+		let (activity, usage, _) = contents.stats();
+		assert_eq!(activity.allocations, 4);
+		assert_eq!(activity.reclaimed_keys, 2);
+		assert_eq!(usage.indexed_keys, 2);
+		assert_eq!(usage.live_allocations, 2);
+		assert_eq!(usage.queued_reclamations, 0);
 
 		drop(cleanup_execution);
 		drop(replacement_execution);
 		assert!(replacement_allocation.upgrade().is_none());
+		let (activity, usage, _) = contents.stats();
+		assert_eq!(activity.retired_allocations, 4);
+		assert_eq!(usage.live_allocations, 0);
+		assert_eq!(usage.queued_reclamations, 2);
 	}
 
 	const CACHED_VERSION: u64 = 9;
@@ -2610,6 +2724,17 @@ mod tests {
 			reads.windows(2).all(|pair| pair[0] < pair[1]),
 			"duplicate artifact contents should hydrate once in canonical key order",
 		);
+		let stats = reopened.stats();
+		assert_eq!(stats.activity.resolution.requests, 1);
+		assert_eq!(stats.activity.resolution.durable_attempts, 1);
+		assert_eq!(stats.activity.resolution.durable_reuses, 1);
+		assert_eq!(stats.activity.resolution.resolver_runs, 0);
+		assert_eq!(stats.activity.durable.record_loads, 2);
+		assert!(stats.activity.durable.record_bytes > 0);
+		assert_eq!(stats.activity.content.allocations, 2);
+		assert_eq!(stats.activity.content.interner_reuses, 1);
+		assert_eq!(stats.content.indexed_keys, 2);
+		assert_eq!(stats.content.live_allocations, 2);
 		assert_cached_output_loads(&reopened, &reused);
 	}
 
@@ -3212,6 +3337,15 @@ mod tests {
 		assert_eq!(first, repeated);
 		assert_eq!(other, "8");
 		assert_eq!(runs.load(Ordering::SeqCst), 2);
+		let stats = compiler.stats();
+		assert_eq!(stats.activity.resolution.requests, 3);
+		assert_eq!(stats.activity.resolution.local_reuses, 1);
+		assert_eq!(stats.activity.resolution.resolver_runs, 2);
+		assert_eq!(stats.activity.memo.admissions, 2);
+		assert_eq!(stats.memo.retained_entries, 2);
+		assert_eq!(stats.memo.live_layers, 1);
+		assert_eq!(stats.recipes.invocations, 2);
+		assert_eq!(stats.recipes.entity_producers, 0);
 	}
 
 	#[test]
@@ -3255,6 +3389,10 @@ mod tests {
 		assert_eq!(first.expect("leader should resolve"), "7");
 		assert_eq!(second.expect("follower should resolve"), "7");
 		assert_eq!(runs.load(Ordering::SeqCst), 1);
+		let resolution = compiler.stats().activity.resolution;
+		assert_eq!(resolution.requests, 2);
+		assert_eq!(resolution.coalesced_completions, 1);
+		assert_eq!(resolution.resolver_runs, 1);
 	}
 
 	#[test]

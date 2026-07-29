@@ -2,6 +2,8 @@ use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use crate::{MemoActivity, MemoUsage};
+
 pub(crate) const DEFAULT_MEMO_BUDGET: usize = 64 * 1024 * 1024;
 
 /// Estimated index and recency bookkeeping retained beside one cached value.
@@ -49,6 +51,19 @@ where
 	pub(crate) const fn budget(&self) -> usize {
 		self.budget
 	}
+
+	pub(crate) fn stats(&self) -> (MemoActivity, MemoUsage) {
+		let state = lock(&self.state);
+		(
+			state.activity,
+			MemoUsage {
+				budget_bytes: self.budget,
+				retained_bytes: state.weight,
+				retained_entries: state.entries.len(),
+				live_layers: state.layers.len(),
+			},
+		)
+	}
 }
 
 struct CacheState<K, V> {
@@ -58,6 +73,7 @@ struct CacheState<K, V> {
 	lru: Option<EntryKey<K>>,
 	mru: Option<EntryKey<K>>,
 	weight: usize,
+	activity: MemoActivity,
 }
 
 impl<K, V> Default for CacheState<K, V> {
@@ -69,6 +85,7 @@ impl<K, V> Default for CacheState<K, V> {
 			lru: None,
 			mru: None,
 			weight: 0,
+			activity: MemoActivity::default(),
 		}
 	}
 }
@@ -199,6 +216,7 @@ where
 				.lru
 				.expect("weight above the retained allowance has a least-recent entry");
 			self.remove(lru);
+			self.activity.evictions = self.activity.evictions.saturating_add(1);
 		}
 	}
 
@@ -206,6 +224,10 @@ where
 		let Some(keys) = self.layers.remove(&layer) else {
 			return;
 		};
+		self.activity.purged_entries = self
+			.activity
+			.purged_entries
+			.saturating_add(u64::try_from(keys.len()).unwrap_or(u64::MAX));
 		for key in keys {
 			self.remove(EntryKey { layer, key });
 		}
@@ -302,10 +324,13 @@ where
 	pub(crate) fn insert(mut self, value: V, weight: usize) {
 		debug_assert!(self.existing().is_none());
 		if self.budget == 0 || weight > self.budget {
+			self.state.activity.rejected_admissions =
+				self.state.activity.rejected_admissions.saturating_add(1);
 			return;
 		}
 		self.state.evict_for(weight, self.budget);
 		self.state.insert(self.key, value, weight);
+		self.state.activity.admissions = self.state.activity.admissions.saturating_add(1);
 	}
 }
 
@@ -390,6 +415,34 @@ mod tests {
 		assert!(first.peek_if(1, |_| true).is_none());
 		assert!(second.peek_if(1, |_| true).is_some());
 		assert!(second.peek_if(2, |_| true).is_some());
+	}
+
+	#[test]
+	fn stats_distinguish_admission_eviction_rejection_and_layer_purge() {
+		let cache = Arc::new(MemoCache::new(2));
+		let first = cache.layer();
+		let second = cache.layer();
+		insert(&first, 1, "first", 1);
+		insert(&second, 1, "second", 1);
+		insert(&second, 2, "newest", 1);
+		insert(&second, 3, "oversized", 3);
+
+		let (activity, usage) = cache.stats();
+		assert_eq!(activity.admissions, 3);
+		assert_eq!(activity.evictions, 1);
+		assert_eq!(activity.rejected_admissions, 1);
+		assert_eq!(activity.purged_entries, 0);
+		assert_eq!(usage.budget_bytes, 2);
+		assert_eq!(usage.retained_bytes, 2);
+		assert_eq!(usage.retained_entries, 2);
+		assert_eq!(usage.live_layers, 2);
+
+		drop(second);
+		let (activity, usage) = cache.stats();
+		assert_eq!(activity.purged_entries, 2);
+		assert_eq!(usage.retained_bytes, 0);
+		assert_eq!(usage.retained_entries, 0);
+		assert_eq!(usage.live_layers, 1);
 	}
 
 	#[test]

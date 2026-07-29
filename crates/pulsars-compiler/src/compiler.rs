@@ -14,11 +14,12 @@ use crate::{
 	revision::{
 		decode_revision_record, ErasedServiceState, ErasedServiceStateCodec, Revision, RevisionManifest,
 	},
+	stats::ActivityCounters,
 	storage::{erase_storage, ErasedStorage},
 	writer_gate::WriterGate,
-	CodecId, ImplementationId, InputValue, MemoryStorage, OutputValue, PublishOutcome, Query,
-	QueryId, QueryShape, RecordKey, Resolver, RevisionId, Service, ServiceId, Storage,
-	StorageCorruption, StorageError, StoreOutcome,
+	CodecId, CompilerActivity, CompilerStats, ImplementationId, InputValue, MemoryStorage,
+	OutputValue, PublishOutcome, Query, QueryId, QueryShape, RecordKey, Resolver, RevisionId,
+	Service, ServiceId, Storage, StorageCorruption, StorageError, StoreOutcome,
 };
 
 type BoxError = Box<dyn Error + Send + Sync + 'static>;
@@ -271,6 +272,7 @@ impl CompilerBuilder {
 			resolvers,
 			contents: ContentStore::default(),
 			memo_cache,
+			stats: ActivityCounters::default(),
 			storage: state.storage,
 		});
 		let weak = WeakCompiler {
@@ -439,6 +441,29 @@ impl Compiler {
 	#[must_use]
 	pub fn resolver_count(&self) -> usize {
 		self.inner.resolvers.len()
+	}
+
+	/// Observes cumulative operational activity and current process-local retention.
+	///
+	/// Statistics never participate in semantic revision identity or dependency
+	/// tracking. Each usage group is internally coherent, while compilation may
+	/// progress between sampling different subsystems.
+	#[must_use]
+	pub fn stats(&self) -> CompilerStats {
+		let (resolution, durable) = self.inner.stats.snapshot();
+		let (memo_activity, memo) = self.inner.memo_cache.stats();
+		let (content_activity, content, recipes) = self.inner.contents.stats();
+		CompilerStats {
+			activity: CompilerActivity {
+				resolution,
+				memo: memo_activity,
+				content: content_activity,
+				durable,
+			},
+			memo,
+			content,
+			recipes,
+		}
 	}
 
 	/// Returns the storage-neutral identity of the current semantic revision.
@@ -659,6 +684,7 @@ pub(crate) struct CompilerInner {
 	pub(crate) contents: ContentStore,
 	pub(crate) storage: Arc<dyn ErasedStorage>,
 	pub(crate) memo_cache: Arc<ResolutionMemoCache>,
+	pub(crate) stats: ActivityCounters,
 }
 
 pub(crate) struct ResolverEntry {

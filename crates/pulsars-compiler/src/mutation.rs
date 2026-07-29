@@ -1037,6 +1037,7 @@ mod tests {
 		}))
 		.expect("unrelated invalidation should publish");
 
+		let before = compiler.stats();
 		let promoted =
 			block_on(compiler.invoke::<Query<u64, Source>>(1)).expect("unchanged source should promote");
 		let loaded = block_on(compiler.read(async || load(promoted).await))
@@ -1045,6 +1046,11 @@ mod tests {
 		assert_eq!(promoted, initial);
 		assert_eq!(loaded.0.as_ref(), "before");
 		assert_eq!(runs.load(Ordering::SeqCst), 1);
+		let activity = compiler.stats().since(&before);
+		assert_eq!(activity.resolution.requests, 1);
+		assert_eq!(activity.resolution.predecessor_attempts, 1);
+		assert_eq!(activity.resolution.predecessor_reuses, 1);
+		assert_eq!(activity.resolution.resolver_runs, 0);
 	}
 
 	#[test]
