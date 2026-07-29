@@ -10,9 +10,10 @@
 //! without rematerializing their final artifacts. A backend-neutral storage
 //! contract, in-memory adapter, typed artifact payload codecs, canonical output
 //! codecs, semantic-record validation, and a canonical revision-manifest codec
-//! are available independently. Registered services also retain typed state
-//! hydration descriptors; storage integration and durable adapters follow in
-//! later slices.
+//! support storage-aware compiler construction: a build creates or reopens one
+//! scoped history and hydrates registered service state before becoming
+//! available. Durable mutation publication, memo reuse, artifact loading, and
+//! non-memory adapters follow in later slices.
 
 mod compiler;
 mod execution;

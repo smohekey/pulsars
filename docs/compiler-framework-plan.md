@@ -1848,7 +1848,8 @@ service instances:
 let compiler = Compiler::builder()
     .service::<Filesystem>(Some(filesystem_config))
     .service::<OtherService>(None)
-    .build()?;
+    .build()
+    .await?;
 ```
 
 The builder's `build` operation first creates an internal compiler shell, then invokes each
@@ -3304,11 +3305,14 @@ default state before durable state is loaded.
 6. otherwise construct, store, and compare-and-swap publish the initial revision; and
 7. mark the compiler ready and return it only after one complete revision is installed.
 
-Service constructors remain synchronous and continue receiving `WeakCompiler`; they run inside the
-asynchronous build operation while invocation and mutation remain unavailable. If concurrent
-builders race to initialize an empty slot, the loser loads and validates the winner rather than
-exposing its unpublished initial state. Any construction, storage, decoding, compatibility, or
-initial-publication failure drops the incomplete shell and returns `BuildError`.
+Service constructors remain synchronous and continue receiving `WeakCompiler`. Calling `build`
+validates definitions and consumes service configuration synchronously before returning its
+sendable future, so `Service::Config` need not be `Send`. Storage access begins only after service
+construction, while invocation and mutation remain unavailable. If concurrent builders race to
+initialize an empty slot, the loser loads and validates the winner rather than exposing its
+unpublished initial state. Any construction, storage, decoding, compatibility, or
+initial-publication failure drops the incomplete shell and is returned by the build future as
+`BuildError`.
 
 Using the same lifecycle ensures that the in-memory adapter proves the persistence contract rather
 than bypassing it through a second construction path. The name remains `build` because an empty
@@ -3887,6 +3891,62 @@ Review gate:
 - retain both structured corruption and the concrete state decode error;
 - retain empty, failed, and duplicate service construction behavior; and
 - add no storage read or asynchronous builder transition.
+
+#### Stage 7.22: storage-aware compiler construction
+
+Attach one storage history at the mutable-builder boundary:
+
+```rust
+let compiler = Compiler::builder()
+    .storage(storage)
+    .service::<Filesystem>(Some(filesystem_config))
+    .build()
+    .await?;
+```
+
+`CompilerBuilder::storage<S: Storage>(storage: S)` privately erases the concrete adapter. Omitting
+the call creates a fresh `MemoryStorage`, so default and durable construction exercise the same
+path while `Compiler` remains non-generic. Calling `build` synchronously validates definitions,
+constructs the compiler shell and runtime services, seals their registries, and consumes even a
+non-`Send` `Service::Config`. It returns a sendable, owning future which performs storage I/O and
+does not expose the compiler until one complete revision is installed.
+
+For an empty publication slot, the build future stores every initial service-state record and the
+canonical revision manifest, then compare-and-swap publishes the manifest's `RevisionId`.
+`Stored` and `Unchanged` immutable-write outcomes continue normally. `Conflict` becomes
+`StorageCorruption::ConflictingRecord`. If another builder wins initial publication, the loser
+loads and validates the reported winning revision; its unreferenced immutable records remain
+harmless content-addressed data.
+
+For a populated slot, the current manifest record and every referenced service-state record are
+required. Absence becomes `StorageCorruption::MissingRecord`; decoding, canonicality, and identity
+validation use the existing structured errors. The manifest's service set must exactly match the
+registered `ServiceId` set, and each state `CodecId` must match its retained hydration descriptor.
+An unknown stored service, a registered service absent from history, or a codec mismatch is an
+explicit `BuildError` compatibility failure rather than corruption. Selecting a fresh history
+permits the caller to rebuild after any such compiler-configuration change.
+
+Hydration reconstructs the stored revision sequence, typed service states, observation epochs, and
+dependency generations. Process-local entity bindings, resolution memos, materialized values, and
+invocation execution state begin empty. Constructor-produced candidate states are retained only
+for a new history and discarded when a stored revision is successfully hydrated.
+
+This checkpoint stores and reopens the initial revision and retains the erased storage adapter on
+the completed compiler. Publishing later mutations, loading persisted artifacts and memo
+candidates, and durable garbage collection remain subsequent integration slices.
+
+Review gate:
+
+- provide `.storage(storage)` with a fresh in-memory default;
+- return a sendable build future without requiring `Service::Config: Send`;
+- store state records before their initial manifest and publication;
+- reopen and type-hydrate a canonical existing revision;
+- require exact registered/stored service and codec compatibility;
+- classify missing references and immutable-key conflicts as corruption;
+- preserve adapter errors through `StorageError`;
+- adopt a concurrently published initial revision;
+- initialize process-local execution state empty on reopen; and
+- retain all existing service, resolver, query, and mutation behavior.
 
 Stage 7 review gate:
 

@@ -390,7 +390,7 @@ mod tests {
 		let mut builder = Compiler::builder();
 		builder.service::<Editor>(None);
 		builder.resolver(resolver);
-		builder.build().expect("compiler should build")
+		block_on(builder.build()).expect("compiler should build")
 	}
 
 	fn set_text(
@@ -426,7 +426,7 @@ mod tests {
 		builder.service::<Editor>(None);
 		builder.resolver(leaf);
 		builder.resolver(parent);
-		builder.build().expect("pipeline compiler should build")
+		block_on(builder.build()).expect("pipeline compiler should build")
 	}
 
 	#[derive(Debug, thiserror::Error)]
@@ -472,9 +472,7 @@ mod tests {
 		builder.service::<Editor>(None);
 		builder.resolver(leaf);
 		builder.resolver(parent);
-		builder
-			.build()
-			.expect("conditional pipeline compiler should build")
+		block_on(builder.build()).expect("conditional pipeline compiler should build")
 	}
 
 	#[test]

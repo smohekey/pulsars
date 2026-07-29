@@ -1433,7 +1433,7 @@ mod tests {
 		builder.resolver(source);
 		builder.resolver(parse);
 		builder.resolver(summarize);
-		builder.build().expect("compiler should build")
+		block_on(builder.build()).expect("compiler should build")
 	}
 
 	#[test]
@@ -1486,7 +1486,7 @@ mod tests {
 		let mut builder = Compiler::builder();
 		builder.resolver(source);
 		builder.resolver(forward_source);
-		let compiler = builder.build().expect("compiler should build");
+		let compiler = block_on(builder.build()).expect("compiler should build");
 
 		let forwarded =
 			block_on(compiler.invoke::<Query<u64, Source>>(7)).expect("forwarding query should resolve");
@@ -1530,7 +1530,7 @@ mod tests {
 	fn equal_content_is_shared_across_distinct_entities() {
 		let mut builder = Compiler::builder();
 		builder.resolver(constant);
-		let compiler = builder.build().expect("compiler should build");
+		let compiler = block_on(builder.build()).expect("compiler should build");
 
 		let (first, second) = block_on(compiler.read(async || {
 			let first = invoke::<Query<u32, Source>>(1).await?;
@@ -1564,7 +1564,7 @@ mod tests {
 	fn structural_output_paths_are_stable_and_distinguish_cardinality() {
 		let mut builder = Compiler::builder();
 		builder.resolver(structured);
-		let compiler = builder.build().expect("compiler should build");
+		let compiler = block_on(builder.build()).expect("compiler should build");
 
 		let (first, repeated, other) = block_on(compiler.read(async || {
 			let first = invoke::<Query<u32, Structured>>(1).await?;
@@ -1595,7 +1595,7 @@ mod tests {
 	fn an_invocation_future_cannot_escape_its_read_scope() {
 		let mut builder = Compiler::builder();
 		builder.resolver(source);
-		let compiler = builder.build().expect("compiler should build");
+		let compiler = block_on(builder.build()).expect("compiler should build");
 
 		let escaped = block_on(compiler.read(async || invoke::<Query<u32, Source>>(1)));
 		let error = block_on(escaped).expect_err("escaped invocation should fail");
@@ -1608,7 +1608,7 @@ mod tests {
 
 	#[test]
 	fn missing_resolver_and_unknown_entity_are_structured_engine_errors() {
-		let compiler = Compiler::builder().build().expect("compiler should build");
+		let compiler = block_on(Compiler::builder().build()).expect("compiler should build");
 
 		let missing = block_on(compiler.invoke::<Query<u32, String>>(1))
 			.expect_err("unregistered query should fail");
@@ -1635,7 +1635,7 @@ mod tests {
 	fn recursive_invocation_is_reported_as_a_cycle() {
 		let mut builder = Compiler::builder();
 		builder.resolver(cycle);
-		let compiler = builder.build().expect("compiler should build");
+		let compiler = block_on(builder.build()).expect("compiler should build");
 
 		let error = block_on(compiler.invoke::<Query<u32, String>>(1))
 			.expect_err("recursive invocation should fail");
@@ -1665,7 +1665,7 @@ mod tests {
 	fn concrete_resolver_errors_remain_downcastable() {
 		let mut builder = Compiler::builder();
 		builder.resolver(fail);
-		let compiler = builder.build().expect("compiler should build");
+		let compiler = block_on(builder.build()).expect("compiler should build");
 
 		let error =
 			block_on(compiler.invoke::<Query<u32, String>>(1)).expect_err("resolver should fail");
@@ -1704,7 +1704,7 @@ mod tests {
 		let mut builder = Compiler::builder();
 		builder.resolver(increment);
 		builder.resolver(migrate);
-		let compiler = builder.build().expect("compiler should build");
+		let compiler = block_on(builder.build()).expect("compiler should build");
 
 		let output = block_on(compiler.read(async || {
 			let mut future = Box::pin(invoke::<Query<u32, String>>(41));
@@ -1737,7 +1737,7 @@ mod tests {
 		};
 		let mut builder = Compiler::builder();
 		builder.resolver(resolver);
-		let compiler = builder.build().expect("compiler should build");
+		let compiler = block_on(builder.build()).expect("compiler should build");
 
 		let (first, repeated, other) = block_on(compiler.read(async || {
 			let first = invoke::<Query<u32, String>>(7).await?;
@@ -1766,7 +1766,7 @@ mod tests {
 		};
 		let mut builder = Compiler::builder();
 		builder.resolver(resolver);
-		let compiler = builder.build().expect("compiler should build");
+		let compiler = block_on(builder.build()).expect("compiler should build");
 
 		for _ in 0..2 {
 			let error = block_on(compiler.invoke::<Query<u32, String>>(7))
@@ -1815,7 +1815,7 @@ mod tests {
 		let mut builder = Compiler::builder();
 		builder.resolver(child);
 		builder.resolver(parent);
-		let compiler = builder.build().expect("compiler should build");
+		let compiler = block_on(builder.build()).expect("compiler should build");
 
 		let first =
 			block_on(compiler.invoke::<Query<u64, String>>(7)).expect("pipeline should resolve");

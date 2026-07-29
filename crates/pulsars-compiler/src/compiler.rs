@@ -1,6 +1,7 @@
 use std::any::{type_name, TypeId};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::error::Error;
+use std::future::Future;
 use std::marker::PhantomData;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
@@ -9,9 +10,13 @@ use thiserror::Error;
 
 use crate::{
 	execution::{ContentStore, ErasedResolver, ErasedValue, TypedResolver},
-	revision::{ErasedServiceState, ErasedServiceStateCodec, Revision},
-	ImplementationId, InputValue, OutputValue, Query, QueryId, QueryShape, Resolver, RevisionId,
-	Service, ServiceId,
+	revision::{
+		decode_revision_record, ErasedServiceState, ErasedServiceStateCodec, Revision, RevisionManifest,
+	},
+	storage::{erase_storage, ErasedStorage},
+	CodecId, ImplementationId, InputValue, MemoryStorage, OutputValue, PublishOutcome, Query,
+	QueryId, QueryShape, RecordKey, Resolver, RevisionId, Service, ServiceId, Storage,
+	StorageCorruption, StorageError, StoreOutcome,
 };
 
 type BoxError = Box<dyn Error + Send + Sync + 'static>;
@@ -84,6 +89,45 @@ pub enum BuildError {
 		#[source]
 		source: BoxError,
 	},
+
+	/// A backend operation or durable-record validation failed.
+	#[error("compiler storage initialization failed: {source}")]
+	Storage {
+		/// Contextual storage error preserving its concrete cause.
+		#[from]
+		#[source]
+		source: StorageError,
+	},
+
+	/// Stored history contains a service absent from this compiler definition.
+	#[error("stored compiler service {service_id} is not registered")]
+	StoredServiceNotRegistered {
+		/// Durable service identity present in the stored manifest.
+		service_id: ServiceId,
+	},
+
+	/// This compiler definition contains a service absent from stored history.
+	#[error("registered compiler service `{service}` ({service_id}) is absent from stored history")]
+	RegisteredServiceNotStored {
+		/// Durable service identity absent from the stored manifest.
+		service_id: ServiceId,
+		/// Diagnostic-only Rust service type name.
+		service: &'static str,
+	},
+
+	/// Stored service state uses a codec unsupported by its current registration.
+	#[error(
+		"stored compiler service {service_id} uses state codec {stored}, \
+		 but the registered service uses {registered}"
+	)]
+	ServiceStateCodecMismatch {
+		/// Durable service whose state representation changed.
+		service_id: ServiceId,
+		/// Codec named by the stored manifest.
+		stored: CodecId,
+		/// Codec supported by the registered service.
+		registered: CodecId,
+	},
 }
 
 /// Mutable, single-use definition of one compiler instance.
@@ -114,6 +158,15 @@ impl CompilerBuilder {
 		self
 	}
 
+	/// Attaches one scoped durable history to this compiler.
+	pub fn storage<S>(&mut self, storage: S) -> &mut Self
+	where
+		S: Storage,
+	{
+		self.state_mut().storage = erase_storage(storage);
+		self
+	}
+
 	/// Registers one ordinary async function as the resolver for its inferred shape.
 	pub fn resolver<I, O, R>(&mut self, resolver: R) -> ResolverRegistration<'_, I, O>
 	where
@@ -134,8 +187,15 @@ impl CompilerBuilder {
 		}
 	}
 
-	/// Builds a fully configured compiler and freezes its registries.
-	pub fn build(&mut self) -> Result<Compiler, BuildError> {
+	/// Builds a fully configured compiler and opens or creates its stored revision.
+	pub fn build(
+		&mut self,
+	) -> impl Future<Output = Result<Compiler, BuildError>> + Send + use<> + 'static {
+		let prepared = self.prepare();
+		async move { prepared?.finish().await }
+	}
+
+	fn prepare(&mut self) -> Result<PreparedCompiler, BuildError> {
 		let state = self.state.take().ok_or(BuildError::AlreadyBuilt)?;
 		state.validate()?;
 
@@ -161,13 +221,14 @@ impl CompilerBuilder {
 			writer: Mutex::new(()),
 			resolvers,
 			contents: ContentStore::default(),
+			storage: state.storage,
 		});
 		let weak = WeakCompiler {
 			inner: Arc::downgrade(&inner),
 		};
 
 		let mut services = HashMap::new();
-		let mut service_state_codecs = HashMap::new();
+		let mut service_state_codecs = BTreeMap::new();
 		let mut service_states = Vec::new();
 		for factory in state.services {
 			let service_name = factory.service_name();
@@ -190,16 +251,10 @@ impl CompilerBuilder {
 			inner.service_state_codecs.set(service_state_codecs).is_ok(),
 			"service state codec registry is initialized exactly once",
 		);
-		assert!(
-			inner
-				.current
-				.set(RwLock::new(Revision::initial(service_states)))
-				.is_ok(),
-			"initial compiler revision is initialized exactly once",
-		);
-		inner.ready.store(true, Ordering::Release);
-
-		Ok(Compiler { inner })
+		Ok(PreparedCompiler {
+			compiler: Compiler { inner },
+			initial: Revision::initial(service_states),
+		})
 	}
 
 	fn state_mut(&mut self) -> &mut BuilderState {
@@ -207,6 +262,141 @@ impl CompilerBuilder {
 			.state
 			.as_mut()
 			.expect("compiler builder has already been consumed")
+	}
+}
+
+struct PreparedCompiler {
+	compiler: Compiler,
+	initial: Arc<Revision>,
+}
+
+impl PreparedCompiler {
+	async fn finish(self) -> Result<Compiler, BuildError> {
+		let current = self.compiler.inner.storage.current_revision().await?;
+		let revision = match current {
+			Some(revision) => self.load_revision(revision).await?,
+			None => self.create_initial_revision().await?,
+		};
+		assert!(
+			self
+				.compiler
+				.inner
+				.current
+				.set(RwLock::new(revision))
+				.is_ok(),
+			"initial compiler revision is initialized exactly once",
+		);
+		self.compiler.inner.ready.store(true, Ordering::Release);
+		Ok(self.compiler)
+	}
+
+	async fn create_initial_revision(&self) -> Result<Arc<Revision>, BuildError> {
+		for record in self.initial.records() {
+			let key = record.key();
+			if self.compiler.inner.storage.store_record(record).await? == StoreOutcome::Conflict {
+				return Err(StorageError::corruption(StorageCorruption::ConflictingRecord { key }).into());
+			}
+		}
+
+		match self
+			.compiler
+			.inner
+			.storage
+			.compare_exchange_revision(None, self.initial.id())
+			.await?
+		{
+			PublishOutcome::Published => Ok(self.initial.clone()),
+			PublishOutcome::Conflict {
+				actual: Some(revision),
+			} => self.load_revision(revision).await,
+			PublishOutcome::Conflict { actual: None } => Err(
+				StorageError::protocol(
+					"storage rejected initial revision publication while reporting the expected \
+				 empty publication slot",
+				)
+				.into(),
+			),
+		}
+	}
+
+	async fn load_revision(&self, revision: RevisionId) -> Result<Arc<Revision>, BuildError> {
+		let key = RecordKey::Revision(revision);
+		let bytes = self.load_required_record(key).await?;
+		let manifest = decode_revision_record(revision, &bytes)?;
+		self.validate_manifest(&manifest)?;
+
+		let codecs = self
+			.compiler
+			.inner
+			.service_state_codecs
+			.get()
+			.expect("prepared compiler has a sealed state codec registry");
+		let mut states = HashMap::new();
+		for service in manifest.services() {
+			let key = RecordKey::ServiceState {
+				service: service.service,
+				codec: service.state_codec,
+				value: service.state_value,
+			};
+			let bytes = self.load_required_record(key).await?;
+			let state = codecs
+				.get(&service.service)
+				.expect("compatible manifest service has a registered codec")
+				.decode(service.state_value, &bytes)?;
+			states.insert(service.service, state);
+		}
+
+		let hydrated = Revision::hydrate(manifest, states);
+		assert_eq!(
+			hydrated.id(),
+			revision,
+			"validated canonical manifest reconstructs its addressed revision",
+		);
+		Ok(hydrated)
+	}
+
+	async fn load_required_record(&self, key: RecordKey) -> Result<Arc<[u8]>, BuildError> {
+		self
+			.compiler
+			.inner
+			.storage
+			.load_record(key)
+			.await?
+			.ok_or_else(|| StorageError::corruption(StorageCorruption::MissingRecord { key }).into())
+	}
+
+	fn validate_manifest(&self, manifest: &RevisionManifest) -> Result<(), BuildError> {
+		let codecs = self
+			.compiler
+			.inner
+			.service_state_codecs
+			.get()
+			.expect("prepared compiler has a sealed state codec registry");
+		let mut stored = BTreeSet::new();
+		for service in manifest.services() {
+			stored.insert(service.service);
+			let Some(codec) = codecs.get(&service.service) else {
+				return Err(BuildError::StoredServiceNotRegistered {
+					service_id: service.service,
+				});
+			};
+			if service.state_codec != codec.codec_id() {
+				return Err(BuildError::ServiceStateCodecMismatch {
+					service_id: service.service,
+					stored: service.state_codec,
+					registered: codec.codec_id(),
+				});
+			}
+		}
+		for codec in codecs.values() {
+			if !stored.contains(&codec.service_id()) {
+				return Err(BuildError::RegisteredServiceNotStored {
+					service_id: codec.service_id(),
+					service: codec.service_name(),
+				});
+			}
+		}
+		Ok(())
 	}
 }
 
@@ -342,11 +532,12 @@ impl WeakCompiler {
 pub(crate) struct CompilerInner {
 	ready: AtomicBool,
 	services: OnceLock<HashMap<TypeId, Arc<ErasedValue>>>,
-	pub(crate) service_state_codecs: OnceLock<HashMap<ServiceId, ErasedServiceStateCodec>>,
+	pub(crate) service_state_codecs: OnceLock<BTreeMap<ServiceId, ErasedServiceStateCodec>>,
 	pub(crate) current: OnceLock<RwLock<Arc<Revision>>>,
 	pub(crate) writer: Mutex<()>,
 	pub(crate) resolvers: HashMap<QueryId, ResolverEntry>,
 	pub(crate) contents: ContentStore,
+	pub(crate) storage: Arc<dyn ErasedStorage>,
 }
 
 pub(crate) struct ResolverEntry {
@@ -354,10 +545,20 @@ pub(crate) struct ResolverEntry {
 	pub(crate) resolver: Arc<dyn ErasedResolver>,
 }
 
-#[derive(Default)]
 struct BuilderState {
 	services: Vec<Box<dyn ErasedServiceFactory>>,
 	resolvers: Vec<ResolverDefinition>,
+	storage: Arc<dyn ErasedStorage>,
+}
+
+impl Default for BuilderState {
+	fn default() -> Self {
+		Self {
+			services: Vec::new(),
+			resolvers: Vec::new(),
+			storage: erase_storage(MemoryStorage::default()),
+		}
+	}
 }
 
 impl BuilderState {
@@ -450,15 +651,33 @@ struct CreatedService {
 mod tests {
 	use std::convert::Infallible;
 	use std::fmt;
-	use std::sync::atomic::{AtomicUsize, Ordering};
+	use std::future::Future;
+	use std::pin::pin;
+	use std::rc::Rc;
+	use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+	use std::sync::Arc;
+	use std::task::{Context, Poll, Waker};
 
 	use super::{BuildError, Compiler, ResolverImplementation};
 	use crate::{
-		Artifact, ArtifactOutput, ContentId, Entity, EntityId, Input, InputValue, Many, Output,
-		OutputMaterializer, OutputValue, PersistableValue, Query, ResolveError, RevisionId, SchemaId,
-		Service, ServiceId, Set, ShapeId, StorageCorruption, Transient, ValueId, ValueIdentity,
-		WeakCompiler,
+		Artifact, ArtifactOutput, ContentId, EncodedRecord, Entity, EntityId, ImplementationId, Input,
+		InputValue, InvocationId, Many, MemoryStorage, MemoryStorageError, Output, OutputMaterializer,
+		OutputValue, PersistableValue, PublishOutcome, Query, RecordKey, ResolveError, RevisionId,
+		SchemaId, Service, ServiceId, Set, ShapeId, Storage, StorageCorruption, StoreOutcome,
+		Transient, ValueId, ValueIdentity, WeakCompiler,
 	};
+
+	fn block_on<F: Future>(future: F) -> F::Output {
+		let mut future = pin!(future);
+		let waker = Waker::noop();
+		let mut context = Context::from_waker(waker);
+		loop {
+			match future.as_mut().poll(&mut context) {
+				Poll::Ready(output) => return output,
+				Poll::Pending => std::thread::yield_now(),
+			}
+		}
+	}
 
 	#[derive(Clone)]
 	struct Source(String);
@@ -583,13 +802,160 @@ mod tests {
 		}
 	}
 
+	struct StatefulService;
+
+	impl Service for StatefulService {
+		const SERVICE_ID: ServiceId = ServiceId::new([45; 32]);
+
+		type Config = String;
+		type State = String;
+		type Error = Infallible;
+
+		fn create(state: Self::Config, _: WeakCompiler) -> Result<(Self, Self::State), Self::Error> {
+			Ok((Self, state))
+		}
+	}
+
+	struct IncompatibleStatefulService;
+
+	impl Service for IncompatibleStatefulService {
+		const SERVICE_ID: ServiceId = StatefulService::SERVICE_ID;
+
+		type Config = ();
+		type State = u64;
+		type Error = Infallible;
+
+		fn create((): Self::Config, _: WeakCompiler) -> Result<(Self, Self::State), Self::Error> {
+			Ok((Self, 0))
+		}
+	}
+
+	struct LocalConfig(Rc<()>);
+
+	impl Default for LocalConfig {
+		fn default() -> Self {
+			Self(Rc::new(()))
+		}
+	}
+
+	struct LocalConfigService;
+
+	impl Service for LocalConfigService {
+		const SERVICE_ID: ServiceId = ServiceId::new([46; 32]);
+
+		type Config = LocalConfig;
+		type State = ();
+		type Error = Infallible;
+
+		fn create(config: Self::Config, _: WeakCompiler) -> Result<(Self, Self::State), Self::Error> {
+			let LocalConfig(value) = config;
+			drop(value);
+			Ok((Self, ()))
+		}
+	}
+
+	struct TestStorage {
+		inner: MemoryStorage,
+		missing_records: bool,
+		conflicting_writes: bool,
+		stale_empty_read: AtomicBool,
+	}
+
+	impl TestStorage {
+		fn missing_records(inner: MemoryStorage) -> Self {
+			Self {
+				inner,
+				missing_records: true,
+				conflicting_writes: false,
+				stale_empty_read: AtomicBool::new(false),
+			}
+		}
+
+		fn conflicting_writes() -> Self {
+			Self {
+				inner: MemoryStorage::new(),
+				missing_records: false,
+				conflicting_writes: true,
+				stale_empty_read: AtomicBool::new(false),
+			}
+		}
+
+		fn stale_empty(inner: MemoryStorage) -> Self {
+			Self {
+				inner,
+				missing_records: false,
+				conflicting_writes: false,
+				stale_empty_read: AtomicBool::new(true),
+			}
+		}
+	}
+
+	impl Storage for TestStorage {
+		type Error = MemoryStorageError;
+
+		async fn load_record(&self, key: RecordKey) -> Result<Option<Arc<[u8]>>, Self::Error> {
+			if self.missing_records {
+				Ok(None)
+			} else {
+				self.inner.load_record(key).await
+			}
+		}
+
+		async fn store_record(&self, record: EncodedRecord) -> Result<StoreOutcome, Self::Error> {
+			if self.conflicting_writes {
+				Ok(StoreOutcome::Conflict)
+			} else {
+				self.inner.store_record(record).await
+			}
+		}
+
+		async fn load_memo_candidate(
+			&self,
+			invocation: InvocationId,
+			implementation: ImplementationId,
+		) -> Result<Option<Arc<[u8]>>, Self::Error> {
+			self
+				.inner
+				.load_memo_candidate(invocation, implementation)
+				.await
+		}
+
+		async fn store_memo_candidate(
+			&self,
+			invocation: InvocationId,
+			implementation: ImplementationId,
+			memo: Arc<[u8]>,
+		) -> Result<(), Self::Error> {
+			self
+				.inner
+				.store_memo_candidate(invocation, implementation, memo)
+				.await
+		}
+
+		async fn current_revision(&self) -> Result<Option<RevisionId>, Self::Error> {
+			if self.stale_empty_read.swap(false, Ordering::SeqCst) {
+				Ok(None)
+			} else {
+				self.inner.current_revision().await
+			}
+		}
+
+		async fn compare_exchange_revision(
+			&self,
+			expected: Option<RevisionId>,
+			next: RevisionId,
+		) -> Result<PublishOutcome, Self::Error> {
+			self.inner.compare_exchange_revision(expected, next).await
+		}
+	}
+
 	#[test]
 	fn builds_typed_immutable_registries() {
 		let mut builder = Compiler::builder();
 		builder.service::<TestService>(Some(Config { value: 7 }));
 		builder.resolver(parse).version(3);
 
-		let compiler = builder.build().expect("compiler should build");
+		let compiler = block_on(builder.build()).expect("compiler should build");
 		let service = compiler
 			.service::<TestService>()
 			.expect("service should exist");
@@ -615,9 +981,7 @@ mod tests {
 
 	#[test]
 	fn absent_service_lookup_is_none() {
-		let compiler = Compiler::builder()
-			.build()
-			.expect("empty compiler should build");
+		let compiler = block_on(Compiler::builder().build()).expect("empty compiler should build");
 		assert!(compiler.service::<TestService>().is_none());
 	}
 
@@ -625,7 +989,7 @@ mod tests {
 	fn registered_service_state_codecs_hydrate_through_type_erasure() {
 		let mut builder = Compiler::builder();
 		builder.service::<TestService>(None);
-		let compiler = builder.build().expect("compiler should build");
+		let compiler = block_on(builder.build()).expect("compiler should build");
 		let codec = compiler
 			.service_state_codec::<TestService>()
 			.expect("registered service should retain its state codec");
@@ -657,11 +1021,182 @@ mod tests {
 	}
 
 	#[test]
+	fn existing_history_hydrates_state_instead_of_constructor_candidate() {
+		let storage = MemoryStorage::new();
+		let mut first = Compiler::builder();
+		first
+			.storage(storage.clone())
+			.service::<StatefulService>(Some(String::from("stored")));
+		let first = block_on(first.build()).expect("initial compiler should build");
+		let revision = first.revision_id();
+
+		let mut reopened = Compiler::builder();
+		reopened
+			.storage(storage)
+			.service::<StatefulService>(Some(String::from("discarded")));
+		let reopened = block_on(reopened.build()).expect("stored compiler should reopen");
+
+		assert_eq!(reopened.revision_id(), revision);
+		assert_eq!(
+			reopened
+				.service_state::<StatefulService>()
+				.expect("stored state should hydrate")
+				.as_str(),
+			"stored",
+		);
+	}
+
+	#[test]
+	fn build_future_is_send_even_when_service_configuration_is_not() {
+		fn assert_send<T: Send>(_: &T) {}
+
+		let mut builder = Compiler::builder();
+		builder.service::<LocalConfigService>(Some(LocalConfig(Rc::new(()))));
+		let build = builder.build();
+		assert_send(&build);
+		block_on(build).expect("local configuration should be consumed before storage I/O");
+	}
+
+	#[test]
+	fn stored_and_registered_service_sets_must_match() {
+		let stored_service = MemoryStorage::new();
+		let mut first = Compiler::builder();
+		first
+			.storage(stored_service.clone())
+			.service::<StatefulService>(Some(String::from("stored")));
+		block_on(first.build()).expect("initial compiler should build");
+
+		let mut missing_registration = Compiler::builder();
+		missing_registration.storage(stored_service.clone());
+		assert!(matches!(
+			block_on(missing_registration.build()),
+			Err(BuildError::StoredServiceNotRegistered {
+				service_id: StatefulService::SERVICE_ID,
+			}),
+		));
+
+		let empty_history = MemoryStorage::new();
+		let mut empty = Compiler::builder();
+		empty.storage(empty_history.clone());
+		block_on(empty.build()).expect("empty history should build");
+
+		let mut missing_stored_service = Compiler::builder();
+		missing_stored_service
+			.storage(empty_history)
+			.service::<StatefulService>(Some(String::from("new")));
+		assert!(matches!(
+			block_on(missing_stored_service.build()),
+			Err(BuildError::RegisteredServiceNotStored {
+				service_id: StatefulService::SERVICE_ID,
+				..
+			}),
+		));
+
+		let mut rebuilt = Compiler::builder();
+		rebuilt
+			.storage(stored_service.new_history())
+			.service::<IncompatibleStatefulService>(None);
+		block_on(rebuilt.build()).expect("a fresh history should permit a clean rebuild");
+	}
+
+	#[test]
+	fn stored_state_codec_must_match_registration() {
+		let storage = MemoryStorage::new();
+		let mut first = Compiler::builder();
+		first
+			.storage(storage.clone())
+			.service::<StatefulService>(Some(String::from("stored")));
+		block_on(first.build()).expect("initial compiler should build");
+
+		let mut incompatible = Compiler::builder();
+		incompatible
+			.storage(storage)
+			.service::<IncompatibleStatefulService>(None);
+		assert!(matches!(
+			block_on(incompatible.build()),
+			Err(BuildError::ServiceStateCodecMismatch {
+				service_id: StatefulService::SERVICE_ID,
+				stored,
+				registered,
+			}) if stored == <String as PersistableValue>::CODEC_ID
+				&& registered == <u64 as PersistableValue>::CODEC_ID,
+		));
+	}
+
+	#[test]
+	fn missing_required_record_is_storage_corruption() {
+		let storage = MemoryStorage::new();
+		let mut first = Compiler::builder();
+		first.storage(storage.clone());
+		let first = block_on(first.build()).expect("initial compiler should build");
+
+		let mut reopened = Compiler::builder();
+		reopened.storage(TestStorage::missing_records(storage));
+		let error = match block_on(reopened.build()) {
+			Ok(_) => panic!("missing manifest should fail"),
+			Err(error) => error,
+		};
+		let BuildError::Storage { source } = error else {
+			panic!("unexpected build error");
+		};
+		assert!(matches!(
+			source.downcast_ref::<StorageCorruption>(),
+			Some(StorageCorruption::MissingRecord {
+				key: RecordKey::Revision(revision),
+			}) if *revision == first.revision_id(),
+		));
+	}
+
+	#[test]
+	fn immutable_record_conflict_is_storage_corruption() {
+		let mut builder = Compiler::builder();
+		builder.storage(TestStorage::conflicting_writes());
+		let error = match block_on(builder.build()) {
+			Ok(_) => panic!("conflicting manifest should fail"),
+			Err(error) => error,
+		};
+		let BuildError::Storage { source } = error else {
+			panic!("unexpected build error");
+		};
+		assert!(matches!(
+			source.downcast_ref::<StorageCorruption>(),
+			Some(StorageCorruption::ConflictingRecord {
+				key: RecordKey::Revision(_),
+			}),
+		));
+	}
+
+	#[test]
+	fn initial_publication_race_adopts_the_winning_revision() {
+		let storage = MemoryStorage::new();
+		let mut winner = Compiler::builder();
+		winner
+			.storage(storage.clone())
+			.service::<StatefulService>(Some(String::from("winner")));
+		let winner = block_on(winner.build()).expect("winning compiler should build");
+
+		let mut loser = Compiler::builder();
+		loser
+			.storage(TestStorage::stale_empty(storage))
+			.service::<StatefulService>(Some(String::from("loser")));
+		let loser = block_on(loser.build()).expect("loser should adopt the winner");
+
+		assert_eq!(loser.revision_id(), winner.revision_id());
+		assert_eq!(
+			loser
+				.service_state::<StatefulService>()
+				.expect("winner state should hydrate")
+				.as_str(),
+			"winner",
+		);
+	}
+
+	#[test]
 	fn service_uses_default_configuration() {
 		let mut builder = Compiler::builder();
 		builder.service::<TestService>(None);
 
-		let compiler = builder.build().expect("compiler should build");
+		let compiler = block_on(builder.build()).expect("compiler should build");
 		assert_eq!(
 			compiler
 				.service::<TestService>()
@@ -676,7 +1211,7 @@ mod tests {
 		let mut builder = Compiler::builder();
 		builder.resolver(aggregate);
 
-		let compiler = builder.build().expect("compiler should build");
+		let compiler = block_on(builder.build()).expect("compiler should build");
 		assert!(compiler.has_resolver::<Query<AggregateInput, AggregateOutput>>());
 	}
 
@@ -704,7 +1239,7 @@ mod tests {
 			.service::<CountedService>(None)
 			.service::<CountedService>(None);
 		assert!(matches!(
-			builder.build(),
+			block_on(builder.build()),
 			Err(BuildError::DuplicateService { .. })
 		));
 		assert_eq!(CONSTRUCTIONS.load(Ordering::SeqCst), 0);
@@ -744,7 +1279,7 @@ mod tests {
 			.service::<FirstService>(None)
 			.service::<SecondService>(None);
 		assert!(matches!(
-			builder.build(),
+			block_on(builder.build()),
 			Err(BuildError::DuplicateServiceId {
 				service_id: FirstService::SERVICE_ID,
 				..
@@ -758,7 +1293,7 @@ mod tests {
 		builder.resolver(parse);
 		builder.resolver(parse);
 		assert!(matches!(
-			builder.build(),
+			block_on(builder.build()),
 			Err(BuildError::DuplicateResolver { .. })
 		));
 	}
@@ -769,7 +1304,7 @@ mod tests {
 		builder.resolver(parse);
 		builder.resolver(parse_scalar);
 
-		let compiler = builder.build().expect("compiler should build");
+		let compiler = block_on(builder.build()).expect("compiler should build");
 		assert!(compiler.has_resolver::<Query<Source, Ast>>());
 		assert!(compiler.has_resolver::<Query<u32, Ast>>());
 		assert_eq!(compiler.resolver_count(), 2);
@@ -804,7 +1339,7 @@ mod tests {
 	fn concrete_service_error_is_preserved() {
 		let mut builder = Compiler::builder();
 		builder.service::<FailingService>(None);
-		let error = match builder.build() {
+		let error = match block_on(builder.build()) {
 			Ok(_) => panic!("service should fail"),
 			Err(error) => error,
 		};
@@ -817,8 +1352,11 @@ mod tests {
 	#[test]
 	fn builder_is_single_use() {
 		let mut builder = Compiler::builder();
-		let _compiler = builder.build().expect("first build should work");
-		assert!(matches!(builder.build(), Err(BuildError::AlreadyBuilt)));
+		let _compiler = block_on(builder.build()).expect("first build should work");
+		assert!(matches!(
+			block_on(builder.build()),
+			Err(BuildError::AlreadyBuilt)
+		));
 	}
 
 	#[test]

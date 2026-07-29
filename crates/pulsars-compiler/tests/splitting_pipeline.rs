@@ -273,7 +273,7 @@ fn compiler(codegen_runs: Arc<AtomicUsize>) -> Compiler {
 	builder.resolver(object_set);
 	builder.resolver(link);
 	builder.resolver(executable);
-	builder.build().expect("example compiler should build")
+	block_on(builder.build()).expect("example compiler should build")
 }
 
 fn load_object_entities(

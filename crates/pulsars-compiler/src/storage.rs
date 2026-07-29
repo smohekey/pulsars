@@ -293,6 +293,18 @@ impl Storage for MemoryStorage {
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum StorageCorruption {
+	/// A published or manifest-referenced immutable record was absent.
+	#[error("required storage record {key:?} is missing")]
+	MissingRecord {
+		/// Semantic key which was required by durable compiler state.
+		key: RecordKey,
+	},
+	/// An immutable semantic key already contained different bytes.
+	#[error("immutable storage record {key:?} conflicts with its canonical bytes")]
+	ConflictingRecord {
+		/// Semantic key whose existing bytes differed.
+		key: RecordKey,
+	},
 	/// Stored bytes could not be decoded by the codec named in their key.
 	#[error("storage record {key:?} could not be decoded: {source}")]
 	Decode {
@@ -380,6 +392,10 @@ impl StorageError {
 	pub(crate) fn corruption(corruption: StorageCorruption) -> Self {
 		Self(Arc::new(anyhow::Error::new(corruption)))
 	}
+
+	pub(crate) fn protocol(message: impl fmt::Display + fmt::Debug + Send + Sync + 'static) -> Self {
+		Self(Arc::new(anyhow::Error::msg(message)))
+	}
 }
 
 impl fmt::Debug for StorageError {
@@ -400,15 +416,11 @@ impl Error for StorageError {
 	}
 }
 
-#[allow(
-	dead_code,
-	reason = "the private adapter is exercised before compiler integration consumes it"
-)]
 type StorageFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, StorageError>> + Send + 'a>>;
 
 #[allow(
 	dead_code,
-	reason = "the private adapter is exercised before compiler integration consumes it"
+	reason = "durable memo operations are retained for later execution integration"
 )]
 pub(crate) trait ErasedStorage: Send + Sync {
 	fn load_record(&self, key: RecordKey) -> StorageFuture<'_, Option<Arc<[u8]>>>;
@@ -437,10 +449,6 @@ pub(crate) trait ErasedStorage: Send + Sync {
 	) -> StorageFuture<'_, PublishOutcome>;
 }
 
-#[allow(
-	dead_code,
-	reason = "the private adapter is exercised before compiler integration consumes it"
-)]
 struct StorageAdapter<S> {
 	storage: S,
 }
@@ -544,10 +552,6 @@ impl<S: Storage> ErasedStorage for StorageAdapter<S> {
 	}
 }
 
-#[allow(
-	dead_code,
-	reason = "the private adapter is exercised before compiler integration consumes it"
-)]
 pub(crate) fn erase_storage<S: Storage>(storage: S) -> Arc<dyn ErasedStorage> {
 	Arc::new(StorageAdapter { storage })
 }

@@ -17,10 +17,6 @@ pub(crate) struct ErasedServiceState {
 	pub(crate) service_id: ServiceId,
 	pub(crate) codec_id: CodecId,
 	pub(crate) value_id: ValueId,
-	#[allow(
-		dead_code,
-		reason = "encoded state is consumed by the durable revision adapter"
-	)]
 	pub(crate) encoded: Arc<[u8]>,
 	pub(crate) value: Arc<ErasedValue>,
 	pub(crate) service_type: TypeId,
@@ -45,28 +41,33 @@ impl ErasedServiceState {
 	pub(crate) fn typed<S: Service>(&self) -> Option<Arc<S::State>> {
 		self.value.clone().downcast().ok()
 	}
+
+	pub(crate) fn record(&self) -> EncodedRecord {
+		EncodedRecord::new(
+			RecordKey::ServiceState {
+				service: self.service_id,
+				codec: self.codec_id,
+				value: self.value_id,
+			},
+			self.encoded.clone(),
+		)
+	}
 }
 
-#[allow(
-	dead_code,
-	reason = "retained by the compiler for durable service-state hydration"
-)]
 #[derive(Clone, Copy)]
 pub(crate) struct ErasedServiceStateCodec {
 	service_id: ServiceId,
 	codec_id: CodecId,
+	service_name: &'static str,
 	decode: fn(ValueId, &[u8]) -> Result<ErasedServiceState, StorageError>,
 }
 
-#[allow(
-	dead_code,
-	reason = "retained by the compiler for durable service-state hydration"
-)]
 impl ErasedServiceStateCodec {
 	pub(crate) fn new<S: Service>() -> Self {
 		Self {
 			service_id: S::SERVICE_ID,
 			codec_id: S::State::CODEC_ID,
+			service_name: type_name::<S>(),
 			decode: |expected, bytes| {
 				decode_service_state_record::<S>(expected, bytes).map(ErasedServiceState::new::<S>)
 			},
@@ -79,6 +80,10 @@ impl ErasedServiceStateCodec {
 
 	pub(crate) const fn codec_id(self) -> CodecId {
 		self.codec_id
+	}
+
+	pub(crate) const fn service_name(self) -> &'static str {
+		self.service_name
 	}
 
 	pub(crate) fn decode(
@@ -177,6 +182,53 @@ impl Revision {
 			service_types,
 			ExecutionState::default(),
 		))
+	}
+
+	pub(crate) fn hydrate(
+		manifest: RevisionManifest,
+		states: HashMap<ServiceId, ErasedServiceState>,
+	) -> Arc<Self> {
+		let mut states = states;
+		let mut services = HashMap::new();
+		let mut service_types = HashMap::new();
+		for service in manifest.services {
+			let state = states
+				.remove(&service.service)
+				.expect("validated manifest has one hydrated state per service");
+			let service_type = state.service_type;
+			service_types.insert(service.service, service_type);
+			services.insert(
+				service_type,
+				ServiceRevision {
+					state,
+					epoch: service.epoch,
+					generations: service.generations.into_iter().collect(),
+				},
+			);
+		}
+		assert!(
+			states.is_empty(),
+			"validated manifest has no unreferenced hydrated service states",
+		);
+		Arc::new(Self::from_parts(
+			manifest.sequence,
+			services,
+			service_types,
+			ExecutionState::default(),
+		))
+	}
+
+	pub(crate) fn records(&self) -> Vec<EncodedRecord> {
+		let mut records: Vec<_> = self
+			.services
+			.values()
+			.map(|service| service.state.record())
+			.collect();
+		records.push(EncodedRecord::new(
+			RecordKey::Revision(self.id),
+			self.manifest.clone(),
+		));
+		records
 	}
 
 	pub(crate) fn id(&self) -> RevisionId {
@@ -322,6 +374,10 @@ pub(crate) struct RevisionManifest {
 }
 
 impl RevisionManifest {
+	pub(crate) fn services(&self) -> &[ManifestService] {
+		&self.services
+	}
+
 	fn from_services(
 		sequence: RevisionSequence,
 		services: &HashMap<TypeId, ServiceRevision>,
@@ -442,11 +498,11 @@ impl RevisionManifest {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-struct ManifestService {
-	service: ServiceId,
-	state_codec: CodecId,
-	state_value: ValueId,
-	epoch: ObservationEpoch,
+pub(crate) struct ManifestService {
+	pub(crate) service: ServiceId,
+	pub(crate) state_codec: CodecId,
+	pub(crate) state_value: ValueId,
+	pub(crate) epoch: ObservationEpoch,
 	generations: Vec<(ValueId, RevisionSequence)>,
 }
 
@@ -456,10 +512,6 @@ pub(crate) fn encode_revision_record(manifest: &RevisionManifest) -> EncodedReco
 	EncodedRecord::new(RecordKey::Revision(id), bytes)
 }
 
-#[allow(
-	dead_code,
-	reason = "consumed when compiler construction loads a durable revision"
-)]
 pub(crate) fn decode_revision_record(
 	expected: RevisionId,
 	bytes: &[u8],

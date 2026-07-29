@@ -1,6 +1,6 @@
 #![allow(
 	dead_code,
-	reason = "typed record codecs are consumed when compiler storage integration lands"
+	reason = "artifact record codecs are retained for later execution integration"
 )]
 
 use crate::value::ArtifactCodec;
