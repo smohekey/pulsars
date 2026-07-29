@@ -23,6 +23,7 @@
 mod compiler;
 mod execution;
 mod identity;
+mod memo_persistence;
 mod mutation;
 mod output_persistence;
 mod query;

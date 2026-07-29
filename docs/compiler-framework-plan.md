@@ -3545,43 +3545,53 @@ Review gate:
 - keep replaceable memo selectors and publication outside this API; and
 - add no listing or deletion surface before retention policy is accepted.
 
-#### Stage 7.12: strict persistence failure propagation
+#### Stage 7.12: derived-cache failure isolation
 
-The initial compiler does not silently degrade an attached storage failure into an uncached
-success. Optional absence remains a cache miss, but an adapter error during an attempted load or
-store fails the affected compiler operation and remains visible through `StorageError`.
+Durable artifacts and memo candidates are reconstructable query-cache data. Their availability
+does not determine whether a resolver can run. Missing records, adapter I/O failures, malformed
+candidate bytes, identity mismatches, and immutable artifact conflicts all reject the affected
+candidate or publication attempt without failing resolution.
 
 After a resolver returns successfully, durable and local installation proceeds in this order:
 
 1. materialize the complete output into private staged bindings and immutable values;
-2. store every persistable artifact payload required by the resolution;
-3. when the complete resolution is persistable, store its fully encoded memo candidate last;
-4. install the local entity bindings; and
-5. publish the completed local in-memory memo.
+2. capture the invocation's complete dependency set and construct its memo;
+3. when the resolver implementation and complete output are durable, attempt to store every
+   required artifact payload;
+4. only if every artifact write succeeds, attempt to store the encoded memo candidate last;
+5. atomically install the local entity bindings and in-memory memo; and
+6. return the resolved output regardless of derived-cache I/O success.
 
-Only after all attempted durable writes succeed does the invocation return its resolved output.
-Failure leaves no successful local resolution or returned entity handle. Immutable records stored
-before a later failure may remain unreachable and are safe; retrying the invocation may encounter
-them as `StoreOutcome::Unchanged`.
+`StoreOutcome::Stored` and `StoreOutcome::Unchanged` permit publication to continue. An adapter
+error or `StoreOutcome::Conflict` stops that durable attempt before the memo selector is replaced,
+but does not discard the valid local result. Immutable records stored before a later failure may
+remain unreachable and are safe.
 
-Non-persistable outputs skip durable storage and remain valid for the current process, but they do
-not claim durable memo reuse. A missing optional artifact or memo candidate may rerun its resolver;
-a real storage I/O error does not masquerade as absence. This keeps attached storage health
-observable and makes tests deterministic.
+On reuse, an absent memo candidate or referenced artifact is an ordinary cache hole. An adapter
+read error, malformed candidate, incompatible codec, stale dependency, inconsistent identity, or
+invalid artifact also makes the candidate unusable and reruns the resolver. A successful rerun may
+repair missing records and replace the candidate. Derived-cache problems are never converted into
+language diagnostics or resolver errors.
 
-A later explicit best-effort policy or adapter wrapper may collect and suppress derived-cache
-write failures if a concrete application needs degraded operation. The core does not introduce
-that reporting and policy surface before there is a consumer for it.
+This best-effort policy applies only to reconstructable query-cache operations. Published revision
+manifests and service-state records are authoritative compiler history: construction, mutation,
+refresh, and history hydration continue to propagate storage and corruption failures.
+
+The first integration retains enough internal context for later structured instrumentation but
+adds no cache-specific observer. Cache reporting belongs in a general compiler instrumentation
+design beside memo hits, misses, validation, resolver execution, and output cutoff.
 
 Review gate:
 
-- distinguish optional absence from adapter failure;
+- keep authoritative history failures strict;
+- treat every derived-cache load problem as a non-gating miss;
 - store required artifact payloads before their memo candidate;
-- install local bindings and memos only after attempted durable writes succeed;
-- leave no returned handle from a failed installation;
+- never replace a memo selector after one of its artifact writes fails;
+- preserve valid local resolution across every derived-cache write failure;
 - allow harmless unreachable immutable records after partial storage work;
-- skip durable reuse for non-persistable outputs; and
-- add no implicit best-effort mode.
+- skip durable storage unless both implementation and complete output are durable;
+- add no language diagnostic or `ResolveError` for cache health; and
+- defer a public reporting hook until general compiler instrumentation is designed.
 
 #### Stage 7.13: standalone storage substrate
 
@@ -4155,6 +4165,45 @@ Review gate:
 - preserve already-pinned read snapshots;
 - keep ordinary reads and root invocations free of storage I/O; and
 - keep the public refresh future runtime-neutral and `Send`.
+
+#### Stage 7.27: canonical durable memo codec
+
+Define the durable memo representation and canonical binary codec privately inside
+`pulsars-compiler`, without changing execution or performing storage I/O. Storage adapters continue
+to receive opaque `Arc<[u8]>` candidates selected by `(InvocationId, ImplementationId)` and do not
+interpret compiler dependency semantics.
+
+The versioned, magic-prefixed payload is self-describing and contains:
+
+- invocation, query, implementation, and resolved-input identities;
+- output codec and semantic output identities;
+- the recursively encoded resolved output;
+- entity, nested-invocation, and service-generation dependency observations; and
+- the schema, stable entity, and content identity of every produced artifact binding.
+
+Dependency entries use strict canonical logical-key order. Their observed content, output, or
+generation is not part of that key, so two observations of the same entity, invocation, or service
+key are rejected even when they name different observed values. Artifact bindings use strict
+`(SchemaId, EntityId)` order and reject duplicate logical entities regardless of content.
+
+Encoding canonicalizes framework-owned input order and rejects duplicate logical keys. Decoding
+rejects invalid magic or versions, truncation, impossible counts, unknown dependency tags,
+non-canonical ordering, duplicate keys, trailing bytes, and an invocation identity inconsistent
+with its query and input identities. Selector matching, typed output decoding, output-identity
+validation, dependency validation, and artifact hydration remain responsibilities of the later
+reuse layer; failure there rejects the cache candidate rather than compilation.
+
+Review gate:
+
+- expose no durable memo model or codec through the public API;
+- retain opaque candidate bytes in `Storage`;
+- include identities already present in the replaceable selector;
+- make repeated encoding deterministic and independent of input collection order;
+- preserve every dependency-generation component exactly;
+- reject duplicate logical dependencies and artifact bindings;
+- bound untrusted count processing by remaining payload bytes;
+- consume the complete payload; and
+- change no resolver, storage, or local memo behavior in this checkpoint.
 
 Stage 7 review gate:
 
