@@ -3556,16 +3556,22 @@ After a resolver returns successfully, durable and local installation proceeds i
 
 1. materialize the complete output into private staged bindings and immutable values;
 2. capture the invocation's complete dependency set and construct its memo;
-3. when the resolver implementation and complete output are durable, attempt to store every
-   required artifact payload;
-4. only if every artifact write succeeds, attempt to store the encoded memo candidate last;
-5. atomically install the local entity bindings and in-memory memo; and
+3. validate and atomically install the local content, entity bindings, and in-memory memo;
+4. when the accepted resolver implementation and complete output are durable, attempt to store
+   every required artifact payload;
+5. only if every artifact write succeeds, attempt to store the encoded memo candidate last; and
 6. return the resolved output regardless of derived-cache I/O success.
 
 `StoreOutcome::Stored` and `StoreOutcome::Unchanged` permit publication to continue. An adapter
 error or `StoreOutcome::Conflict` stops that durable attempt before the memo selector is replaced,
 but does not discard the valid local result. Immutable records stored before a later failure may
 remain unreachable and are safe.
+
+Local commit precedes cache publication because concurrent executions must first select or validate
+the accepted process-local resolution. Publishing before local conflict detection could leave the
+losing result as the durable candidate. The inline cache attempt may delay return, but its outcome
+cannot change the already accepted result. A later runtime-neutral background policy would require
+an explicit lifecycle and is not inferred here.
 
 On reuse, an absent memo candidate or referenced artifact is an ordinary cache hole. An adapter
 read error, malformed candidate, incompatible codec, stale dependency, inconsistent identity, or
@@ -3585,6 +3591,7 @@ Review gate:
 
 - keep authoritative history failures strict;
 - treat every derived-cache load problem as a non-gating miss;
+- atomically select the accepted local resolution before durable publication;
 - store required artifact payloads before their memo candidate;
 - never replace a memo selector after one of its artifact writes fails;
 - preserve valid local resolution across every derived-cache write failure;
@@ -4204,6 +4211,49 @@ Review gate:
 - bound untrusted count processing by remaining payload bytes;
 - consume the complete payload; and
 - change no resolver, storage, or local memo behavior in this checkpoint.
+
+#### Stage 7.28: staged resolution and atomic local commit
+
+Change only the private erased execution boundary. Public resolver functions retain their existing
+typed shape:
+
+```rust
+async fn resolver(input: Input<I>) -> Result<Output<O>, E>;
+```
+
+The typed erased wrapper materializes `Output<O>` into a private `StagedResolution` containing the
+resolved erased output, semantic output identity, artifact observations, and still-uninstalled
+typed artifact values. It performs no content-store, entity-binding, memo, or storage mutation.
+After the wrapper returns, the engine captures the invocation's complete dependency set and submits
+the staged resolution to one local `commit_resolution` operation.
+
+Fresh completion acquires the shared content store, current revision's entity bindings, and current
+revision's memo store in that fixed order. It validates schema types, immutable content types,
+entity producers, entity contents, and the complete memo before modifying any collection. Only
+after every check succeeds does it install content, bindings, and the memo. An identical concurrent
+completion is idempotent and returns the already installed resolution; a conflict leaves no partial
+content, binding, or memo.
+
+Immediate-predecessor memo promotion uses the same validate-before-apply memo rule while holding
+the candidate bindings, current bindings, and current memo store. It therefore cannot promote
+entity bindings and then discover a memo conflict.
+
+This checkpoint prepares the transaction boundary only. It does not encode artifact records or
+outputs, access memo-candidate storage, change resolver signatures, or alter successful query
+semantics.
+
+Review gate:
+
+- keep typed resolver functions source-compatible;
+- install nothing from the erased wrapper;
+- capture dependencies before local commit;
+- acquire local commit locks in one fixed order;
+- validate every content, binding, and memo conflict before applying changes;
+- make identical concurrent completions idempotent;
+- leave no new artifact binding after a memo conflict;
+- leave no new memo after an artifact conflict;
+- apply the same memo atomicity to predecessor promotion; and
+- perform no durable cache I/O in this checkpoint.
 
 Stage 7 review gate:
 

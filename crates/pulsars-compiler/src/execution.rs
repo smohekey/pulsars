@@ -346,6 +346,11 @@ pub(crate) struct StagedArtifact {
 	type_name: &'static str,
 }
 
+pub(crate) struct StagedResolution {
+	resolution: ResolvedInvocation,
+	artifacts: Vec<StagedArtifact>,
+}
+
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) struct EntityObservation {
 	pub(crate) schema: SchemaId,
@@ -412,11 +417,25 @@ impl ExecutionState {
 		}
 	}
 
-	fn commit(
+	fn commit_resolution(
 		&self,
 		content_store: &ContentStore,
-		staged: Vec<StagedArtifact>,
-	) -> Result<(), ResolveError> {
+		invocation: InvocationId,
+		staged: StagedResolution,
+		dependencies: Arc<[ResolutionDependency]>,
+		query: QueryId,
+		implementation: ResolverImplementation,
+	) -> Result<ResolvedInvocation, ResolveError> {
+		let StagedResolution {
+			resolution,
+			artifacts,
+		} = staged;
+		let memo = ResolutionMemo {
+			query,
+			implementation,
+			dependencies,
+			resolution,
+		};
 		let mut contents = content_store
 			.contents
 			.write()
@@ -426,9 +445,14 @@ impl ExecutionState {
 			.entities
 			.write()
 			.map_err(|_| ResolveError::engine(EngineError::EntityStorePoisoned))?;
+		let mut memos = self
+			.current
+			.memos
+			.write()
+			.map_err(|_| ResolveError::engine(EngineError::MemoStorePoisoned))?;
 
 		let mut staged_types = HashMap::new();
-		for artifact in &staged {
+		for artifact in &artifacts {
 			if let Some((existing_type, existing_name)) = contents.schema_types.get(&artifact.schema)
 				&& *existing_type != artifact.type_id
 			{
@@ -487,8 +511,9 @@ impl ExecutionState {
 				}));
 			}
 		}
+		let existing = validate_memo(&memos, invocation, &memo)?;
 
-		for artifact in staged {
+		for artifact in artifacts {
 			let content_key = ContentKey {
 				schema: artifact.schema,
 				content: artifact.content,
@@ -521,7 +546,13 @@ impl ExecutionState {
 				},
 			);
 		}
-		Ok(())
+		if let Some(existing) = existing {
+			Ok(existing)
+		} else {
+			let resolution = memo.resolution.clone();
+			memos.insert(invocation, memo);
+			Ok(resolution)
+		}
 	}
 
 	fn load<T: Artifact>(
@@ -636,6 +667,11 @@ impl ExecutionState {
 			.entities
 			.write()
 			.map_err(|_| ResolveError::engine(EngineError::EntityStorePoisoned))?;
+		let mut current_memos = self
+			.current
+			.memos
+			.write()
+			.map_err(|_| ResolveError::engine(EngineError::MemoStorePoisoned))?;
 
 		for artifact in memo.resolution.artifacts.iter().copied() {
 			let key = EntityKey {
@@ -667,6 +703,7 @@ impl ExecutionState {
 				}));
 			}
 		}
+		let existing = validate_memo(&current_memos, invocation, &memo)?;
 		for artifact in memo.resolution.artifacts.iter().copied() {
 			let key = EntityKey {
 				schema: artifact.schema,
@@ -678,41 +715,37 @@ impl ExecutionState {
 				.expect("candidate bindings were validated before promotion");
 			current_entities.insert(key, binding);
 		}
-		drop(current_entities);
-		drop(candidate_entities);
-
-		self.insert_memo(invocation, memo)
-	}
-
-	fn insert_memo(
-		&self,
-		invocation: InvocationId,
-		memo: ResolutionMemo,
-	) -> Result<ResolvedInvocation, ResolveError> {
-		let mut memos = self
-			.current
-			.memos
-			.write()
-			.map_err(|_| ResolveError::engine(EngineError::MemoStorePoisoned))?;
-		if let Some(existing) = memos.get(&invocation) {
-			if existing.query != memo.query
-				|| existing.implementation != memo.implementation
-				|| existing.dependencies != memo.dependencies
-				|| existing.resolution.output_id != memo.resolution.output_id
-				|| existing.resolution.artifacts != memo.resolution.artifacts
-			{
-				return Err(ResolveError::engine(EngineError::MemoConflict {
-					invocation,
-					existing: existing.resolution.output_id,
-					incoming: memo.resolution.output_id,
-				}));
-			}
-			return Ok(existing.resolution.clone());
+		if let Some(existing) = existing {
+			Ok(existing)
+		} else {
+			let resolution = memo.resolution.clone();
+			current_memos.insert(invocation, memo);
+			Ok(resolution)
 		}
-		let resolution = memo.resolution.clone();
-		memos.insert(invocation, memo);
-		Ok(resolution)
 	}
+}
+
+fn validate_memo(
+	memos: &HashMap<InvocationId, ResolutionMemo>,
+	invocation: InvocationId,
+	incoming: &ResolutionMemo,
+) -> Result<Option<ResolvedInvocation>, ResolveError> {
+	let Some(existing) = memos.get(&invocation) else {
+		return Ok(None);
+	};
+	if existing.query != incoming.query
+		|| existing.implementation != incoming.implementation
+		|| existing.dependencies != incoming.dependencies
+		|| existing.resolution.output_id != incoming.resolution.output_id
+		|| existing.resolution.artifacts != incoming.resolution.artifacts
+	{
+		return Err(ResolveError::engine(EngineError::MemoConflict {
+			invocation,
+			existing: existing.resolution.output_id,
+			incoming: incoming.resolution.output_id,
+		}));
+	}
+	Ok(Some(existing.resolution.clone()))
 }
 
 fn memo(
@@ -810,11 +843,10 @@ impl<'a> OutputMaterializer<'a> {
 pub(crate) trait ErasedResolver: Send + Sync + 'static {
 	fn resolve(
 		self: Arc<Self>,
-		compiler: Compiler,
 		frame: AmbientFrame,
 		invocation: InvocationId,
 		input: Arc<ErasedValue>,
-	) -> BoxFuture<Result<ResolvedInvocation, ResolveError>>;
+	) -> BoxFuture<Result<StagedResolution, ResolveError>>;
 }
 
 pub(crate) struct TypedResolver<R, Q> {
@@ -838,11 +870,10 @@ where
 {
 	fn resolve(
 		self: Arc<Self>,
-		compiler: Compiler,
 		frame: AmbientFrame,
 		invocation: InvocationId,
 		input: Arc<ErasedValue>,
-	) -> BoxFuture<Result<ResolvedInvocation, ResolveError>> {
+	) -> BoxFuture<Result<StagedResolution, ResolveError>> {
 		let input = match input.downcast::<<Q::Input as InputValue>::Resolved>() {
 			Ok(input) => input.as_ref().clone(),
 			Err(_) => {
@@ -860,7 +891,6 @@ where
 		Box::pin(async move {
 			let output = ScopedResolverFuture::new(future, resolver_frame).await?;
 			let output = output.map_err(|error| ResolveError::resolver(Q::QUERY_ID, error))?;
-			let revision = frame.scope()?.revision.clone();
 			let mut staged = Vec::new();
 			let mut materializer = OutputMaterializer::root(invocation, &mut staged);
 			let resolved = output.materialize(&mut materializer)?;
@@ -873,13 +903,13 @@ where
 					content: artifact.content,
 				})
 				.collect();
-			revision
-				.execution
-				.commit(&compiler.inner.contents, staged)?;
-			Ok(ResolvedInvocation {
-				output: Arc::new(resolved),
-				output_id,
-				artifacts,
+			Ok(StagedResolution {
+				resolution: ResolvedInvocation {
+					output: Arc::new(resolved),
+					output_id,
+					artifacts,
+				},
+				artifacts: staged,
 			})
 		})
 	}
@@ -1191,19 +1221,18 @@ async fn resolve_invocation(
 		return Ok(resolution);
 	}
 
-	let resolution = resolver
-		.resolve(compiler.clone(), child.clone(), invocation, recipe.input)
+	let staged = resolver
+		.resolve(child.clone(), invocation, recipe.input)
 		.await?;
 	let dependencies = child.dependencies()?;
 	let revision = frame.scope()?.revision.clone();
-	revision.execution.insert_memo(
+	revision.execution.commit_resolution(
+		&compiler.inner.contents,
 		invocation,
-		ResolutionMemo {
-			query: recipe.query,
-			implementation,
-			dependencies,
-			resolution,
-		},
+		staged,
+		dependencies,
+		recipe.query,
+		implementation,
 	)
 }
 
@@ -1324,6 +1353,7 @@ where
 
 #[cfg(test)]
 mod tests {
+	use std::any::{type_name, TypeId};
 	use std::convert::Infallible;
 	use std::fmt;
 	use std::future::Future;
@@ -1333,8 +1363,9 @@ mod tests {
 	use std::task::{Context, Poll, Waker};
 
 	use super::{
-		invoke, load, EngineError, EntityObservation, OutputMaterializer, ResolutionDependency,
-		ResolveError,
+		invoke, load, ContentKey, ContentStore, EngineError, EntityObservation, ExecutionState,
+		OutputMaterializer, ResolutionDependency, ResolveError, ResolvedInvocation, StagedArtifact,
+		StagedResolution,
 	};
 	use crate::{
 		Artifact, ArtifactOutput, Compiler, ContentId, Entity, EntityId, Input, InputValue,
@@ -1396,6 +1427,162 @@ mod tests {
 	#[derive(Clone, Debug, Eq, PartialEq)]
 	struct Source(Arc<str>);
 	artifact!(Source, 11);
+
+	fn staged_sources(
+		invocation: InvocationId,
+		output: EntityId,
+		artifacts: &[(EntityId, &'static str)],
+	) -> StagedResolution {
+		let mut staged = Vec::new();
+		let mut observations = Vec::new();
+		for (entity, text) in artifacts {
+			let value = Source(Arc::from(*text));
+			let content = value.content_id();
+			staged.push(StagedArtifact {
+				schema: Source::SCHEMA_ID,
+				entity: *entity,
+				producer: invocation,
+				content,
+				value: Arc::new(value),
+				type_id: TypeId::of::<Source>(),
+				type_name: type_name::<Source>(),
+			});
+			observations.push(EntityObservation {
+				schema: Source::SCHEMA_ID,
+				entity: *entity,
+				content,
+			});
+		}
+		let output = Entity::<Source>::new(output);
+		StagedResolution {
+			resolution: ResolvedInvocation {
+				output: Arc::new(output),
+				output_id: output.value_id(),
+				artifacts: observations.into(),
+			},
+			artifacts: staged,
+		}
+	}
+
+	#[test]
+	fn local_resolution_commit_is_idempotent_and_conflict_atomic() {
+		let contents = ContentStore::default();
+		let execution = ExecutionState::default();
+		let query = Query::<u32, Source>::QUERY_ID;
+		let invocation = InvocationId::of(query, 1_u32.value_id());
+		let first_entity = EntityId::output(invocation, &[1]);
+		let extra_entity = EntityId::output(invocation, &[2]);
+
+		let first = execution
+			.commit_resolution(
+				&contents,
+				invocation,
+				staged_sources(invocation, first_entity, &[(first_entity, "first")]),
+				Arc::from([]),
+				query,
+				ResolverImplementation::Ephemeral,
+			)
+			.expect("first resolution should commit");
+		let repeated = execution
+			.commit_resolution(
+				&contents,
+				invocation,
+				staged_sources(invocation, first_entity, &[(first_entity, "first")]),
+				Arc::from([]),
+				query,
+				ResolverImplementation::Ephemeral,
+			)
+			.expect("identical completion should be idempotent");
+		assert_eq!(first.output_id, repeated.output_id);
+
+		let memo_conflict = match execution.commit_resolution(
+			&contents,
+			invocation,
+			staged_sources(
+				invocation,
+				first_entity,
+				&[(first_entity, "first"), (extra_entity, "extra")],
+			),
+			Arc::from([]),
+			query,
+			ResolverImplementation::Ephemeral,
+		) {
+			Ok(_) => panic!("different artifact set should conflict with the completed memo"),
+			Err(error) => error,
+		};
+		assert!(matches!(
+			memo_conflict.downcast_ref::<EngineError>(),
+			Some(EngineError::MemoConflict {
+				invocation: conflict,
+				..
+			}) if *conflict == invocation,
+		));
+		assert!(matches!(
+			execution.observation(Source::SCHEMA_ID, extra_entity),
+			Err(ref error)
+				if matches!(
+					error.downcast_ref::<EngineError>(),
+					Some(EngineError::UnknownEntity { entity, .. }) if *entity == extra_entity,
+				),
+		));
+		assert_eq!(
+			contents
+				.producer(Source::SCHEMA_ID, extra_entity)
+				.expect("producer store should remain readable"),
+			None,
+		);
+		assert!(!contents
+			.contents
+			.read()
+			.expect("content store should remain readable")
+			.contents
+			.contains_key(&ContentKey {
+				schema: Source::SCHEMA_ID,
+				content: ContentId::of_bytes(b"extra"),
+			}));
+
+		let other = InvocationId::of(query, 2_u32.value_id());
+		let binding_conflict = match execution.commit_resolution(
+			&contents,
+			other,
+			staged_sources(other, first_entity, &[(first_entity, "conflicting")]),
+			Arc::from([]),
+			query,
+			ResolverImplementation::Ephemeral,
+		) {
+			Ok(_) => panic!("another producer cannot replace the existing entity binding"),
+			Err(error) => error,
+		};
+		assert!(matches!(
+			binding_conflict.downcast_ref::<EngineError>(),
+			Some(EngineError::EntityProducerConflict {
+				entity,
+				existing,
+				incoming,
+				..
+			}) if *entity == first_entity && *existing == invocation && *incoming == other,
+		));
+		assert!(execution
+			.memo(other, query, ResolverImplementation::Ephemeral)
+			.expect("memo store should remain readable")
+			.is_none());
+		assert!(!contents
+			.contents
+			.read()
+			.expect("content store should remain readable")
+			.contents
+			.contains_key(&ContentKey {
+				schema: Source::SCHEMA_ID,
+				content: ContentId::of_bytes(b"conflicting"),
+			}));
+		assert_eq!(
+			execution
+				.observation(Source::SCHEMA_ID, first_entity)
+				.expect("first binding should remain installed")
+				.content,
+			ContentId::of_bytes(b"first"),
+		);
+	}
 
 	#[derive(Clone, Debug, Eq, PartialEq)]
 	struct Ast(Arc<str>);
