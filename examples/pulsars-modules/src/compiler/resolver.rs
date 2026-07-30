@@ -180,3 +180,7 @@ async fn executable(input: Input<BuildRequest>) -> Result<Output<Executable>, Re
 	let executable = invoke::<Query<Set<ObjectCode>, Executable>>(objects).await?;
 	Ok(Output::forward(executable))
 }
+
+#[cfg(test)]
+#[path = "resolver_workloads.rs"]
+mod workload_tests;
