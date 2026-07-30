@@ -381,6 +381,7 @@ dependencies = [
 name = "pulsars-modules"
 version = "0.1.0"
 dependencies = [
+ "pulsars-compiler",
  "pulsars-hir",
  "pulsars-hir-builder",
  "pulsars-modules-syntax",
