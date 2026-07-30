@@ -1,9 +1,9 @@
-use std::sync::Arc;
+use std::{collections::BTreeSet, convert::Infallible, sync::Arc};
 
 use pulsars_compiler::{
-	Artifact, ArtifactOutput, CodecId, ContentId, DependencyKey, Entity, InputValue,
-	OutputMaterializer, OutputValue, PersistableValue, ResolveError, SchemaId, ShapeId, Transient,
-	ValueId, ValueIdentity,
+	Artifact, ArtifactOutput, CodecId, ContentId, DependencyKey, Durable, Entity, InputValue,
+	OutputMaterializer, OutputValue, PersistableValue, ResolveError, SchemaId, Set, ShapeId,
+	Transient, ValueId, ValueIdentity,
 };
 use pulsars_syntax::Syntax;
 
@@ -82,6 +82,40 @@ impl PersistableValue for ModuleId {
 }
 
 impl DependencyKey for ModuleId {}
+
+/// Caller-selected compilation root.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BuildRequest {
+	entry: ModuleId,
+}
+
+impl BuildRequest {
+	/// Constructs a request rooted at `entry`.
+	#[must_use]
+	pub const fn new(entry: ModuleId) -> Self {
+		Self { entry }
+	}
+
+	/// Returns the requested entry module.
+	#[must_use]
+	pub const fn entry(&self) -> &ModuleId {
+		&self.entry
+	}
+}
+
+impl ValueIdentity for BuildRequest {
+	fn value_id(&self) -> ValueId {
+		ValueId::composite(
+			b"pulsars/examples/modules/build-request/v1",
+			[self.entry.value_id()],
+		)
+	}
+}
+
+impl InputValue for BuildRequest {
+	const SHAPE_ID: ShapeId = ShapeId::named("pulsars/examples/modules/shape/build-request/v1");
+	type Resolved = Self;
+}
 
 #[derive(Debug)]
 struct SourceInner {
@@ -347,6 +381,218 @@ impl Artifact for LoweringDiagnostics {
 
 artifact_value!(LoweringDiagnostics);
 
+/// Canonical module nodes and import edges discovered from one entry point.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ModuleGraph {
+	entry: ModuleId,
+	modules: Set<ModuleId>,
+	imports: Arc<[(ModuleId, ModuleId)]>,
+}
+
+impl ModuleGraph {
+	/// Canonicalizes discovered module nodes and directed import edges.
+	#[must_use]
+	pub fn new(
+		entry: ModuleId,
+		modules: impl IntoIterator<Item = ModuleId>,
+		imports: impl IntoIterator<Item = (ModuleId, ModuleId)>,
+	) -> Self {
+		let mut module_set = modules.into_iter().collect::<BTreeSet<_>>();
+		module_set.insert(entry.clone());
+		let imports = imports.into_iter().collect::<BTreeSet<_>>();
+		for (source, target) in &imports {
+			module_set.insert(source.clone());
+			module_set.insert(target.clone());
+		}
+
+		Self {
+			entry,
+			modules: Set::new(module_set.into_iter().collect::<Vec<_>>()),
+			imports: imports.into_iter().collect::<Vec<_>>().into(),
+		}
+	}
+
+	/// Returns the graph's requested entry module.
+	#[must_use]
+	pub const fn entry(&self) -> &ModuleId {
+		&self.entry
+	}
+
+	/// Returns the canonical module set selected by this graph.
+	#[must_use]
+	pub const fn modules(&self) -> &Set<ModuleId> {
+		&self.modules
+	}
+
+	/// Returns canonical `(importer, imported)` edges.
+	#[must_use]
+	pub fn imports(&self) -> &[(ModuleId, ModuleId)] {
+		&self.imports
+	}
+}
+
+impl Artifact for ModuleGraph {
+	type Persistence = Transient;
+
+	const SCHEMA_ID: SchemaId =
+		SchemaId::declared("pulsars/examples/modules/module-graph", 1, [0; 32]);
+
+	fn content_id(&self) -> ContentId {
+		let mut encoded = Vec::new();
+		write_bytes(&mut encoded, self.entry.as_str().as_bytes());
+		write_len(&mut encoded, self.modules.len());
+		for module in self.modules.iter() {
+			write_bytes(&mut encoded, module.as_str().as_bytes());
+		}
+		write_len(&mut encoded, self.imports.len());
+		for (source, target) in self.imports.iter() {
+			write_bytes(&mut encoded, source.as_str().as_bytes());
+			write_bytes(&mut encoded, target.as_str().as_bytes());
+		}
+		ContentId::of_bytes(&encoded)
+	}
+}
+
+artifact_value!(ModuleGraph);
+
+/// Durable output of language-specific code generation for one module.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ObjectCode(Arc<[u8]>);
+
+impl ObjectCode {
+	/// Constructs immutable object bytes.
+	#[must_use]
+	pub fn new(bytes: impl Into<Arc<[u8]>>) -> Self {
+		Self(bytes.into())
+	}
+
+	/// Returns the object bytes.
+	#[must_use]
+	pub fn bytes(&self) -> &[u8] {
+		&self.0
+	}
+}
+
+impl ValueIdentity for ObjectCode {
+	fn value_id(&self) -> ValueId {
+		ValueId::artifact(Self::SCHEMA_ID, self.content_id())
+	}
+}
+
+impl PersistableValue for ObjectCode {
+	const CODEC_ID: CodecId = CodecId::declared("pulsars/examples/modules/object-code", 1);
+
+	type DecodeError = Infallible;
+
+	fn encode(&self) -> Vec<u8> {
+		self.0.to_vec()
+	}
+
+	fn decode(bytes: &[u8]) -> Result<Self, Self::DecodeError> {
+		Ok(Self::new(Arc::<[u8]>::from(bytes)))
+	}
+}
+
+impl Artifact for ObjectCode {
+	type Persistence = Durable;
+
+	const SCHEMA_ID: SchemaId = SchemaId::declared(
+		"pulsars/examples/modules/object-code",
+		1,
+		*hir::HIR_SCHEMA.as_bytes(),
+	);
+
+	fn content_id(&self) -> ContentId {
+		ContentId::of_bytes(&self.0)
+	}
+}
+
+impl InputValue for ObjectCode {
+	const SHAPE_ID: ShapeId = ShapeId::artifact(Self::SCHEMA_ID);
+	type Resolved = Entity<Self>;
+}
+
+impl OutputValue for ObjectCode {
+	type Persistence = ArtifactOutput;
+
+	const SHAPE_ID: ShapeId = ShapeId::artifact(Self::SCHEMA_ID);
+	type Resolved = Entity<Self>;
+
+	fn materialize(
+		self,
+		materializer: &mut OutputMaterializer<'_>,
+	) -> Result<Self::Resolved, ResolveError> {
+		materializer.artifact(self)
+	}
+}
+
+/// Durable linked output for one complete build request.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Executable(Arc<[u8]>);
+
+impl Executable {
+	/// Constructs immutable executable bytes.
+	#[must_use]
+	pub fn new(bytes: impl Into<Arc<[u8]>>) -> Self {
+		Self(bytes.into())
+	}
+
+	/// Returns the linked executable bytes.
+	#[must_use]
+	pub fn bytes(&self) -> &[u8] {
+		&self.0
+	}
+}
+
+impl ValueIdentity for Executable {
+	fn value_id(&self) -> ValueId {
+		ValueId::artifact(Self::SCHEMA_ID, self.content_id())
+	}
+}
+
+impl PersistableValue for Executable {
+	const CODEC_ID: CodecId = CodecId::declared("pulsars/examples/modules/executable", 1);
+
+	type DecodeError = Infallible;
+
+	fn encode(&self) -> Vec<u8> {
+		self.0.to_vec()
+	}
+
+	fn decode(bytes: &[u8]) -> Result<Self, Self::DecodeError> {
+		Ok(Self::new(Arc::<[u8]>::from(bytes)))
+	}
+}
+
+impl Artifact for Executable {
+	type Persistence = Durable;
+
+	const SCHEMA_ID: SchemaId = SchemaId::declared("pulsars/examples/modules/executable", 1, [0; 32]);
+
+	fn content_id(&self) -> ContentId {
+		ContentId::of_bytes(&self.0)
+	}
+}
+
+impl InputValue for Executable {
+	const SHAPE_ID: ShapeId = ShapeId::artifact(Self::SCHEMA_ID);
+	type Resolved = Entity<Self>;
+}
+
+impl OutputValue for Executable {
+	type Persistence = ArtifactOutput;
+
+	const SHAPE_ID: ShapeId = ShapeId::artifact(Self::SCHEMA_ID);
+	type Resolved = Entity<Self>;
+
+	fn materialize(
+		self,
+		materializer: &mut OutputMaterializer<'_>,
+	) -> Result<Self::Resolved, ResolveError> {
+		materializer.artifact(self)
+	}
+}
+
 fn content_id<'a>(domain: &[u8], parts: impl IntoIterator<Item = &'a [u8]>) -> ContentId {
 	let parts = parts.into_iter().collect::<Vec<_>>();
 	let mut encoded = Vec::new();
@@ -358,4 +604,13 @@ fn content_id<'a>(domain: &[u8], parts: impl IntoIterator<Item = &'a [u8]>) -> C
 		encoded.extend_from_slice(part);
 	}
 	ContentId::of_bytes(&encoded)
+}
+
+fn write_len(bytes: &mut Vec<u8>, len: usize) {
+	bytes.extend_from_slice(&(len as u64).to_le_bytes());
+}
+
+fn write_bytes(output: &mut Vec<u8>, bytes: &[u8]) {
+	write_len(output, bytes.len());
+	output.extend_from_slice(bytes);
 }
