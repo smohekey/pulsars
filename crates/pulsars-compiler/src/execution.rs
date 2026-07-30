@@ -3221,6 +3221,13 @@ mod tests {
 			.expect("successful forwarding query should have a memo");
 
 		assert!(memo.resolution.artifacts.is_empty());
+		assert!(memo.dependencies.iter().any(|dependency| {
+			matches!(
+				dependency,
+				ResolutionDependency::Invocation { invocation, .. }
+					if *invocation == producer
+			)
+		}));
 		assert_eq!(
 			compiler
 				.inner

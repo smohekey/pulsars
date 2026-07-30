@@ -33,6 +33,13 @@
 //! ownership. Revision-local bindings own immutable artifact allocations
 //! shared through a weak content-addressed interner; expired interner metadata
 //! is reclaimed by later local commits without a background task.
+//!
+//! Stable invocation recipes and entity-to-producer associations are retained
+//! for the lifetime of a compiler. This preserves the guarantee that a cheap
+//! [`Entity`] handle copied from an older revision can pull its producer in a
+//! later revision. [`Compiler::stats`] exposes that intentionally monotonic
+//! retention through [`RecipeUsage`]; dropping the compiler is its reclamation
+//! boundary.
 
 mod compiler;
 mod execution;

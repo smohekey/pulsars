@@ -184,6 +184,11 @@ pub struct ContentUsage {
 }
 
 /// Current stable producer-recipe retention.
+///
+/// This is compiler-lifetime state, not an evictable cache. The counts may
+/// grow monotonically as distinct query inputs and entity identities are seen.
+/// Retention lets entity handles from older revisions pull their stable
+/// producers later; dropping the compiler releases it.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct RecipeUsage {

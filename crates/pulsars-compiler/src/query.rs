@@ -78,6 +78,12 @@ impl<O: OutputValue> Output<O> {
 	}
 
 	/// Forwards an already-resolved output without assigning new entity identities.
+	///
+	/// Any entity handles contained in `value` remain owned by their original
+	/// producer. Forwarding does not itself resolve or load them. A value
+	/// obtained from [`crate::invoke`] has its nested dependency recorded there;
+	/// a value received through [`Input`] already contributes to the current
+	/// invocation identity.
 	#[must_use]
 	pub fn forward(value: O::Resolved) -> Self {
 		Self {

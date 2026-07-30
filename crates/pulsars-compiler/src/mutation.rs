@@ -1078,15 +1078,19 @@ mod tests {
 			(first, pinned, before, pinned_after)
 		}));
 
+		let retained_before_pull = compiler.stats().recipes;
 		assert_eq!(first_entity, pinned_entity);
 		assert_eq!(before.0.as_ref(), "before");
 		assert_eq!(pinned_after.0.as_ref(), "before");
 		assert_eq!(runs.load(Ordering::SeqCst), 1);
+		assert_eq!(retained_before_pull.invocations, 1);
+		assert_eq!(retained_before_pull.entity_producers, 1);
 
 		let pulled = block_on(compiler.read(async || load(first_entity).await))
 			.expect("loading an old handle should pull its producer in the new revision");
 		assert_eq!(pulled.0.as_ref(), "after");
 		assert_eq!(runs.load(Ordering::SeqCst), 2);
+		assert_eq!(compiler.stats().recipes, retained_before_pull);
 
 		let current_entity = block_on(compiler.invoke::<Query<u64, Source>>(1))
 			.expect("new revision source should resolve");

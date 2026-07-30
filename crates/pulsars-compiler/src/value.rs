@@ -196,15 +196,20 @@ pub enum ValueDecodeError {
 }
 
 /// Stable typed handle to one logical artifact entity.
+///
+/// The compiler issues handles while resolving outputs and reconstructs them
+/// while decoding durable output records. Callers may retain, copy, compare,
+/// and inspect their identities, but cannot synthesize a typed handle from an
+/// arbitrary [`EntityId`].
 pub struct Entity<T: Artifact> {
 	id: EntityId,
 	marker: PhantomData<fn() -> T>,
 }
 
 impl<T: Artifact> Entity<T> {
-	/// Constructs a typed handle from a stable logical identity.
+	/// Reconstructs a framework-issued typed handle.
 	#[must_use]
-	pub const fn new(id: EntityId) -> Self {
+	pub(crate) const fn new(id: EntityId) -> Self {
 		Self {
 			id,
 			marker: PhantomData,
