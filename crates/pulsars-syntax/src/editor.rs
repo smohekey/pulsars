@@ -13,7 +13,7 @@
 
 use std::{
 	ops::{Deref, DerefMut},
-	sync::{Arc, Mutex},
+	sync::{Arc, RwLock},
 };
 
 use crate::{parse_fragment, Cursor, Language, Node, ParseTable, Token};
@@ -46,7 +46,7 @@ pub struct SharedEditor<'t, L>
 where
 	L: Language,
 {
-	inner: Arc<Mutex<SyntaxEditor<'t, L>>>,
+	inner: Arc<RwLock<SyntaxEditor<'t, L>>>,
 }
 
 impl<'t, L> SharedEditor<'t, L>
@@ -57,22 +57,18 @@ where
 	#[must_use]
 	pub fn new(editor: SyntaxEditor<'t, L>) -> Self {
 		Self {
-			inner: Arc::new(Mutex::new(editor)),
+			inner: Arc::new(RwLock::new(editor)),
 		}
 	}
 
 	/// Locks the editor for an operation that only reads its existing state.
-	///
-	/// This currently uses an exclusive lock because resolving some generated AST roles mints
-	/// stable handles in the editor's handle table. The return type is intentionally opaque so
-	/// the implementation can adopt a reader/writer distinction later.
 	pub fn borrow(&self) -> impl Deref<Target = SyntaxEditor<'t, L>> + '_ {
-		self.inner.lock().expect("syntax editor lock poisoned")
+		self.inner.read().expect("syntax editor lock poisoned")
 	}
 
 	/// Locks the editor for an operation that may modify its tree or handle table.
 	pub fn borrow_mut(&self) -> impl DerefMut<Target = SyntaxEditor<'t, L>> + '_ {
-		self.inner.lock().expect("syntax editor lock poisoned")
+		self.inner.write().expect("syntax editor lock poisoned")
 	}
 }
 

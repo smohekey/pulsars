@@ -27,6 +27,36 @@ fn generated_ast_values_are_send_and_sync() {
 }
 
 #[test]
+fn immutable_editor_borrows_may_overlap_across_threads() {
+	let value = ast::parse(r#"{"answer": 42}"#);
+	let editor = value.editor().clone();
+	let first = editor.borrow();
+	let worker_editor = editor.clone();
+	let (ready_sender, ready_receiver) = std::sync::mpsc::sync_channel(0);
+	let (sender, receiver) = std::sync::mpsc::sync_channel(0);
+
+	let worker = std::thread::spawn(move || {
+		ready_sender
+			.send(())
+			.expect("reader should remain connected");
+		let second = worker_editor.borrow();
+		sender
+			.send(second.text())
+			.expect("reader should remain connected");
+	});
+
+	ready_receiver.recv().expect("reader thread should start");
+	assert_eq!(
+		receiver
+			.recv_timeout(std::time::Duration::from_secs(5))
+			.expect("a second immutable borrow should not wait for the first"),
+		r#"{"answer": 42}"#,
+	);
+	drop(first);
+	worker.join().expect("reader thread should finish");
+}
+
+#[test]
 fn typed_parsing_retains_diagnostics_and_rebuilds_from_an_immutable_snapshot() {
 	let source = r#"{"answer":}"#;
 	let (root, diagnostics) = ast::parse_with_diagnostics(source);
