@@ -1,7 +1,8 @@
 # pulsars
 
-A **language-agnostic parser generator** for Rust: describe a grammar as ordinary Rust code
-and get a lossless, resilient, forking parser from it.
+A **language-agnostic parser generator and incremental compiler framework** for Rust.
+Describe a grammar and HIR as ordinary build-time Rust, generate a typed parser and direct
+lowering code, then compose compiler stages as pull-driven incremental queries.
 
 - **Lossless** — the syntax tree keeps every byte of the source (whitespace and comments as
   trivia), so it round-trips exactly. The right shape for formatters, linters, and refactoring
@@ -11,8 +12,11 @@ and get a lossless, resilient, forking parser from it.
 - **Forking** — an LL(1) grammar parses straight-line; a genuine conflict is resolved by
   forking the parse and keeping the reading that succeeds, so one engine handles ambiguous
   grammars too, with no separate mode.
-- **Compiles to a table** — the builder lowers a grammar to a compact, serializable parse
-  table (or generates the whole front-end as source); the runtime just drives that table.
+- **Typed generation** — the builders generate concrete AST and HIR types plus direct Rust
+  lowering functions; there is no runtime lowering interpreter or generic bag-of-values IR.
+- **Incremental** — typed resolvers form a static compiler pipeline while each caller chooses
+  the concrete input graph. Immutable artifacts, semantic identity, invalidation, caching, and
+  optional persistence are handled by the common runtime.
 
 ## Crates
 
@@ -20,10 +24,25 @@ and get a lossless, resilient, forking parser from it.
 |---|---|
 | [`pulsars-syntax`](crates/pulsars-syntax) | the runtime — parse table, driver, green tree, cursor, editor |
 | [`pulsars-syntax-builder`](crates/pulsars-syntax-builder) | the grammar DSL and code generator (a `build.rs` dependency) |
+| [`pulsars-hir`](crates/pulsars-hir) | runtime support for generated HIR values, semantic identity, diagnostics, and provenance |
+| [`pulsars-hir-builder`](crates/pulsars-hir-builder) | typed lowering-plan builder and direct HIR/lowering code generator (a `build.rs` dependency) |
+| [`pulsars-compiler`](crates/pulsars-compiler) | language-neutral incremental queries, artifacts, revisions, services, caching, and persistence contracts |
+
+The layers compose without depending on language-specific semantics:
+
+```text
+grammar -> generated parser and typed AST
+        -> generated HIR and direct lowerer
+        -> incremental language-owned compiler stages
+```
+
+The HIR and compiler crates are experimental `0.1` APIs. The accepted architecture,
+implementation stages, and intentionally deferred decisions are recorded in the
+[`compiler framework plan`](docs/compiler-framework-plan.md).
 
 ## Using it
 
-Depend on both crates (by git until published):
+For parser generation, depend on both syntax crates (by git until published):
 
 ```toml
 [dependencies]
@@ -87,14 +106,41 @@ assert_eq!(tree.text(), "1 + 2 + 3"); // lossless: the source round-trips
 assert!(diagnostics.is_empty());
 ```
 
+## Generated HIR and incremental compilation
+
+HIR generation follows the same `build.rs` pattern as grammar generation. A lowering plan has
+one string-named definition per output target, while its matching and construction inputs are
+statically constrained by the generated AST types. The builder emits conventional concrete HIR
+types and direct lowering functions into `OUT_DIR`.
+
+The incremental layer is independent of syntax and HIR. A language registers async resolvers for
+exact typed query shapes such as `Source -> ParsedModule`, `ParsedModule -> HirModule`, and
+`HirModule -> ObjectCode`. Resolver bodies may invoke other query shapes, so a fixed compiler
+pipeline can split across a caller-selected module graph and converge at a final artifact.
+
+The [`pulsars-modules-syntax`](examples/pulsars-modules-syntax) and
+[`pulsars-modules`](examples/pulsars-modules) examples form the complete reference pipeline:
+
+```text
+grammar -> syntax -> AST -> lowering -> HIR
+        -> module graph -> object code -> executable
+```
+
+Their tests demonstrate shared module branches, trivia-insensitive semantic cutoff, targeted
+recomputation after edits, content sharing, and warm restart from durable compiler records.
+
 ## Examples
 
 - [`examples/pulsars-json`](examples/pulsars-json) — the tutorial: a small LL(1) grammar,
-  fully generated from `build.rs`.
+  generated AST accessors, generated HIR, lowering, diagnostics, and provenance.
 - [`examples/pulsars-arithmetic`](examples/pulsars-arithmetic) — Pratt precedence-climbing
   expressions and the flat, operator-keyed tree they produce.
 - [`examples/pulsars-arrow`](examples/pulsars-arrow) — a deliberately non-LL(1) grammar, there
   to exercise the forking driver.
+- [`examples/pulsars-modules-syntax`](examples/pulsars-modules-syntax) — generated parser and
+  typed AST for the multi-module compiler example.
+- [`examples/pulsars-modules`](examples/pulsars-modules) — generated lowering and HIR integrated
+  with a splitting incremental compiler pipeline.
 
 ## License
 
