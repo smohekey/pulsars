@@ -26,6 +26,27 @@ fn generated_ast_values_are_send_and_sync() {
 	assert_send_sync::<Value>();
 }
 
+#[test]
+fn typed_parsing_retains_diagnostics_and_rebuilds_from_an_immutable_snapshot() {
+	let source = r#"{"answer":}"#;
+	let (root, diagnostics) = ast::parse_with_diagnostics(source);
+	assert!(!diagnostics.is_empty());
+	assert_eq!(document(&root), source);
+
+	let snapshot = root.syntax().expect("parsed root should remain current");
+	let rebuilt = ast::from_syntax(snapshot.clone()).expect("snapshot should cast to the root type");
+	assert_eq!(document(&rebuilt), source);
+	assert_eq!(
+		rebuilt
+			.syntax()
+			.expect("rebuilt root should remain current")
+			.content_id(),
+		snapshot.content_id()
+	);
+
+	assert_eq!(document(&ast::parse(source)), source);
+}
+
 // ── Reading ──────────────────────────────────────────────────────────────────
 
 #[test]

@@ -1296,13 +1296,26 @@ impl Language {
 			 \tlet handle = editor.root_handle();\n\
 			 \tlet editor: Editor = SharedEditor::new(editor);\n\
 			 \tT::cast(&editor, handle)\n}}\n\n\
-			 /// Parse `source` into the typed root node over a fresh shared editor.\n\
-			 pub fn parse(source: &str) -> {root_ty} {{\n\
-			 \tlet (tree, _diagnostics) = pulsars_syntax::parse::<super::{prefix}, _, _>(&TABLE, source, super::token_id, super::rule_kind);\n\
-			 \tlet mut editor = SyntaxEditor::new(tree.root().clone(), &TABLE, super::token_id, super::rule_kind);\n\
+			 fn root_from_node(node: Node<super::{prefix}>) -> Option<{root_ty}> {{\n\
+			 \tlet mut editor = SyntaxEditor::new(node, &TABLE, super::token_id, super::rule_kind);\n\
 			 \tlet root = editor.root_handle();\n\
 			 \tlet editor: Editor = SharedEditor::new(editor);\n\
-			 \t{root_ty}::cast(&editor, root).expect(\"root casts to the typed root node\")\n}}\n\n\
+			 \t{root_ty}::cast(&editor, root)\n\
+			 }}\n\n\
+			 /// Parse `source` into a typed root and retain resilient parser diagnostics.\n\
+			 pub fn parse_with_diagnostics(source: &str) -> ({root_ty}, Vec<::pulsars_syntax::Diagnostic>) {{\n\
+			 \tlet (tree, diagnostics) = pulsars_syntax::parse::<super::{prefix}, _, _>(&TABLE, source, super::token_id, super::rule_kind);\n\
+			 \tlet root = root_from_node(tree.root().clone()).expect(\"root casts to the typed root node\");\n\
+			 \t(root, diagnostics)\n\
+			 }}\n\n\
+			 /// Parse `source` into the typed root node, discarding resilient parser diagnostics.\n\
+			 pub fn parse(source: &str) -> {root_ty} {{\n\
+			 \tparse_with_diagnostics(source).0\n\
+			 }}\n\n\
+			 /// Creates a fresh typed root editor over one immutable green snapshot.\n\
+			 pub fn from_syntax(syntax: ::pulsars_syntax::Syntax<super::{prefix}>) -> Option<{root_ty}> {{\n\
+			 \troot_from_node(syntax.into())\n\
+			 }}\n\n\
 			 /// The non-transparent rule whose syntax kind is `kind` (inverse of `rule_kind`).\n\
 			 #[allow(dead_code)]\n\
 			 fn rule_of_kind(kind: &str) -> Option<usize> {{\n\
