@@ -2,17 +2,20 @@
 
 ## Design and implementation plan
 
-**Status:** accepted design through Stage 5.2. The conventional HIR data-generation slice,
-Stages 4b.1-4b.4, typed structural role-sequence matching, and typed source-backed HIR leaves are
-implemented in the current branch. The allocation-free `Syntax::non_trivial()` projection now
-provides the agreed trivia-skipping view for query equivalence. Named actions are deferred until a
-concrete structural lowering case requires them.
+**Status:** implemented through the language-agnostic Stage 8 integration slice. The current branch
+contains generated HIR data and direct lowerers, typed structural role-sequence matching,
+source-backed HIR leaves, the incremental resolver and persistence layers, and an end-to-end
+generated modules example with measured edit and restart workloads. The allocation-free
+`Syntax::non_trivial()` projection provides the agreed trivia-skipping view for semantic query
+equivalence. Named lowering actions and Excess adoption remain deferred until a concrete consumer
+requires them.
 
 **Scope:** reusable lowering, generated HIR, and incremental compiler infrastructure for
 Pulsars-generated languages.
 
-**Not a contract:** exact API spellings, crate names, and the HIR storage representation remain
-subject to the decision gates below.
+**Stability boundary:** the implemented API spellings, crate boundaries, and HIR representation are
+the current framework surface. Items retained under "Explicitly open decisions" below remain
+unsettled and must not be inferred from earlier prototypes.
 
 This document is the normative planning artifact for the compiler-framework work. The existing
 `docs/compiler-framework.md` and the uncommitted compiler crates describe an earlier research
@@ -4587,15 +4590,96 @@ Stage 7 review gate:
 
 ### Stage 8: integration and Excess adoption
 
-Create an end-to-end generic example:
+#### Stage 8.1: language-agnostic generated modules example
+
+The end-to-end generic example is implemented by the `pulsars-modules-syntax` and
+`pulsars-modules` example crates:
 
 ```text
 grammar -> generated syntax -> parse -> generated lowering -> generated HIR
         -> incremental query -> edit -> measured reuse
 ```
 
-Only after that passes should Excess replace its language-specific framework pieces with the
-common layer.
+Generation deliberately has two ordinary Cargo build stages. `pulsars-modules-syntax/build.rs`
+builds a string-named `Language` and emits the parser plus typed AST. The downstream
+`pulsars-modules/build.rs` uses those generated AST role traits to build a string-named
+`LoweringPlan`, then emits typed HIR values and direct Rust lowering functions. Both generated
+artifacts are included into explicit language-owned modules with the standard `include!` pattern;
+the framework does not need a generation-time Rust module path.
+
+The runtime integration registers these exact query shapes:
+
+```text
+ModuleId    -> Source
+Source      -> (ParsedModule, SourceLocations, ParseDiagnostics)
+ParsedModule -> (HirModule, HirOrigins, LoweringDiagnostics)
+
+BuildRequest -> ModuleGraph
+HirModule    -> ObjectCode
+ModuleGraph  -> Set<ObjectCode>
+Set<ObjectCode> -> Executable
+BuildRequest -> Executable
+```
+
+`BuildRequest -> ModuleGraph` discovers the caller-selected import closure. The
+`ModuleGraph -> Set<ObjectCode>` resolver invokes one existing static module pipeline per discovered
+module and forwards the exact caller-assembled entity set. The link resolver owns the executable;
+the final root forwards that same entity. Different roots therefore select different finite
+invocation subgraphs while shared modules converge on the same source-through-codegen branch.
+
+All module-system semantics stay in the example. `ModuleId`, source lookup, import discovery,
+source locations, diagnostics, code generation, and linking are language-owned types and resolver
+code. The reusable compiler crate supplies only typed query shapes, entities, ambient composition,
+dependency tracking, revisions, services, persistence, and cache mechanics.
+
+The integration uses this persistence boundary:
+
+| Value | Policy | Reason |
+|---|---|---|
+| `WorkspaceState` | persisted service state | canonical source-map snapshot for one semantic revision |
+| `Source`, parsed syntax, locations, and parse diagnostics | transient | reconstructible exact frontend state |
+| HIR, origins, and lowering diagnostics | transient | reconstructible generated semantic frontend state |
+| `ModuleGraph` and object entity set | transient | caller-selected graph assembly |
+| `ObjectCode` and `Executable` | durable | reusable backend products with canonical codecs |
+
+Syntax-backed HIR leaves retain immutable generated AST subtrees. Their HIR identity is derived
+through `Syntax::non_trivial()`, so a trivia edit changes exact parsed syntax and locations without
+changing the semantic HIR, its origins, lowering diagnostics, object code, or executable. No
+language-specific text decoding or scalar interpretation is embedded in the HIR framework.
+
+The workload test uses an `app -> {math, values}` graph where `math -> values`. Test-only wrappers
+count calls into the eight real resolver functions, while `Compiler::stats().since(...)` verifies
+the corresponding engine activity. These are deterministic resolver-run measurements, not timing
+benchmarks:
+
+| Pull after | source | parse | lower | graph | codegen | object set | link | root |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| cold start | 3 | 3 | 3 | 1 | 3 | 1 | 1 | 1 |
+| identical pull | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| trivia-only edit in `values` | 1 | 1 | 1 | 1 | 0 | 1 | 0 | 0 |
+| semantic leaf edit in `values` | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 |
+| remove the entry module's imports | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 |
+| warm process restart | 3 | 3 | 3 | 1 | 0 | 1 | 0 | 1 |
+
+The warm restart reconstructs the transient frontend and graph assembly from persisted workspace
+state, while durable codegen and link candidates hydrate without running their resolver bodies.
+The root convenience resolver reruns after its transient dependencies are reconstructed and
+forwards the reused link entity. A separate equal-content workload proves that two distinct HIR
+producer identities retain distinct `ObjectCode` entity identities while the second codegen commit
+performs zero allocations and exactly one live content-interner reuse.
+
+The implemented tests also cover immutable syntax reconstruction, language-owned source-location
+identity, exact query-shape registration, different caller roots, shared branch identity,
+trivia-versus-semantic artifact identity, warm history reopening, and canonical workspace
+round-tripping.
+
+Stage 8.1 completes the common-layer integration gate. It does not authorize moving language
+semantics into the reusable crates or beginning the Excess migration implicitly.
+
+#### Stage 8.2: future Excess adoption
+
+Only after separately approving that migration should Excess replace its language-specific
+framework pieces with the common layer.
 
 The Excess migration should be incremental:
 
@@ -4673,6 +4757,7 @@ The following should not be inferred from the prototype or silently settled duri
 - durable cache format and compaction; and
 - whether the Gitana adapter is retained.
 
-The next concrete implementation step is Stage 6's incremental resolver core. Stage 5.2
-does not authorize named-action generation without a concrete structural transformation that the
-accepted target vocabulary cannot express.
+The next decision is whether to begin the separately scoped Excess adoption or first deepen generic
+coverage with another full incremental language fixture and a durable Gitana adapter. Stage 8.1
+does not authorize either direction automatically, and the absence of a concrete structural
+transformation still does not justify named-action generation.

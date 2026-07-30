@@ -304,7 +304,11 @@ fn incremental_workload_exercises_semantic_cutoff_and_graph_reshaping() {
 		},
 	);
 
-	assert!(set_source(&compiler, "app", "let result = 1;"));
+	assert!(set_source(
+		&compiler,
+		"app",
+		"let result = math.double(values.answer + 1);"
+	));
 	let (reshaped_executable, reshaped) = measure(&compiler, &counters, || compile(&compiler));
 	assert_ne!(
 		executable_bytes(&compiler, reshaped_executable),
