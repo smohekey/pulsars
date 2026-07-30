@@ -27,6 +27,7 @@ lowering code, then compose compiler stages as pull-driven incremental queries.
 | [`pulsars-hir`](crates/pulsars-hir) | runtime support for generated HIR values, semantic identity, diagnostics, and provenance |
 | [`pulsars-hir-builder`](crates/pulsars-hir-builder) | typed lowering-plan builder and direct HIR/lowering code generator (a `build.rs` dependency) |
 | [`pulsars-compiler`](crates/pulsars-compiler) | language-neutral incremental queries, artifacts, revisions, services, caching, and persistence contracts |
+| [`pulsars-compiler-gitana`](crates/pulsars-compiler-gitana) | optional Gitana-backed durable compiler storage using namespaced, path-copied Git trees |
 
 The layers compose without depending on language-specific semantics:
 
@@ -117,6 +118,11 @@ The incremental layer is independent of syntax and HIR. A language registers asy
 exact typed query shapes such as `Source -> ParsedModule`, `ParsedModule -> HirModule`, and
 `HirModule -> ObjectCode`. Resolver bodies may invoke other query shapes, so a fixed compiler
 pipeline can split across a caller-selected module graph and converge at a final artifact.
+
+Compiler persistence is backend-neutral. `pulsars-compiler` includes an in-memory attachment;
+`pulsars-compiler-gitana` implements the same contract over an initialized Gitana repository.
+Each configured namespace is one complete compiler history, represented by direct `records`,
+`memos`, and `current` tree refs. The compiler core exposes no Git object identity or ref naming.
 
 The [`pulsars-modules-syntax`](examples/pulsars-modules-syntax) and
 [`pulsars-modules`](examples/pulsars-modules) examples form the complete reference pipeline:

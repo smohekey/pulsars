@@ -1,0 +1,22 @@
+[package]
+name = "pulsars-compiler-gitana"
+description = "Gitana-backed durable storage for the Pulsars compiler framework."
+documentation = "https://docs.rs/pulsars-compiler-gitana"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+gitana-file-store = { git = "https://github.com/smohekey/gitana", rev = "f67d510cc1a623e4756a5e674f4a28adaf69aa86" }
+gitana-object = { git = "https://github.com/smohekey/gitana", rev = "f67d510cc1a623e4756a5e674f4a28adaf69aa86" }
+gitana-repository = { git = "https://github.com/smohekey/gitana", rev = "f67d510cc1a623e4756a5e674f4a28adaf69aa86" }
+pulsars-compiler = { path = "../pulsars-compiler" }
+thiserror = "2.0.18"
+
+[dev-dependencies]
+gitana-file-store-memory = { git = "https://github.com/smohekey/gitana", rev = "f67d510cc1a623e4756a5e674f4a28adaf69aa86" }
+gitana-object-store = { git = "https://github.com/smohekey/gitana", rev = "f67d510cc1a623e4756a5e674f4a28adaf69aa86" }
+tokio = { version = "1.52.3", features = ["macros", "rt-multi-thread"] }

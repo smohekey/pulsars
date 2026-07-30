@@ -2,13 +2,13 @@
 
 ## Design and implementation plan
 
-**Status:** implemented through the language-agnostic Stage 8 integration slice. The current branch
-contains generated HIR data and direct lowerers, typed structural role-sequence matching,
-source-backed HIR leaves, the incremental resolver and persistence layers, and an end-to-end
-generated modules example with measured edit and restart workloads. The allocation-free
-`Syntax::non_trivial()` projection provides the agreed trivia-skipping view for semantic query
-equivalence. Named lowering actions and Excess adoption remain deferred until a concrete consumer
-requires them.
+**Status:** implemented through the language-agnostic Stage 8 integration slice and the optional
+Gitana storage adapter. The current branch contains generated HIR data and direct lowerers, typed
+structural role-sequence matching, source-backed HIR leaves, the incremental resolver and
+persistence layers, and an end-to-end generated modules example with measured edit and restart
+workloads. The allocation-free `Syntax::non_trivial()` projection provides the agreed
+trivia-skipping view for semantic query equivalence. Named lowering actions and Excess adoption
+remain deferred until a concrete consumer requires them.
 
 **Scope:** reusable lowering, generated HIR, and incremental compiler infrastructure for
 Pulsars-generated languages.
@@ -2431,9 +2431,10 @@ Concurrency, scheduling, SCC evaluation, remote execution, and distributed cache
 later design problems. The first core should have deterministic single-process semantics and an
 API that does not preclude concurrency.
 
-Gitana is a possible persistence adapter, not a core dependency or the definition of cache
-semantics. A Gitana adapter should be retained only after the storage contract is independently
-accepted and tested with an in-memory implementation.
+Gitana is an optional persistence adapter, not a core dependency or the definition of cache
+semantics. It was retained only after the storage contract was independently accepted and tested
+with the in-memory implementation. The adapter lives in `pulsars-compiler-gitana`; no Gitana type,
+version, object identity, or ref name enters `pulsars-compiler`.
 
 ## Provisional ownership boundaries
 
@@ -3066,8 +3067,8 @@ Review gate:
 
 ### Stage 7: persistence adapters
 
-First prove the storage trait with an in-memory implementation. Then evaluate the Gitana
-prototype as an optional adapter.
+The storage trait was first proved with an in-memory implementation. The completed Gitana adapter
+then implemented that unchanged contract in an optional crate.
 
 #### Stage 7.1: compiler-semantic storage boundary
 
@@ -3113,7 +3114,8 @@ workspace key, or compiler-catalogue entry. The adapter's construction configura
 slot:
 
 - an in-memory attachment owns one current-revision cell;
-- a Gitana attachment selects one private ref; and
+- a Gitana attachment selects one private ref namespace containing `records`, `memos`, and
+  `current` refs; and
 - an application requiring several histories creates several scoped attachments.
 
 Several attachments may share an adapter-owned immutable object pool or repository without making
@@ -4608,12 +4610,64 @@ Review gate:
 - defer labels, timings, histograms, observers, external telemetry adapters, and a strong hydration
   LRU.
 
+#### Stage 7.35: Gitana tree-ref storage adapter
+
+**Complete.** The optional `pulsars-compiler-gitana` crate implements the accepted `Storage`
+contract without changing the compiler core. It pins Gitana revision
+`f67d510cc1a623e4756a5e674f4a28adaf69aa86`; that dependency remains confined to the adapter.
+
+One adapter namespace is one complete compiler history and owns three direct tree refs:
+
+```text
+refs/pulsars/compiler/<namespace>/records
+refs/pulsars/compiler/<namespace>/memos
+refs/pulsars/compiler/<namespace>/current
+```
+
+The refs point to Git tree objects, not commits. Reflogs are deliberately skipped. Every root
+contains a versioned `.format` blob. Immutable record paths retain their complete compiler key
+family and identities; high-cardinality content, value, revision, and invocation identities use
+two one-byte hexadecimal fan-out levels. Memo candidates are replaceable leaves selected by
+invocation and implementation identity.
+
+The small `current` tree has exactly three entries: `.format`, a `revision` blob containing the
+raw 32-byte `RevisionId`, and a `records` directory entry pointing at the exact records-tree root
+observed during publication. Publication requires the next revision record to exist in that
+snapshot before compare-and-swapping the current ref. Reading the current revision validates the
+fixed tree shape, format, revision width, attached records root, and referenced revision record.
+
+Record and memo updates use a private persistent tree editor in the adapter. It reads only nodes
+along the addressed path, validates Git object kinds, modes, names, duplicate entries, and
+file/directory collisions, writes changed ancestors back to the root, and reuses every untouched
+subtree object id. A lost ref compare-and-swap reloads and retries. Distinct immutable record
+writes therefore merge; competing bytes for one immutable key converge on one `Stored` winner and
+one `Conflict`. Replaceable memo candidates retain the last successful ref update. Ref locks,
+object failures, and file-store errors remain Gitana failures rather than cache semantics.
+
+The public adapter accepts an owned or shared initialized `Repository` and validates its namespace
+before repository access. Namespaces contain 1–64 ASCII characters, begin with an alphanumeric,
+and otherwise accept alphanumerics, `_`, and `-`. Clones and freshly constructed adapters over the
+same repository and namespace share all state; distinct namespaces share only the repository's
+content-addressed object pool.
+
+The conformance suite runs the same base contract against `MemoryStorage` and `GitanaStorage`,
+then covers every record family, namespace isolation, concurrent merge and conflict behavior,
+memo replacement, exact publication races, direct-tree object shape, path-copy structural
+sharing, malformed layouts, `Send` futures, compiler service-state reopening, cross-compiler
+refresh, concurrent initial construction, and durable resolver-candidate reuse. Tests use
+Gitana's memory file store and require no external `git` executable.
+
+The adapter is append-only in this stage. It performs no deletion, listing, snapshot compaction,
+Git commit construction, reflogging, repository garbage collection, or cross-namespace record and
+memo pooling. Unreachable objects after lost publication or best-effort cache writes are harmless;
+durable compaction remains a separately designed policy.
+
 Stage 7 review gate:
 
 - accept its reachability, publication, corruption, and concurrent-update semantics independently
   of the query engine;
-- confirm that no Gitana version requirement reaches the core workspace unnecessarily; and
-- decide whether durable cache compaction belongs in the first release.
+- confirm that no Gitana version requirement reaches the compiler core; and
+- keep durable cache compaction outside the first adapter release.
 
 ### Stage 8: integration and Excess adoption
 
@@ -4781,10 +4835,10 @@ The following should not be inferred from the prototype or silently settled duri
 - explicit provenance override API for named actions and HIR transformations;
 - whether the plan needs a stable serialized format or only deterministic inspection/codegen;
 - concurrency and SCC scheduling;
-- durable cache format and compaction; and
-- whether the Gitana adapter is retained.
+- durable cache compaction.
 
 The next decision is whether to begin the separately scoped Excess adoption or first deepen generic
-coverage with another full incremental language fixture and a durable Gitana adapter. Stage 8.1
-does not authorize either direction automatically, and the absence of a concrete structural
-transformation still does not justify named-action generation.
+coverage with another full incremental language fixture. The Gitana adapter is retained, while
+its compaction policy remains deferred. Stage 8.1 does not authorize either direction
+automatically, and the absence of a concrete structural transformation still does not justify
+named-action generation.
