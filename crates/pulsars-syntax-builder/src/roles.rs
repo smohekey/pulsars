@@ -10,7 +10,7 @@
 use crate::{
 	codegen::{derive_mutator_base, role_method_names},
 	expression::{PrattRole, RoleSlot},
-	language_error::RoleCollision,
+	language_error::{RoleCollision, RoleSelectorOverlap},
 	Expression, Language, LanguageError, Rule,
 };
 
@@ -173,6 +173,94 @@ pub(crate) fn check_role_name_collisions(
 	}
 }
 
+/// Rejects differently typed roles whose generated type-filtered selectors can
+/// accept the same concrete child.
+///
+/// Repeated roles with the exact same target are handled by the existing ordinal
+/// machinery. This check covers the unsafe case where two *different* target
+/// types overlap through a category/member relationship (or through an
+/// any-token/specific-token relationship), because those selectors maintain
+/// independent ordinals and can both claim the same child.
+pub(crate) fn check_role_selector_overlaps(
+	roles: &[(String, Vec<Role>)],
+	categories: &[(String, Vec<String>)],
+) -> Result<(), LanguageError> {
+	let category_members = categories
+		.iter()
+		.map(|(name, members)| (name.as_str(), members.as_slice()))
+		.collect::<std::collections::HashMap<_, _>>();
+	let mut overlaps = Vec::new();
+
+	for (rule, rule_roles) in roles {
+		for (first_index, first) in rule_roles.iter().enumerate() {
+			for second in &rule_roles[first_index + 1..] {
+				if first.target == second.target {
+					continue;
+				}
+
+				let shared_kinds = shared_selector_kinds(&first.target, &second.target, &category_members);
+				if !shared_kinds.is_empty() {
+					overlaps.push(RoleSelectorOverlap {
+						rule: rule.clone(),
+						first_role: first.name.clone(),
+						first_target: selector_name(&first.target),
+						second_role: second.name.clone(),
+						second_target: selector_name(&second.target),
+						shared_kinds,
+					});
+				}
+			}
+		}
+	}
+
+	if overlaps.is_empty() {
+		Ok(())
+	} else {
+		Err(LanguageError::RoleSelectorOverlap(overlaps))
+	}
+}
+
+fn shared_selector_kinds(
+	first: &RoleTarget,
+	second: &RoleTarget,
+	categories: &std::collections::HashMap<&str, &[String]>,
+) -> Vec<String> {
+	match (first, second) {
+		(RoleTarget::Rule(first), RoleTarget::Rule(second)) => {
+			let first = concrete_rule_kinds(first, categories);
+			let second = concrete_rule_kinds(second, categories);
+			first
+				.into_iter()
+				.filter(|kind| second.contains(kind))
+				.map(str::to_owned)
+				.collect()
+		}
+		(RoleTarget::AnyToken, RoleTarget::Terminal(kind))
+		| (RoleTarget::Terminal(kind), RoleTarget::AnyToken) => {
+			vec![format!("token `{kind}`")]
+		}
+		_ => Vec::new(),
+	}
+}
+
+fn concrete_rule_kinds<'a>(
+	target: &'a str,
+	categories: &'a std::collections::HashMap<&str, &[String]>,
+) -> Vec<&'a str> {
+	categories.get(target).map_or_else(
+		|| vec![target],
+		|members| members.iter().map(String::as_str).collect(),
+	)
+}
+
+fn selector_name(target: &RoleTarget) -> String {
+	match target {
+		RoleTarget::Rule(rule) => format!("rule `{rule}`"),
+		RoleTarget::Terminal(terminal) => format!("token `{terminal}`"),
+		RoleTarget::AnyToken => "any token".to_owned(),
+	}
+}
+
 impl Language {
 	/// The **categories** of the grammar: transparent rules whose role targets resolve
 	/// to a *set* of concrete member kinds rather than one kind. Today these are the
@@ -184,65 +272,69 @@ impl Language {
 	/// generated category enum (`Expr { Binary(Binary), … }`) and category-aware role
 	/// resolution.
 	pub fn categories(&self) -> Vec<(String, Vec<String>)> {
-		// First pass: each category's *direct* members (one level) — a Pratt rule's atom
-		// + operator nodes, or a `category(...)` rule's alternatives.
-		let mut raw: Vec<(String, Vec<String>)> = Vec::new();
-		for rule in self.rules() {
-			let expression = rule.expression();
-			let mut members: Vec<String> = Vec::new();
-			match &*expression {
-				Some(Expression::Pratt(pratt)) => {
-					if let Expression::Rule(atom) = pratt.atom.as_ref() {
-						members.push(atom.name().to_owned());
-					}
-					for op in &pratt.operators {
-						let name = op.node.name().to_owned();
-						if !members.contains(&name) {
-							members.push(name);
-						}
-					}
-				}
-				Some(Expression::Category(items)) => {
-					for item in items {
-						// A member is a bare non-terminal, or a non-terminal fronted by zero-width
-						// assertion guards (`seq((not_when_followed_by(…), &expression_stmt))` — the
-						// statement-list `let` guard): the assertions emit no node, so the member's
-						// kind is still the inner non-terminal's.
-						let name = match item {
-							Expression::Rule(r) => Some(r.name().to_owned()),
-							Expression::Sequence(parts) => guarded_member_nonterminal(parts),
-							_ => None,
-						};
-						if let Some(name) = name
-							&& !members.contains(&name)
-						{
-							members.push(name);
-						}
-					}
-				}
-				_ => continue,
-			}
-			raw.push((rule.name().to_owned(), members));
-		}
-
-		// Second pass: flatten members that are themselves categories down to concrete
-		// kinds, so a category lists exactly the node kinds that can appear in its
-		// position (e.g. `expression` inlines `primary`'s members). This keeps category
-		// membership a single level for role resolution — no nested-category recursion.
-		let raw_map: std::collections::HashMap<&str, &[String]> = raw
-			.iter()
-			.map(|(n, m)| (n.as_str(), m.as_slice()))
-			.collect();
-		raw
-			.iter()
-			.map(|(name, _)| {
-				let mut concrete = Vec::new();
-				let mut seen = std::collections::HashSet::new();
-				flatten_members(name, &raw_map, &mut seen, &mut concrete);
-				(name.clone(), concrete)
-			})
-			.collect()
+		compute_categories(self.rules())
 	}
+}
+
+pub(crate) fn compute_categories(rules: &[Rule]) -> Vec<(String, Vec<String>)> {
+	// First pass: each category's *direct* members (one level) — a Pratt rule's atom
+	// + operator nodes, or a `category(...)` rule's alternatives.
+	let mut raw: Vec<(String, Vec<String>)> = Vec::new();
+	for rule in rules {
+		let expression = rule.expression();
+		let mut members: Vec<String> = Vec::new();
+		match &*expression {
+			Some(Expression::Pratt(pratt)) => {
+				if let Expression::Rule(atom) = pratt.atom.as_ref() {
+					members.push(atom.name().to_owned());
+				}
+				for op in &pratt.operators {
+					let name = op.node.name().to_owned();
+					if !members.contains(&name) {
+						members.push(name);
+					}
+				}
+			}
+			Some(Expression::Category(items)) => {
+				for item in items {
+					// A member is a bare non-terminal, or a non-terminal fronted by zero-width
+					// assertion guards (`seq((not_when_followed_by(…), &expression_stmt))` — the
+					// statement-list `let` guard): the assertions emit no node, so the member's
+					// kind is still the inner non-terminal's.
+					let name = match item {
+						Expression::Rule(r) => Some(r.name().to_owned()),
+						Expression::Sequence(parts) => guarded_member_nonterminal(parts),
+						_ => None,
+					};
+					if let Some(name) = name
+						&& !members.contains(&name)
+					{
+						members.push(name);
+					}
+				}
+			}
+			_ => continue,
+		}
+		raw.push((rule.name().to_owned(), members));
+	}
+
+	// Second pass: flatten members that are themselves categories down to concrete
+	// kinds, so a category lists exactly the node kinds that can appear in its
+	// position (e.g. `expression` inlines `primary`'s members). This keeps category
+	// membership a single level for role resolution — no nested-category recursion.
+	let raw_map: std::collections::HashMap<&str, &[String]> = raw
+		.iter()
+		.map(|(n, m)| (n.as_str(), m.as_slice()))
+		.collect();
+	raw
+		.iter()
+		.map(|(name, _)| {
+			let mut concrete = Vec::new();
+			let mut seen = std::collections::HashSet::new();
+			flatten_members(name, &raw_map, &mut seen, &mut concrete);
+			(name.clone(), concrete)
+		})
+		.collect()
 }
 
 /// A category member written as a sequence of zero-width assertion guards followed by a single

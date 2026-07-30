@@ -42,6 +42,12 @@ pub enum LanguageError {
 	#[error("colliding AST method names: {}", format_role_collisions(.0))]
 	RoleNameCollision(Vec<RoleCollision>),
 
+	/// Two differently typed roles in one rule can select the same generated AST
+	/// node or token. Type-filtered accessors cannot distinguish which authored
+	/// role owns that value, so generation would silently return the wrong child.
+	#[error("overlapping AST role selectors: {}", format_role_selector_overlaps(.0))]
+	RoleSelectorOverlap(Vec<RoleSelectorOverlap>),
+
 	/// A `pratt(...)` expression was nested inside another expression (e.g.
 	/// `seq(pratt(...))`, `opt(pratt(...))`) rather than standing alone as a rule body.
 	/// A Pratt rule compiles to a precedence-climbing spec at the rule level and has no
@@ -60,6 +66,18 @@ pub struct RoleCollision {
 	pub roles: Vec<String>,
 }
 
+/// Differently typed roles in one rule whose generated selectors overlap.
+#[derive(Debug, Clone)]
+pub struct RoleSelectorOverlap {
+	pub rule: String,
+	pub first_role: String,
+	pub first_target: String,
+	pub second_role: String,
+	pub second_target: String,
+	/// Concrete syntax kinds or token kinds accepted by both selectors.
+	pub shared_kinds: Vec<String>,
+}
+
 fn format_role_collisions(collisions: &[RoleCollision]) -> String {
 	collisions
 		.iter()
@@ -69,6 +87,24 @@ fn format_role_collisions(collisions: &[RoleCollision]) -> String {
 				c.rule,
 				c.roles.join(", "),
 				c.method
+			)
+		})
+		.collect::<Vec<_>>()
+		.join("; ")
+}
+
+fn format_role_selector_overlaps(overlaps: &[RoleSelectorOverlap]) -> String {
+	overlaps
+		.iter()
+		.map(|overlap| {
+			format!(
+				"rule `{}` roles `{}` ({}) and `{}` ({}) both select [{}]",
+				overlap.rule,
+				overlap.first_role,
+				overlap.first_target,
+				overlap.second_role,
+				overlap.second_target,
+				overlap.shared_kinds.join(", ")
 			)
 		})
 		.collect::<Vec<_>>()

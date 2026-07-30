@@ -1,6 +1,6 @@
 use pulsars_syntax_builder::{
-	alt, named, named_regex, named_token, node, repeat, rule, seq, terminal, Grammar, LanguageError,
-	ParseTable, Rule, Terminal,
+	alt, category, named, named_regex, named_token, node, repeat, rule, seq, terminal, Grammar,
+	LanguageError, ParseTable, Rule, Terminal,
 };
 
 /// Build the classic calculator grammar:
@@ -163,6 +163,54 @@ fn mutator_colliding_with_another_accessor_is_rejected() {
 		}
 		Err(other) => panic!("expected RoleNameCollision, got {other:?}"),
 		Ok(_) => panic!("expected RoleNameCollision, got Ok"),
+	}
+}
+
+#[test]
+fn category_member_role_overlap_is_rejected() {
+	fn identifier() -> Terminal {
+		terminal("Identifier", || named_regex("Identifier", "[a-z]+"))
+	}
+	fn integer() -> Terminal {
+		terminal("Integer", || named_regex("Integer", "[0-9]+"))
+	}
+	fn equals() -> Terminal {
+		terminal("Equals", || named_token("Equals", "="))
+	}
+	fn name() -> Rule {
+		rule("name", |_me| (&identifier()).into())
+	}
+	fn integer_literal() -> Rule {
+		rule("integer-literal", |_me| (&integer()).into())
+	}
+	fn expression() -> Rule {
+		rule("expression", |_me| category((&name(), &integer_literal())))
+	}
+	fn definition() -> Rule {
+		rule("definition", |_me| {
+			seq((
+				named("binding", &name()),
+				&equals(),
+				named("value", &expression()),
+			))
+		})
+	}
+
+	let result = Grammar::build((), |language| language.name("overlap").root(definition()));
+
+	match result {
+		Err(LanguageError::RoleSelectorOverlap(overlaps)) => {
+			assert_eq!(overlaps.len(), 1);
+			let overlap = &overlaps[0];
+			assert_eq!(overlap.rule, "definition");
+			assert_eq!(overlap.first_role, "binding");
+			assert_eq!(overlap.first_target, "rule `name`");
+			assert_eq!(overlap.second_role, "value");
+			assert_eq!(overlap.second_target, "rule `expression`");
+			assert_eq!(overlap.shared_kinds, ["name"]);
+		}
+		Err(other) => panic!("expected RoleSelectorOverlap, got {other:?}"),
+		Ok(_) => panic!("expected RoleSelectorOverlap, got Ok"),
 	}
 }
 

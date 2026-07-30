@@ -38,7 +38,7 @@ pub use self::{
 		OperatorPosition, Pratt, PrattOperator, PrattRole, RoleSlot,
 	},
 	language::Language,
-	language_error::{Conflict, LanguageError, RoleCollision},
+	language_error::{Conflict, LanguageError, RoleCollision, RoleSelectorOverlap},
 	non_terminal::Rule,
 	roles::{Cardinality, Role, RoleTarget},
 	terminal::{

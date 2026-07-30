@@ -69,6 +69,8 @@ impl Language {
 		// names within a rule, or the AST would emit duplicate `push_*`/`insert_*` methods.
 		let roles = crate::roles::resolve_roles(&rules);
 		crate::roles::check_role_name_collisions(&roles)?;
+		let categories = crate::roles::compute_categories(&rules);
+		crate::roles::check_role_selector_overlaps(&roles, &categories)?;
 
 		Ok(Self {
 			name,

@@ -1,0 +1,15 @@
+[package]
+name = "pulsars-modules"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+publish = false
+
+[dependencies]
+pulsars-hir = { version = "0.1.0", path = "../../crates/pulsars-hir" }
+pulsars-modules-syntax = { version = "0.1.0", path = "../pulsars-modules-syntax" }
+pulsars-syntax = { version = "0.1.0", path = "../../crates/pulsars-syntax" }
+
+[build-dependencies]
+pulsars-hir-builder = { version = "0.1.0", path = "../../crates/pulsars-hir-builder" }
+pulsars-modules-syntax = { version = "0.1.0", path = "../pulsars-modules-syntax" }

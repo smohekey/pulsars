@@ -1,0 +1,12 @@
+[package]
+name = "pulsars-modules-syntax"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+publish = false
+
+[dependencies]
+pulsars-syntax = { version = "0.1.0", path = "../../crates/pulsars-syntax" }
+
+[build-dependencies]
+pulsars-syntax-builder = { version = "0.1.0", path = "../../crates/pulsars-syntax-builder" }

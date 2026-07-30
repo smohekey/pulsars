@@ -378,6 +378,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "pulsars-modules"
+version = "0.1.0"
+dependencies = [
+ "pulsars-hir",
+ "pulsars-hir-builder",
+ "pulsars-modules-syntax",
+ "pulsars-syntax",
+]
+
+[[package]]
+name = "pulsars-modules-syntax"
+version = "0.1.0"
+dependencies = [
+ "pulsars-syntax",
+ "pulsars-syntax-builder",
+]
+
+[[package]]
 name = "pulsars-syntax"
 version = "0.1.0"
 dependencies = [
