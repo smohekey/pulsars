@@ -1,7 +1,7 @@
 use crate::value::ArtifactCodec;
 use crate::{
 	Artifact, ContentId, EncodedRecord, PersistableValue, RecordKey, Service, StorageCorruption,
-	StorageError, ValueId, ValueIdentity,
+	StorageError, ValueId,
 };
 
 pub(crate) fn encode_artifact_record<T: Artifact>(
@@ -45,7 +45,8 @@ pub(crate) fn decode_artifact_record<T: Artifact>(
 	reason = "the typed service-state encoder remains codec substrate for erased revision storage"
 )]
 pub(crate) fn encode_service_state_record<S: Service>(state: &S::State) -> EncodedRecord {
-	EncodedRecord::new(service_state_key::<S>(state.value_id()), state.encode())
+	let (encoded, value_id) = state.encode_and_value_id();
+	EncodedRecord::new(service_state_key::<S>(value_id), encoded)
 }
 
 pub(crate) fn decode_service_state_record<S: Service>(
@@ -59,13 +60,13 @@ pub(crate) fn decode_service_state_record<S: Service>(
 			source: Box::new(source),
 		})
 	})?;
-	let actual = state.value_id();
+	let (encoded, actual) = state.encode_and_value_id();
 	if actual != expected_value {
 		return Err(StorageError::corruption(
 			StorageCorruption::ServiceStateValueMismatch { key, actual },
 		));
 	}
-	if state.encode().as_slice() != bytes {
+	if encoded.as_slice() != bytes {
 		return Err(StorageError::corruption(
 			StorageCorruption::NonCanonicalEncoding { key },
 		));

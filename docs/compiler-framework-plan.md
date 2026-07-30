@@ -3823,9 +3823,9 @@ decoder before revision records participate in storage. One manifest contains it
 - service-state `CodecId`;
 - service-state `ValueId`;
 - `ObservationEpoch`; and
-- strictly `ValueId`-ordered dependency generations.
+- the content address of a separate dependency-generation snapshot.
 
-The version-one byte layout is:
+The version-two manifest layout is:
 
 ```text
 manifest :=
@@ -3840,6 +3840,16 @@ service :=
     state_codec_id[32]
     state_value_id[32]
     observation_epoch[32]
+    generation_snapshot_content_id[32]
+```
+
+Each referenced generation snapshot is stored independently under
+`RecordKey::DependencyGenerations`:
+
+```text
+generation_snapshot :=
+    b"pulsars-compiler-dependency-generations"
+    u64_le(format_version)
     u64_le(generation_count)
     generation*
 
@@ -3851,29 +3861,34 @@ generation :=
 Generation entries are present only after an invalidation, so their sequences must be nonzero and
 no greater than the manifest sequence. The decoder rejects duplicate or descending identities,
 unsupported versions, count overflow, truncation, and trailing bytes, then requires exact
-canonical re-encoding.
+canonical re-encoding. It also recomputes the snapshot `ContentId` from the canonical bytes.
 
 Canonical bytes are stored under `RecordKey::Revision(RevisionId)`. `RevisionId` is not embedded
 inside its own manifest: the compiler recomputes it from the complete canonical bytes and compares
 it with the record key. A mismatch is structured `StorageCorruption`. Each service triple
 `(ServiceId, CodecId, ValueId)` references a separate service-state record; state payloads are not
-embedded in the manifest.
+embedded in the manifest. The adjacent generation-snapshot address references its own immutable
+record. Generation payloads likewise remain outside the manifest, so revision
+identity construction is proportional to the registered service count rather than the accumulated
+invalidation-key count.
 
-This corrected layout remains format version one because no durable compiler integration has
-consumed the prior incomplete internal encoder. The slice changes no storage I/O, typed
-service-state hydration, compiler construction, or publication behavior.
+Successor revisions shallow-share unchanged service entries and generation maps. Only a touched
+service rebuilds and stores a generation snapshot. A snapshot is bounded to 4,096 keys; adding a
+new distinct key beyond that bound rotates the service's `ObservationEpoch` and clears the map.
+That conservative rollover makes every memo observing the old epoch stale once, but prevents
+long-running histories from accumulating an unbounded current snapshot.
 
 Review gate:
 
-- prove the fixed byte offsets with a complete annotated fixture;
+- prove the fixed manifest offsets and generation-snapshot layout with annotated fixtures;
 - include every service state's exact codec identity;
-- round-trip one canonical manifest;
+- round-trip one canonical manifest and one content-addressed generation snapshot;
 - reject unordered or duplicate services and dependency generations;
 - reject zero and future generation sequences;
 - reject truncation and trailing bytes;
 - reject canonical bytes addressed by a different `RevisionId`;
 - embed neither `RevisionId` nor service-state payload bytes; and
-- retain all existing revision, mutation, and storage behavior.
+- prove unchanged services are structurally shared and generation snapshots remain bounded.
 
 #### Stage 7.21: erased typed service-state hydration
 
@@ -4089,7 +4104,7 @@ Hold the asynchronous writer permit across the complete mutation transaction:
 2. when it differs from the local revision, completely load, validate, and install it;
 3. invoke the synchronous callback once against that selected base;
 4. construct the immutable successor revision;
-5. store every service-state record and its canonical manifest;
+5. store changed service-state records, touched generation snapshots, and the canonical manifest;
 6. compare-and-swap publish the candidate from the exact base identity; and
 7. install the candidate locally only after publication succeeds.
 
@@ -4235,12 +4250,20 @@ typed artifact values. It performs no content-store, entity-binding, memo, or st
 After the wrapper returns, the engine captures the invocation's complete dependency set and submits
 the staged resolution to one local `commit_resolution` operation.
 
-Fresh completion acquires the shared content store, current revision's entity bindings, and current
-revision's memo store in that fixed order. It validates schema types, immutable content types,
-entity producers, entity contents, and the complete memo before modifying any collection. Only
-after every check succeeds does it install content, bindings, and the memo. An identical concurrent
-completion is idempotent and returns the already installed resolution; a conflict leaves no partial
-content, binding, or memo.
+Fresh completion requires a borrowed capability from the revision-local in-flight leader for the
+same `InvocationId`; production code cannot call the commit boundary without owning that
+leadership. Before taking any commit lock it rejects duplicate staged logical entities, including
+equal duplicate bindings, and validates staged schema types.
+
+Commit then uses two non-overlapping synchronization phases. First it validates the existing
+revision-local bindings and memo, then locks the shared content store to validate and install
+immutable content plus stable producer reservations. After releasing that global lock, it holds
+the current revision's entity-binding lock while acquiring its memo partition and publishes the
+bindings and memo together. Producer reservations make a competing invocation fail before local
+publication; exclusive invocation leadership makes a later memo conflict structurally impossible.
+Consequently every semantic conflict is discovered before content admission, and no content-store
+guard overlaps a revision-local or memo-cache guard. An identical already-completed memo remains
+idempotent and returns the installed resolution.
 
 Immediate-predecessor memo promotion uses the same validate-before-apply memo rule while holding
 the candidate bindings, current bindings, and current memo store. It therefore cannot promote
@@ -4255,7 +4278,9 @@ Review gate:
 - keep typed resolver functions source-compatible;
 - install nothing from the erased wrapper;
 - capture dependencies before local commit;
-- acquire local commit locks in one fixed order;
+- require exclusive invocation leadership at the production commit boundary;
+- reject duplicate staged logical entities before mutation;
+- keep global content locking separate from entity-and-memo publication;
 - validate every content, binding, and memo conflict before applying changes;
 - make identical concurrent completions idempotent;
 - leave no new artifact binding after a memo conflict;
@@ -4449,9 +4474,10 @@ survive entry or layer eviction through ordinary `Arc` ownership, so real memory
 exceed the idle-cache budget while work is live.
 
 Cache synchronization is runtime-neutral, recovers internal mutex poisoning, and never crosses an
-await point. Local resolution still acquires content, entity-binding, and memo locks in its fixed
-order; memo conflict validation, artifact installation, and admission settle inside the same
-synchronous commit boundary.
+await point. Local resolution validates content, entity bindings, and memo state in its synchronous
+commit boundary. The global content lock is released before revision-local entity-and-memo
+publication; the latter holds the entity lock while updating the memo partition so a visible
+completed memo has its complete binding set.
 
 Review gate:
 
@@ -4465,7 +4491,8 @@ Review gate:
 - reject oversized entries without evicting useful retained entries;
 - purge one layer when its final derived-state owner drops;
 - preserve active cloned results through eviction;
-- keep local content, entity-binding, and memo admission atomic;
+- keep semantic conflict validation ahead of content admission and publish bindings with memo
+  admission under exclusive invocation leadership;
 - retain in-flight coalescing and all existing cutoff and persistence behavior; and
 - defer artifact-content reclamation, invocation-recipe reclamation, reloadable-content interning,
   public cache instrumentation, and durable compaction.
@@ -4577,7 +4604,7 @@ Review gate:
 - report durable artifact record loads and encoded bytes only after storage returned a record;
 - expose retained compiler-global recipe and entity-producer counts;
 - recover internal statistics locks consistently and hold no synchronization guard across await;
-- preserve semantic behavior, cache policy, lock order, and persistence behavior; and
+- preserve semantic behavior, cache policy, synchronization boundaries, and persistence behavior;
 - defer labels, timings, histograms, observers, external telemetry adapters, and a strong hydration
   LRU.
 

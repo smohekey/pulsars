@@ -12,7 +12,8 @@ use crate::{
 	execution::{ContentStore, ErasedResolver, ErasedValue, ResolutionMemoCache, TypedResolver},
 	memo_cache::{MemoCache, DEFAULT_MEMO_BUDGET},
 	revision::{
-		decode_revision_record, ErasedServiceState, ErasedServiceStateCodec, Revision, RevisionManifest,
+		decode_generation_record, decode_revision_record, ErasedServiceState, ErasedServiceStateCodec,
+		Revision, RevisionManifest,
 	},
 	stats::ActivityCounters,
 	storage::{erase_storage, ErasedStorage},
@@ -551,6 +552,7 @@ impl Compiler {
 			.get()
 			.expect("prepared compiler has a sealed state codec registry");
 		let mut states = HashMap::new();
+		let mut generations = HashMap::new();
 		for service in manifest.services() {
 			let key = RecordKey::ServiceState {
 				service: service.service,
@@ -563,9 +565,21 @@ impl Compiler {
 				.expect("compatible manifest service has a registered codec")
 				.decode(service.state_value, &bytes)?;
 			states.insert(service.service, state);
+
+			if let std::collections::hash_map::Entry::Vacant(entry) =
+				generations.entry(service.generation_snapshot)
+			{
+				let key = RecordKey::DependencyGenerations {
+					content: service.generation_snapshot,
+				};
+				let bytes = self.load_required_record(key).await?;
+				let snapshot =
+					decode_generation_record(service.generation_snapshot, manifest.sequence(), &bytes)?;
+				entry.insert(Arc::new(snapshot));
+			}
 		}
 
-		let hydrated = Revision::hydrate(manifest, states, self.inner.memo_cache.clone());
+		let hydrated = Revision::hydrate(manifest, states, generations, self.inner.memo_cache.clone());
 		assert_eq!(
 			hydrated.id(),
 			revision,
@@ -1342,7 +1356,7 @@ mod tests {
 		assert!(matches!(
 			source.downcast_ref::<StorageCorruption>(),
 			Some(StorageCorruption::ConflictingRecord {
-				key: RecordKey::Revision(_),
+				key: RecordKey::DependencyGenerations { .. },
 			}),
 		));
 	}

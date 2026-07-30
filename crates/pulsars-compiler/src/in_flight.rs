@@ -97,6 +97,11 @@ where
 	K: Copy + Eq + Hash,
 	T: Clone,
 {
+	/// Returns the computation identity exclusively owned by this leader.
+	pub(crate) const fn key(&self) -> K {
+		self.key
+	}
+
 	/// Publishes one result to existing followers and releases the table entry.
 	pub(crate) fn complete(mut self, result: T) {
 		let waiters = {

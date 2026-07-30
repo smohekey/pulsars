@@ -33,6 +33,11 @@ pub enum RecordKey {
 		/// Incremental identity of the encoded state value.
 		value: ValueId,
 	},
+	/// Canonical snapshot of service-scoped dependency generations.
+	DependencyGenerations {
+		/// Content address of the canonical generation snapshot.
+		content: ContentId,
+	},
 	/// Canonical semantic revision manifest.
 	Revision(RevisionId),
 }
@@ -320,6 +325,17 @@ pub enum StorageCorruption {
 	)]
 	ArtifactContentMismatch {
 		/// Semantic artifact key being validated.
+		key: RecordKey,
+		/// Content identity reconstructed from the stored bytes.
+		actual: ContentId,
+	},
+	/// Dependency-generation bytes did not match the content named by their key.
+	#[error(
+		"dependency-generation record {key:?} has content {actual} \
+		 instead of its declared content"
+	)]
+	DependencyGenerationContentMismatch {
+		/// Semantic dependency-generation key being validated.
 		key: RecordKey,
 		/// Content identity reconstructed from the stored bytes.
 		actual: ContentId,
@@ -669,6 +685,12 @@ mod tests {
 					value: ValueId::new([4; 32]),
 				},
 				&b"state"[..],
+			),
+			EncodedRecord::new(
+				RecordKey::DependencyGenerations {
+					content: ContentId::new([9; 32]),
+				},
+				&b"generations"[..],
 			),
 			EncodedRecord::new(
 				RecordKey::Revision(RevisionId::new([5; 32])),

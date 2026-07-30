@@ -13,7 +13,7 @@ use std::task::{Context, Poll};
 
 use thiserror::Error;
 
-use crate::in_flight::{Claim, Followed, InFlightTable};
+use crate::in_flight::{Claim, Followed, InFlightTable, Leader};
 use crate::memo_cache::{entry_overhead, MemoCache, MemoLayer, DEFAULT_MEMO_BUDGET};
 use crate::memo_persistence::{
 	decode_memo, encode_memo, ArtifactBinding, DurableDependency, DurableMemo,
@@ -222,6 +222,15 @@ pub enum EngineError {
 		existing: ContentId,
 		/// Incompatible content produced by the competing execution.
 		incoming: ContentId,
+	},
+
+	/// One resolver output declared the same logical entity more than once.
+	#[error("resolver output contains duplicate artifact entity {entity} with schema {schema}")]
+	DuplicateOutputEntity {
+		/// Artifact schema of the duplicate entity.
+		schema: SchemaId,
+		/// Stable logical entity identity repeated by the output.
+		entity: EntityId,
 	},
 
 	/// Concurrent executions produced incompatible memos for one invocation.
@@ -592,15 +601,25 @@ impl ExecutionState {
 		}
 	}
 
-	fn commit_resolution(
+	#[allow(
+		clippy::too_many_arguments,
+		reason = "the private commit boundary keeps every validated identity explicit"
+	)]
+	fn commit_resolution_as_leader(
 		&self,
 		content_store: &ContentStore,
+		leader: &Leader<InvocationId, Result<ResolvedInvocation, ResolveError>>,
 		invocation: InvocationId,
 		staged: StagedResolution,
 		dependencies: Arc<[ResolutionDependency]>,
 		query: QueryId,
 		implementation: ResolverImplementation,
 	) -> Result<ResolvedInvocation, ResolveError> {
+		assert_eq!(
+			leader.key(),
+			invocation,
+			"a resolution may commit only under leadership of its invocation",
+		);
 		let StagedResolution {
 			resolution,
 			artifacts,
@@ -614,6 +633,7 @@ impl ExecutionState {
 		};
 
 		let mut staged_types = HashMap::new();
+		let mut staged_entities = HashMap::new();
 		for artifact in &artifacts {
 			if let Some((existing_type, existing_name)) =
 				staged_types.insert(artifact.schema, (artifact.type_id, artifact.type_name))
@@ -625,12 +645,22 @@ impl ExecutionState {
 					artifact.type_name,
 				));
 			}
+			let entity_key = EntityKey {
+				schema: artifact.schema,
+				entity: artifact.entity,
+			};
+			if staged_entities.insert(entity_key, ()).is_some() {
+				return Err(ResolveError::engine(EngineError::DuplicateOutputEntity {
+					schema: artifact.schema,
+					entity: artifact.entity,
+				}));
+			}
 		}
 
-		let mut entities = self
+		let entities = self
 			.current
 			.entities
-			.write()
+			.read()
 			.map_err(|_| ResolveError::engine(EngineError::EntityStorePoisoned))?;
 		for artifact in &artifacts {
 			let entity_key = EntityKey {
@@ -656,10 +686,11 @@ impl ExecutionState {
 				}
 			}
 		}
+		drop(entities);
 
 		// Reject a deterministic duplicate-completion conflict before admitting
-		// any content. The in-flight leader gate prevents another completion for
-		// this invocation from racing the final locked check below.
+		// any content. The borrowed leader above makes it impossible for another
+		// production commit of this invocation to race publication below.
 		let existing_memo = self.current.memos.peek_if(invocation, |_| true);
 		validate_memo(existing_memo.as_ref(), invocation, &memo)?;
 
@@ -760,11 +791,17 @@ impl ExecutionState {
 			bindings
 		};
 
-		// Content interning is complete before taking the compiler-global memo
-		// cache lock, so content validation and allocation never serialize LRU
-		// maintenance for unrelated resolutions.
+		// Content and producer reservations are complete before revision-local
+		// publication. A competing invocation for one of these entities must now
+		// fail against the producer reservation before it can publish a binding.
+		let mut entities = self
+			.current
+			.entities
+			.write()
+			.map_err(|_| ResolveError::engine(EngineError::EntityStorePoisoned))?;
 		let memo_write = self.current.memos.write(invocation);
-		let existing = validate_memo(memo_write.existing(), invocation, &memo)?;
+		let existing = validate_memo(memo_write.existing(), invocation, &memo)
+			.expect("exclusive invocation leadership makes a late memo conflict impossible");
 		for (entity, binding) in bindings {
 			entities.insert(entity, binding);
 		}
@@ -777,6 +814,31 @@ impl ExecutionState {
 			memo_write.insert(memo, weight);
 			Ok(resolution)
 		}
+	}
+
+	#[cfg(test)]
+	fn commit_resolution(
+		&self,
+		content_store: &ContentStore,
+		invocation: InvocationId,
+		staged: StagedResolution,
+		dependencies: Arc<[ResolutionDependency]>,
+		query: QueryId,
+		implementation: ResolverImplementation,
+	) -> Result<ResolvedInvocation, ResolveError> {
+		let leaders = InFlightTable::default();
+		let Claim::Leader(leader) = leaders.claim(invocation) else {
+			unreachable!("fresh test table always grants leadership");
+		};
+		self.commit_resolution_as_leader(
+			content_store,
+			&leader,
+			invocation,
+			staged,
+			dependencies,
+			query,
+			implementation,
+		)
 	}
 
 	fn load<T: Artifact>(&self, entity: Entity<T>) -> Result<(T, EntityObservation), ResolveError> {
@@ -866,9 +928,15 @@ impl ExecutionState {
 
 	fn promote(
 		&self,
+		leader: &Leader<InvocationId, Result<ResolvedInvocation, ResolveError>>,
 		invocation: InvocationId,
 		memo: ResolutionMemo,
 	) -> Result<ResolvedInvocation, ResolveError> {
+		assert_eq!(
+			leader.key(),
+			invocation,
+			"a candidate may be promoted only under leadership of its invocation",
+		);
 		let candidate = self
 			.candidate
 			.as_ref()
@@ -1376,16 +1444,15 @@ fn validate_candidate(
 	compiler: Compiler,
 	frame: AmbientFrame,
 	revision: Arc<Revision>,
-	invocation: InvocationId,
 	memo: ResolutionMemo,
-) -> BoxFuture<Result<Option<ResolvedInvocation>, ResolveError>> {
+) -> BoxFuture<Result<Option<ResolutionMemo>, ResolveError>> {
 	Box::pin(async move {
 		if !dependencies_are_current(compiler, frame, revision.clone(), memo.dependencies.clone())
 			.await?
 		{
 			return Ok(None);
 		}
-		revision.execution.promote(invocation, memo).map(Some)
+		Ok(Some(memo))
 	})
 }
 
@@ -1473,6 +1540,7 @@ struct DurableCandidateRequest<'a> {
 	implementation: ResolverImplementation,
 	implementation_id: ImplementationId,
 	output_codec: CodecId,
+	leader: &'a Leader<InvocationId, Result<ResolvedInvocation, ResolveError>>,
 }
 
 async fn load_durable_candidate(
@@ -1630,8 +1698,9 @@ async fn load_durable_candidate(
 	request
 		.revision
 		.execution
-		.commit_resolution(
+		.commit_resolution_as_leader(
 			&compiler.inner.contents,
+			request.leader,
 			request.invocation,
 			staged,
 			dependencies,
@@ -1673,6 +1742,7 @@ async fn resolve_invocation(
 					compiler,
 					&child,
 					revision.clone(),
+					&leader,
 					invocation,
 					&recipe,
 					implementation,
@@ -1707,6 +1777,7 @@ async fn resolve_invocation_as_leader(
 	compiler: &Compiler,
 	child: &AmbientFrame,
 	revision: Arc<Revision>,
+	leader: &Leader<InvocationId, Result<ResolvedInvocation, ResolveError>>,
 	invocation: InvocationId,
 	recipe: &InvocationRecipe,
 	implementation: ResolverImplementation,
@@ -1726,15 +1797,10 @@ async fn resolve_invocation_as_leader(
 		.candidate_memo(invocation, recipe.query, implementation)?
 	{
 		compiler.inner.stats.predecessor_attempt();
-		if let Some(resolution) = validate_candidate(
-			compiler.clone(),
-			child.clone(),
-			revision.clone(),
-			invocation,
-			memo,
-		)
-		.await?
+		if let Some(memo) =
+			validate_candidate(compiler.clone(), child.clone(), revision.clone(), memo).await?
 		{
+			let resolution = revision.execution.promote(leader, invocation, memo)?;
 			compiler.inner.stats.predecessor_reuse();
 			return Ok(resolution);
 		}
@@ -1754,6 +1820,7 @@ async fn resolve_invocation_as_leader(
 				implementation,
 				implementation_id,
 				output_codec,
+				leader,
 			},
 		)
 		.await
@@ -1775,8 +1842,9 @@ async fn resolve_invocation_as_leader(
 		.await?;
 	let persistence = staged.persistence.take();
 	let dependencies = child.dependencies()?;
-	let resolution = revision.execution.commit_resolution(
+	let resolution = revision.execution.commit_resolution_as_leader(
 		&compiler.inner.contents,
+		leader,
 		invocation,
 		staged,
 		dependencies.clone(),
@@ -2466,6 +2534,57 @@ mod tests {
 				.content,
 			ContentId::of_bytes(b"first"),
 		);
+	}
+
+	#[test]
+	fn duplicate_staged_entities_are_rejected_before_any_commit_side_effect() {
+		let contents = ContentStore::default();
+		let execution = ExecutionState::default();
+		let query = Query::<u32, Source>::QUERY_ID;
+		let invocation = InvocationId::of(query, 1_u32.value_id());
+		let entity = EntityId::output(invocation, &[1]);
+
+		let error = match execution.commit_resolution(
+			&contents,
+			invocation,
+			staged_sources(invocation, entity, &[(entity, "first"), (entity, "second")]),
+			Arc::from([]),
+			query,
+			ResolverImplementation::Ephemeral,
+		) {
+			Ok(_) => panic!("one staged resolution may bind a logical entity only once"),
+			Err(error) => error,
+		};
+		assert!(matches!(
+			error.downcast_ref::<EngineError>(),
+			Some(EngineError::DuplicateOutputEntity {
+				schema,
+				entity: duplicate,
+			}) if *schema == Source::SCHEMA_ID && *duplicate == entity,
+		));
+		assert!(execution
+			.memo(invocation, query, ResolverImplementation::Ephemeral)
+			.expect("memo store should remain readable")
+			.is_none());
+		assert!(matches!(
+			execution.observation(Source::SCHEMA_ID, entity),
+			Err(ref error)
+				if matches!(
+					error.downcast_ref::<EngineError>(),
+					Some(EngineError::UnknownEntity { .. }),
+				),
+		));
+		assert_eq!(
+			contents
+				.producer(Source::SCHEMA_ID, entity)
+				.expect("producer store should remain readable"),
+			None,
+		);
+		let (activity, usage, recipes) = contents.stats();
+		assert_eq!(activity.allocations, 0);
+		assert_eq!(activity.interner_reuses, 0);
+		assert_eq!(usage.indexed_keys, 0);
+		assert_eq!(recipes.entity_producers, 0);
 	}
 
 	#[test]

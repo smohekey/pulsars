@@ -7,9 +7,9 @@ use thiserror::Error;
 use crate::execution::{ErasedValue, ExecutionState, ResolutionMemoCache};
 use crate::records::decode_service_state_record;
 use crate::{
-	CodecId, DependencyGeneration, EncodedRecord, ObservationEpoch, PersistableValue, RecordKey,
-	RevisionId, RevisionSequence, Service, ServiceId, StorageCorruption, StorageError, ValueId,
-	ValueIdentity,
+	CodecId, ContentId, DependencyGeneration, EncodedRecord, ObservationEpoch, PersistableValue,
+	RecordKey, RevisionId, RevisionSequence, Service, ServiceId, StorageCorruption, StorageError,
+	ValueId,
 };
 
 #[derive(Clone)]
@@ -26,11 +26,12 @@ pub(crate) struct ErasedServiceState {
 
 impl ErasedServiceState {
 	pub(crate) fn new<S: Service>(state: S::State) -> Self {
+		let (encoded, value_id) = state.encode_and_value_id();
 		Self {
 			service_id: S::SERVICE_ID,
 			codec_id: S::State::CODEC_ID,
-			value_id: state.value_id(),
-			encoded: state.encode().into(),
+			value_id,
+			encoded: encoded.into(),
 			value: Arc::new(state),
 			service_type: TypeId::of::<S>(),
 			state_type: TypeId::of::<S::State>(),
@@ -99,8 +100,11 @@ impl ErasedServiceStateCodec {
 struct ServiceRevision {
 	state: ErasedServiceState,
 	epoch: ObservationEpoch,
-	generations: BTreeMap<ValueId, RevisionSequence>,
+	generations: Arc<BTreeMap<ValueId, RevisionSequence>>,
+	generation_snapshot: ContentId,
 }
+
+const MAX_GENERATION_SNAPSHOT_KEYS: usize = 4_096;
 
 /// Staged semantic changes used to construct one successor revision.
 #[derive(Default)]
@@ -155,8 +159,9 @@ pub(crate) struct Revision {
 		reason = "the canonical manifest is consumed by the durable revision adapter"
 	)]
 	manifest: Arc<[u8]>,
-	services: HashMap<TypeId, ServiceRevision>,
+	services: HashMap<TypeId, Arc<ServiceRevision>>,
 	service_types: HashMap<ServiceId, TypeId>,
+	pending_records: Arc<[EncodedRecord]>,
 	pub(crate) execution: ExecutionState,
 }
 
@@ -167,22 +172,34 @@ impl Revision {
 	) -> Arc<Self> {
 		let mut services = HashMap::new();
 		let mut service_types = HashMap::new();
+		let empty_generations = Arc::new(BTreeMap::new());
+		let empty_record = encode_generation_record(&empty_generations);
+		let RecordKey::DependencyGenerations {
+			content: empty_snapshot,
+		} = empty_record.key()
+		else {
+			unreachable!("generation encoder always produces a generation record");
+		};
+		let mut pending_records = vec![empty_record];
 		for state in states {
 			let service_type = state.service_type;
 			service_types.insert(state.service_id, service_type);
+			pending_records.push(state.record());
 			services.insert(
 				service_type,
-				ServiceRevision {
+				Arc::new(ServiceRevision {
 					epoch: ObservationEpoch::fresh(state.service_id),
 					state,
-					generations: BTreeMap::new(),
-				},
+					generations: empty_generations.clone(),
+					generation_snapshot: empty_snapshot,
+				}),
 			);
 		}
 		Arc::new(Self::from_parts(
 			RevisionSequence::default(),
 			services,
 			service_types,
+			pending_records,
 			ExecutionState::new(memo_cache),
 		))
 	}
@@ -190,6 +207,7 @@ impl Revision {
 	pub(crate) fn hydrate(
 		manifest: RevisionManifest,
 		states: HashMap<ServiceId, ErasedServiceState>,
+		generations: HashMap<ContentId, Arc<BTreeMap<ValueId, RevisionSequence>>>,
 		memo_cache: Arc<ResolutionMemoCache>,
 	) -> Arc<Self> {
 		let mut states = states;
@@ -203,11 +221,15 @@ impl Revision {
 			service_types.insert(service.service, service_type);
 			services.insert(
 				service_type,
-				ServiceRevision {
+				Arc::new(ServiceRevision {
 					state,
 					epoch: service.epoch,
-					generations: service.generations.into_iter().collect(),
-				},
+					generations: generations
+						.get(&service.generation_snapshot)
+						.expect("validated manifest has one hydrated generation snapshot per service")
+						.clone(),
+					generation_snapshot: service.generation_snapshot,
+				}),
 			);
 		}
 		assert!(
@@ -218,16 +240,13 @@ impl Revision {
 			manifest.sequence,
 			services,
 			service_types,
+			Vec::new(),
 			ExecutionState::new(memo_cache),
 		))
 	}
 
 	pub(crate) fn records(&self) -> Vec<EncodedRecord> {
-		let mut records: Vec<_> = self
-			.services
-			.values()
-			.map(|service| service.state.record())
-			.collect();
+		let mut records = self.pending_records.to_vec();
 		records.push(EncodedRecord::new(
 			RecordKey::Revision(self.id),
 			self.manifest.clone(),
@@ -255,6 +274,13 @@ impl Revision {
 		&self.manifest
 	}
 
+	#[cfg_attr(
+		not(test),
+		allow(
+			dead_code,
+			reason = "typed state convenience is used by compiler tests"
+		)
+	)]
 	pub(crate) fn state<S: Service>(&self) -> Option<Arc<S::State>> {
 		self.services.get(&TypeId::of::<S>())?.state.typed::<S>()
 	}
@@ -294,11 +320,14 @@ impl Revision {
 			.next()
 			.ok_or(RevisionBuildError::SequenceOverflow)?;
 		let mut services = self.services.clone();
+		let mut pending_records = Vec::new();
+		let mut changed_generations = BTreeSet::new();
 
 		for (service_type, state) in delta.states {
 			let existing = services
 				.get_mut(&service_type)
 				.ok_or(RevisionBuildError::MissingService(state.service_id))?;
+			let existing = Arc::make_mut(existing);
 			if existing.state.service_id != state.service_id {
 				return Err(RevisionBuildError::MissingService(state.service_id));
 			}
@@ -309,6 +338,7 @@ impl Revision {
 					incoming: state.type_name,
 				});
 			}
+			pending_records.push(state.record());
 			existing.state = state;
 		}
 
@@ -321,35 +351,81 @@ impl Revision {
 			let service = services
 				.get_mut(&service_type)
 				.expect("service identity and type maps remain aligned");
+			let service = Arc::make_mut(service);
 			service.epoch = ObservationEpoch::fresh(service_id);
-			service.generations.clear();
+			Arc::make_mut(&mut service.generations).clear();
+			changed_generations.insert(service_type);
 		}
 
-		for (service_id, key) in delta.invalidations {
+		let mut invalidations = delta.invalidations.into_iter().peekable();
+		while let Some((service_id, key)) = invalidations.next() {
 			let service_type = self
 				.service_types
 				.get(&service_id)
 				.copied()
 				.ok_or(RevisionBuildError::MissingService(service_id))?;
-			services
+			let service = services
 				.get_mut(&service_type)
-				.expect("service identity and type maps remain aligned")
-				.generations
-				.insert(key, sequence);
+				.expect("service identity and type maps remain aligned");
+			let service = Arc::make_mut(service);
+
+			let mut keys = vec![key];
+			while invalidations
+				.peek()
+				.is_some_and(|(next_service, _)| *next_service == service_id)
+			{
+				keys.push(
+					invalidations
+						.next()
+						.expect("peeked invalidation remains present")
+						.1,
+				);
+			}
+
+			let new_keys = keys
+				.iter()
+				.filter(|key| !service.generations.contains_key(key))
+				.count();
+			if service.generations.len().saturating_add(new_keys) > MAX_GENERATION_SNAPSHOT_KEYS {
+				service.epoch = ObservationEpoch::fresh(service_id);
+				Arc::make_mut(&mut service.generations).clear();
+			} else {
+				let generations = Arc::make_mut(&mut service.generations);
+				for key in keys {
+					generations.insert(key, sequence);
+				}
+			}
+			changed_generations.insert(service_type);
+		}
+
+		for service_type in changed_generations {
+			let service = Arc::make_mut(
+				services
+					.get_mut(&service_type)
+					.expect("changed service remains present"),
+			);
+			let record = encode_generation_record(&service.generations);
+			let RecordKey::DependencyGenerations { content } = record.key() else {
+				unreachable!("generation encoder always produces a generation record");
+			};
+			service.generation_snapshot = content;
+			pending_records.push(record);
 		}
 
 		Ok(Some(Arc::new(Self::from_parts(
 			sequence,
 			services,
 			self.service_types.clone(),
+			pending_records,
 			self.execution.successor(),
 		))))
 	}
 
 	fn from_parts(
 		sequence: RevisionSequence,
-		services: HashMap<TypeId, ServiceRevision>,
+		services: HashMap<TypeId, Arc<ServiceRevision>>,
 		service_types: HashMap<ServiceId, TypeId>,
+		pending_records: Vec<EncodedRecord>,
 		execution: ExecutionState,
 	) -> Self {
 		let record = encode_revision_record(&RevisionManifest::from_services(sequence, &services));
@@ -363,13 +439,16 @@ impl Revision {
 			manifest,
 			services,
 			service_types,
+			pending_records: pending_records.into(),
 			execution,
 		}
 	}
 }
 
 const MANIFEST_MAGIC: &[u8] = b"pulsars-compiler-revision-manifest";
-const MANIFEST_VERSION: u64 = 1;
+const MANIFEST_VERSION: u64 = 2;
+const GENERATION_MAGIC: &[u8] = b"pulsars-compiler-dependency-generations";
+const GENERATION_VERSION: u64 = 1;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct RevisionManifest {
@@ -382,9 +461,13 @@ impl RevisionManifest {
 		&self.services
 	}
 
+	pub(crate) const fn sequence(&self) -> RevisionSequence {
+		self.sequence
+	}
+
 	fn from_services(
 		sequence: RevisionSequence,
-		services: &HashMap<TypeId, ServiceRevision>,
+		services: &HashMap<TypeId, Arc<ServiceRevision>>,
 	) -> Self {
 		let mut services: Vec<ManifestService> = services
 			.values()
@@ -393,11 +476,7 @@ impl RevisionManifest {
 				state_codec: service.state.codec_id,
 				state_value: service.state.value_id,
 				epoch: service.epoch,
-				generations: service
-					.generations
-					.iter()
-					.map(|(key, generation)| (*key, *generation))
-					.collect(),
+				generation_snapshot: service.generation_snapshot,
 			})
 			.collect();
 		services.sort_by_key(|service| service.service);
@@ -415,11 +494,7 @@ impl RevisionManifest {
 			bytes.extend_from_slice(service.state_codec.as_bytes());
 			bytes.extend_from_slice(service.state_value.as_bytes());
 			bytes.extend_from_slice(service.epoch.as_bytes());
-			write_len(&mut bytes, service.generations.len());
-			for (key, generation) in &service.generations {
-				bytes.extend_from_slice(key.as_bytes());
-				bytes.extend_from_slice(&generation.get().to_le_bytes());
-			}
+			bytes.extend_from_slice(service.generation_snapshot.as_bytes());
 		}
 		bytes
 	}
@@ -454,41 +529,14 @@ impl RevisionManifest {
 			let state_codec = CodecId::new(decoder.read_identity()?);
 			let state_value = ValueId::new(decoder.read_identity()?);
 			let epoch = ObservationEpoch::new(decoder.read_identity()?);
-			let generation_count = decoder.read_len("generation")?;
-			let mut generations = Vec::new();
-			let mut previous_key = None;
-			for generation_index in 0..generation_count {
-				let key = ValueId::new(decoder.read_identity()?);
-				if let Some(previous) = previous_key
-					&& previous >= key
-				{
-					return Err(ManifestDecodeError::NonCanonicalGenerationOrder {
-						service,
-						index: generation_index,
-						previous,
-						current: key,
-					});
-				}
-				previous_key = Some(key);
-
-				let generation = RevisionSequence::new(decoder.read_u64()?);
-				if generation.get() == 0 || generation > sequence {
-					return Err(ManifestDecodeError::InvalidGenerationSequence {
-						service,
-						key,
-						generation,
-						revision: sequence,
-					});
-				}
-				generations.push((key, generation));
-			}
+			let generation_snapshot = ContentId::new(decoder.read_identity()?);
 
 			services.push(ManifestService {
 				service,
 				state_codec,
 				state_value,
 				epoch,
-				generations,
+				generation_snapshot,
 			});
 		}
 
@@ -507,7 +555,99 @@ pub(crate) struct ManifestService {
 	pub(crate) state_codec: CodecId,
 	pub(crate) state_value: ValueId,
 	pub(crate) epoch: ObservationEpoch,
-	generations: Vec<(ValueId, RevisionSequence)>,
+	pub(crate) generation_snapshot: ContentId,
+}
+
+pub(crate) fn encode_generation_record(
+	generations: &BTreeMap<ValueId, RevisionSequence>,
+) -> EncodedRecord {
+	let mut bytes = Vec::new();
+	bytes.extend_from_slice(GENERATION_MAGIC);
+	bytes.extend_from_slice(&GENERATION_VERSION.to_le_bytes());
+	write_len(&mut bytes, generations.len());
+	for (key, generation) in generations {
+		bytes.extend_from_slice(key.as_bytes());
+		bytes.extend_from_slice(&generation.get().to_le_bytes());
+	}
+	let content = ContentId::of_bytes(&bytes);
+	EncodedRecord::new(RecordKey::DependencyGenerations { content }, bytes)
+}
+
+pub(crate) fn decode_generation_record(
+	expected: ContentId,
+	revision: RevisionSequence,
+	bytes: &[u8],
+) -> Result<BTreeMap<ValueId, RevisionSequence>, StorageError> {
+	let key = RecordKey::DependencyGenerations { content: expected };
+	let generations = decode_generations(revision, bytes).map_err(|source| {
+		StorageError::corruption(StorageCorruption::Decode {
+			key,
+			source: Box::new(source),
+		})
+	})?;
+	if encode_generation_record(&generations).bytes() != bytes {
+		return Err(StorageError::corruption(
+			StorageCorruption::NonCanonicalEncoding { key },
+		));
+	}
+	let actual = ContentId::of_bytes(bytes);
+	if actual != expected {
+		return Err(StorageError::corruption(
+			StorageCorruption::DependencyGenerationContentMismatch { key, actual },
+		));
+	}
+	Ok(generations)
+}
+
+fn decode_generations(
+	revision: RevisionSequence,
+	bytes: &[u8],
+) -> Result<BTreeMap<ValueId, RevisionSequence>, GenerationDecodeError> {
+	let mut decoder = ManifestDecoder::new(bytes);
+	if decoder.read_exact(GENERATION_MAGIC.len())? != GENERATION_MAGIC {
+		return Err(GenerationDecodeError::InvalidMagic);
+	}
+	let version = decoder.read_u64()?;
+	if version != GENERATION_VERSION {
+		return Err(GenerationDecodeError::UnsupportedVersion(version));
+	}
+	let generation_count = decoder.read_len("generation")?;
+	if generation_count > MAX_GENERATION_SNAPSHOT_KEYS {
+		return Err(GenerationDecodeError::TooManyEntries {
+			count: generation_count,
+			maximum: MAX_GENERATION_SNAPSHOT_KEYS,
+		});
+	}
+	let mut generations = BTreeMap::new();
+	let mut previous_key = None;
+	for index in 0..generation_count {
+		let key = ValueId::new(decoder.read_identity()?);
+		if let Some(previous) = previous_key
+			&& previous >= key
+		{
+			return Err(GenerationDecodeError::NonCanonicalOrder {
+				index,
+				previous,
+				current: key,
+			});
+		}
+		previous_key = Some(key);
+		let generation = RevisionSequence::new(decoder.read_u64()?);
+		if generation.get() == 0 || generation > revision {
+			return Err(GenerationDecodeError::InvalidSequence {
+				key,
+				generation,
+				revision,
+			});
+		}
+		generations.insert(key, generation);
+	}
+	if decoder.remaining() != 0 {
+		return Err(GenerationDecodeError::TrailingBytes {
+			remaining: decoder.remaining(),
+		});
+	}
+	Ok(generations)
 }
 
 pub(crate) fn encode_revision_record(manifest: &RevisionManifest) -> EncodedRecord {
@@ -617,40 +757,124 @@ enum ManifestDecodeError {
 		previous: ServiceId,
 		current: ServiceId,
 	},
+	#[error("revision manifest has {remaining} trailing bytes")]
+	TrailingBytes { remaining: usize },
+}
+
+#[derive(Debug, Error)]
+enum GenerationDecodeError {
+	#[error(transparent)]
+	Layout(#[from] ManifestDecodeError),
+	#[error("dependency-generation snapshot magic is invalid")]
+	InvalidMagic,
+	#[error("dependency-generation snapshot version {0} is not supported")]
+	UnsupportedVersion(u64),
+	#[error("dependency-generation snapshot contains {count} entries; maximum is {maximum}")]
+	TooManyEntries { count: usize, maximum: usize },
 	#[error(
-		"revision manifest generation {index} for service {service} is not in strict key order \
+		"dependency-generation entry {index} is not in strict key order \
 		 ({previous} then {current})"
 	)]
-	NonCanonicalGenerationOrder {
-		service: ServiceId,
+	NonCanonicalOrder {
 		index: usize,
 		previous: ValueId,
 		current: ValueId,
 	},
 	#[error(
-		"revision manifest generation for service {service} key {key} is {generation:?}, \
+		"dependency-generation key {key} has sequence {generation:?}, \
 		 outside revision {revision:?}"
 	)]
-	InvalidGenerationSequence {
-		service: ServiceId,
+	InvalidSequence {
 		key: ValueId,
 		generation: RevisionSequence,
 		revision: RevisionSequence,
 	},
-	#[error("revision manifest has {remaining} trailing bytes")]
+	#[error("dependency-generation snapshot has {remaining} trailing bytes")]
 	TrailingBytes { remaining: usize },
 }
 
 #[cfg(test)]
 mod tests {
+	use std::any::TypeId;
+	use std::collections::BTreeMap;
+	use std::convert::Infallible;
+	use std::sync::atomic::{AtomicUsize, Ordering};
+	use std::sync::{Arc, Mutex};
+
 	use super::{
-		decode_revision_record, encode_revision_record, ManifestDecodeError, ManifestService,
-		RevisionManifest, MANIFEST_MAGIC,
+		decode_generation_record, decode_revision_record, encode_generation_record,
+		encode_revision_record, ErasedServiceState, GenerationDecodeError, ManifestDecodeError,
+		ManifestService, ResolutionMemoCache, Revision, RevisionDelta, RevisionManifest,
+		GENERATION_MAGIC, GENERATION_VERSION, MANIFEST_MAGIC, MAX_GENERATION_SNAPSHOT_KEYS,
 	};
 	use crate::{
-		CodecId, ObservationEpoch, RecordKey, RevisionId, RevisionSequence, ServiceId,
-		StorageCorruption, ValueId,
+		CodecId, ContentId, ObservationEpoch, PersistableValue, RecordKey, RevisionId,
+		RevisionSequence, Service, ServiceId, StorageCorruption, ValueId, ValueIdentity, WeakCompiler,
 	};
+
+	static ENCODINGS: AtomicUsize = AtomicUsize::new(0);
+	static ENCODING_LOCK: Mutex<()> = Mutex::new(());
+
+	#[derive(Clone)]
+	struct EncodingDerivedState(u64);
+
+	impl ValueIdentity for EncodingDerivedState {
+		fn value_id(&self) -> ValueId {
+			ValueId::scalar(
+				b"pulsars/compiler/test/encoding-derived-state/v1",
+				&self.encode(),
+			)
+		}
+	}
+
+	impl PersistableValue for EncodingDerivedState {
+		const CODEC_ID: CodecId = CodecId::declared("pulsars/compiler/test/encoding-derived-state", 1);
+
+		type DecodeError = std::array::TryFromSliceError;
+
+		fn encode(&self) -> Vec<u8> {
+			ENCODINGS.fetch_add(1, Ordering::SeqCst);
+			self.0.to_le_bytes().to_vec()
+		}
+
+		fn encode_and_value_id(&self) -> (Vec<u8>, ValueId) {
+			let encoded = self.encode();
+			let value_id = ValueId::scalar(b"pulsars/compiler/test/encoding-derived-state/v1", &encoded);
+			(encoded, value_id)
+		}
+
+		fn decode(bytes: &[u8]) -> Result<Self, Self::DecodeError> {
+			Ok(Self(u64::from_le_bytes(bytes.try_into()?)))
+		}
+	}
+
+	struct EncodingService;
+
+	impl Service for EncodingService {
+		const SERVICE_ID: ServiceId = ServiceId::new([0x91; 32]);
+
+		type Config = ();
+		type State = EncodingDerivedState;
+		type Error = Infallible;
+
+		fn create((): Self::Config, _: WeakCompiler) -> Result<(Self, Self::State), Self::Error> {
+			Ok((Self, EncodingDerivedState(0)))
+		}
+	}
+
+	struct UnchangedService;
+
+	impl Service for UnchangedService {
+		const SERVICE_ID: ServiceId = ServiceId::new([0x92; 32]);
+
+		type Config = ();
+		type State = ();
+		type Error = Infallible;
+
+		fn create((): Self::Config, _: WeakCompiler) -> Result<(Self, Self::State), Self::Error> {
+			Ok((Self, ()))
+		}
+	}
 
 	fn sample_manifest() -> RevisionManifest {
 		RevisionManifest {
@@ -660,21 +884,18 @@ mod tests {
 				state_codec: CodecId::new([0x22; 32]),
 				state_value: ValueId::new([0x33; 32]),
 				epoch: ObservationEpoch::new([0x44; 32]),
-				generations: vec![
-					(ValueId::new([0x55; 32]), RevisionSequence::new(2)),
-					(ValueId::new([0x66; 32]), RevisionSequence::new(5)),
-				],
+				generation_snapshot: ContentId::new([0x55; 32]),
 			}],
 		}
 	}
 
-	fn service(byte: u8, generations: Vec<(ValueId, RevisionSequence)>) -> ManifestService {
+	fn service(byte: u8) -> ManifestService {
 		ManifestService {
 			service: ServiceId::new([byte; 32]),
 			state_codec: CodecId::new([byte.wrapping_add(1); 32]),
 			state_value: ValueId::new([byte.wrapping_add(2); 32]),
 			epoch: ObservationEpoch::new([byte.wrapping_add(3); 32]),
-			generations,
+			generation_snapshot: ContentId::new([byte.wrapping_add(4); 32]),
 		}
 	}
 
@@ -691,20 +912,16 @@ mod tests {
 		};
 		let bytes = record.bytes();
 
-		assert_eq!(bytes.len(), 274);
+		assert_eq!(bytes.len(), 218);
 		assert_eq!(&bytes[0x0000..0x0022], MANIFEST_MAGIC);
-		assert_eq!(u64_at(bytes, 0x0022), 1);
+		assert_eq!(u64_at(bytes, 0x0022), 2);
 		assert_eq!(u64_at(bytes, 0x002a), 5);
 		assert_eq!(u64_at(bytes, 0x0032), 1);
 		assert_eq!(&bytes[0x003a..0x005a], &[0x11; 32]);
 		assert_eq!(&bytes[0x005a..0x007a], &[0x22; 32]);
 		assert_eq!(&bytes[0x007a..0x009a], &[0x33; 32]);
 		assert_eq!(&bytes[0x009a..0x00ba], &[0x44; 32]);
-		assert_eq!(u64_at(bytes, 0x00ba), 2);
-		assert_eq!(&bytes[0x00c2..0x00e2], &[0x55; 32]);
-		assert_eq!(u64_at(bytes, 0x00e2), 2);
-		assert_eq!(&bytes[0x00ea..0x010a], &[0x66; 32]);
-		assert_eq!(u64_at(bytes, 0x010a), 5);
+		assert_eq!(&bytes[0x00ba..0x00da], &[0x55; 32]);
 
 		assert_eq!(
 			decode_revision_record(id, bytes).expect("canonical manifest should decode"),
@@ -713,11 +930,8 @@ mod tests {
 	}
 
 	#[test]
-	fn service_and_generation_entries_require_strict_identity_order() {
-		for services in [
-			vec![service(2, Vec::new()), service(1, Vec::new())],
-			vec![service(1, Vec::new()), service(1, Vec::new())],
-		] {
+	fn service_entries_require_strict_identity_order() {
+		for services in [vec![service(2), service(1)], vec![service(1), service(1)]] {
 			let manifest = RevisionManifest {
 				sequence: RevisionSequence::new(1),
 				services,
@@ -733,33 +947,59 @@ mod tests {
 				Some(ManifestDecodeError::NonCanonicalServiceOrder { index: 1, .. }),
 			));
 		}
+	}
 
+	#[test]
+	fn generation_snapshots_are_canonical_and_content_addressed() {
+		let generations = BTreeMap::from([
+			(ValueId::new([0x55; 32]), RevisionSequence::new(2)),
+			(ValueId::new([0x66; 32]), RevisionSequence::new(5)),
+		]);
+		let record = encode_generation_record(&generations);
+		let RecordKey::DependencyGenerations { content } = record.key() else {
+			panic!("generation snapshot should produce a generation record");
+		};
+		let bytes = record.bytes();
+		let entries_offset = GENERATION_MAGIC.len() + 16;
+		assert_eq!(u64_at(bytes, GENERATION_MAGIC.len()), GENERATION_VERSION);
+		assert_eq!(u64_at(bytes, GENERATION_MAGIC.len() + 8), 2);
+		assert_eq!(&bytes[entries_offset..entries_offset + 32], &[0x55; 32]);
+		assert_eq!(u64_at(bytes, entries_offset + 32), 2);
+		assert_eq!(
+			&bytes[entries_offset + 40..entries_offset + 72],
+			&[0x66; 32],
+		);
+		assert_eq!(u64_at(bytes, entries_offset + 72), 5);
+		assert_eq!(content, ContentId::of_bytes(bytes));
+		assert_eq!(
+			decode_generation_record(content, RevisionSequence::new(5), bytes)
+				.expect("canonical generation snapshot should decode"),
+			generations,
+		);
+	}
+
+	fn generation_bytes(entries: &[(u8, u64)]) -> Vec<u8> {
+		let mut bytes = Vec::new();
+		bytes.extend_from_slice(GENERATION_MAGIC);
+		bytes.extend_from_slice(&GENERATION_VERSION.to_le_bytes());
+		bytes.extend_from_slice(&(entries.len() as u64).to_le_bytes());
+		for (key, generation) in entries {
+			bytes.extend_from_slice(&[*key; 32]);
+			bytes.extend_from_slice(&generation.to_le_bytes());
+		}
+		bytes
+	}
+
+	#[test]
+	fn generation_entries_require_strict_identity_order() {
 		for keys in [[2, 1], [1, 1]] {
-			let manifest = RevisionManifest {
-				sequence: RevisionSequence::new(2),
-				services: vec![service(
-					1,
-					keys
-						.into_iter()
-						.enumerate()
-						.map(|(index, key)| {
-							(
-								ValueId::new([key; 32]),
-								RevisionSequence::new(index as u64 + 1),
-							)
-						})
-						.collect(),
-				)],
-			};
-			let record = encode_revision_record(&manifest);
-			let RecordKey::Revision(id) = record.key() else {
-				panic!("manifest should produce a revision record");
-			};
-			let error = decode_revision_record(id, record.bytes())
+			let bytes = generation_bytes(&[(keys[0], 1), (keys[1], 2)]);
+			let content = ContentId::of_bytes(&bytes);
+			let error = decode_generation_record(content, RevisionSequence::new(2), &bytes)
 				.expect_err("unordered or duplicate generation keys should be rejected");
 			assert!(matches!(
-				error.downcast_ref::<ManifestDecodeError>(),
-				Some(ManifestDecodeError::NonCanonicalGenerationOrder { index: 1, .. }),
+				error.downcast_ref::<GenerationDecodeError>(),
+				Some(GenerationDecodeError::NonCanonicalOrder { index: 1, .. }),
 			));
 			assert!(matches!(
 				error.downcast_ref::<StorageCorruption>(),
@@ -771,22 +1011,13 @@ mod tests {
 	#[test]
 	fn generation_sequences_must_be_present_in_the_revision_history() {
 		for invalid in [0, 6] {
-			let manifest = RevisionManifest {
-				sequence: RevisionSequence::new(5),
-				services: vec![service(
-					1,
-					vec![(ValueId::new([1; 32]), RevisionSequence::new(invalid))],
-				)],
-			};
-			let record = encode_revision_record(&manifest);
-			let RecordKey::Revision(id) = record.key() else {
-				panic!("manifest should produce a revision record");
-			};
-			let error = decode_revision_record(id, record.bytes())
+			let bytes = generation_bytes(&[(1, invalid)]);
+			let content = ContentId::of_bytes(&bytes);
+			let error = decode_generation_record(content, RevisionSequence::new(5), &bytes)
 				.expect_err("invalid generation sequence should be rejected");
 			assert!(matches!(
-				error.downcast_ref::<ManifestDecodeError>(),
-				Some(ManifestDecodeError::InvalidGenerationSequence { generation, .. })
+				error.downcast_ref::<GenerationDecodeError>(),
+				Some(GenerationDecodeError::InvalidSequence { generation, .. })
 					if generation.get() == invalid,
 			));
 		}
@@ -826,5 +1057,78 @@ mod tests {
 			error.downcast_ref::<ManifestDecodeError>(),
 			Some(ManifestDecodeError::UnexpectedEnd { .. }),
 		));
+	}
+
+	#[test]
+	fn erased_service_state_can_encode_and_identify_large_state_in_one_pass() {
+		let _encoding = ENCODING_LOCK
+			.lock()
+			.expect("encoding test lock should remain usable");
+		ENCODINGS.store(0, Ordering::SeqCst);
+		let state = ErasedServiceState::new::<EncodingService>(EncodingDerivedState(7));
+
+		assert_eq!(state.encoded.as_ref(), 7_u64.to_le_bytes());
+		assert_eq!(
+			state.value_id,
+			ValueId::scalar(
+				b"pulsars/compiler/test/encoding-derived-state/v1",
+				&7_u64.to_le_bytes(),
+			),
+		);
+		assert_eq!(ENCODINGS.load(Ordering::SeqCst), 1);
+	}
+
+	#[test]
+	fn successor_shares_unchanged_services_and_bounds_generation_snapshots() {
+		let _encoding = ENCODING_LOCK
+			.lock()
+			.expect("encoding test lock should remain usable");
+		let revision = Revision::initial(
+			vec![
+				ErasedServiceState::new::<EncodingService>(EncodingDerivedState(0)),
+				ErasedServiceState::new::<UnchangedService>(()),
+			],
+			Arc::new(ResolutionMemoCache::new(usize::MAX)),
+		);
+		let unchanged_before = revision
+			.services
+			.get(&TypeId::of::<UnchangedService>())
+			.expect("unchanged service should exist")
+			.clone();
+		let epoch_before = revision
+			.generation::<EncodingService>(ValueId::new([0xff; 32]))
+			.expect("service generation should exist")
+			.epoch();
+		let mut delta = RevisionDelta::default();
+		for index in 0..=MAX_GENERATION_SNAPSHOT_KEYS {
+			delta.invalidate(
+				EncodingService::SERVICE_ID,
+				ValueId::scalar(
+					b"pulsars/compiler/test/generation-key/v1",
+					&(index as u64).to_le_bytes(),
+				),
+			);
+		}
+
+		let successor = revision
+			.successor(delta)
+			.expect("successor should build")
+			.expect("non-empty delta should publish a successor");
+		let changed = successor
+			.services
+			.get(&TypeId::of::<EncodingService>())
+			.expect("changed service should exist");
+		let unchanged_after = successor
+			.services
+			.get(&TypeId::of::<UnchangedService>())
+			.expect("unchanged service should exist");
+
+		assert!(Arc::ptr_eq(&unchanged_before, unchanged_after));
+		assert!(changed.generations.is_empty());
+		assert_ne!(changed.epoch, epoch_before);
+		assert!(successor
+			.records()
+			.iter()
+			.any(|record| matches!(record.key(), RecordKey::DependencyGenerations { .. },)));
 	}
 }

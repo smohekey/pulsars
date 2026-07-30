@@ -72,6 +72,12 @@ impl PersistableValue for WorkspaceState {
 		bytes
 	}
 
+	fn encode_and_value_id(&self) -> (Vec<u8>, ValueId) {
+		let encoded = self.encode();
+		let value_id = ValueId::scalar(b"pulsars/examples/modules/workspace-state/v1", &encoded);
+		(encoded, value_id)
+	}
+
 	fn decode(bytes: &[u8]) -> Result<Self, Self::DecodeError> {
 		let mut decoder = Decoder::new(bytes);
 		let count = decoder.read_len()?;

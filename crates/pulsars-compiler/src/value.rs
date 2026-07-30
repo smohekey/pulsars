@@ -28,6 +28,16 @@ pub trait PersistableValue: ValueIdentity + Clone + Send + Sync + 'static {
 	/// Encodes this value deterministically.
 	fn encode(&self) -> Vec<u8>;
 
+	/// Encodes this value and returns the identity of the encoded value.
+	///
+	/// The default preserves implementations whose incremental identity is not
+	/// derived from their persisted bytes. Values which derive their identity
+	/// from `encode` should override this operation so one encoding can supply
+	/// both results.
+	fn encode_and_value_id(&self) -> (Vec<u8>, ValueId) {
+		(self.encode(), self.value_id())
+	}
+
 	/// Reconstructs this value from deterministic bytes.
 	fn decode(bytes: &[u8]) -> Result<Self, Self::DecodeError>;
 }

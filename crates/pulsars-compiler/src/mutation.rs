@@ -7,7 +7,7 @@ use thiserror::Error;
 use crate::revision::{ErasedServiceState, Revision, RevisionBuildError, RevisionDelta};
 use crate::{
 	Compiler, DependencyKey, HistoryError, MutableService, Observations, RevisionId, Service,
-	ServiceId, StorageError, ValueIdentity,
+	ServiceId, StorageError,
 };
 
 /// Failure returned by [`Compiler::mutate`].
@@ -175,17 +175,19 @@ impl<'a> Mutation<'a> {
 			.compiler
 			.service::<S>()
 			.ok_or(ServiceUpdateError::MissingService(S::SERVICE_ID))?;
-		let state = match self.delta.states.get(&TypeId::of::<S>()) {
-			Some(state) => state
-				.typed::<S>()
-				.ok_or(ServiceUpdateError::StateTypeMismatch(S::SERVICE_ID))?,
+		let state_entry = match self.delta.states.get(&TypeId::of::<S>()) {
+			Some(state) => state,
 			None => self
 				.base
-				.state::<S>()
+				.state_entry::<S>()
 				.ok_or(ServiceUpdateError::MissingService(S::SERVICE_ID))?,
 		};
-		let mut state = state.as_ref().clone();
-		let before = state.value_id();
+		let mut state = state_entry
+			.typed::<S>()
+			.ok_or(ServiceUpdateError::StateTypeMismatch(S::SERVICE_ID))?
+			.as_ref()
+			.clone();
+		let before = state_entry.value_id;
 		let mut invalidations = Vec::new();
 		let mut reset = false;
 		let output = {
@@ -193,16 +195,14 @@ impl<'a> Mutation<'a> {
 			let mut update = runtime.update(&mut state, observations);
 			callback(&mut update).map_err(ServiceUpdateError::Callback)?
 		};
-		let state_changed = state.value_id() != before;
+		let state = ErasedServiceState::new::<S>(state);
+		let state_changed = state.value_id != before;
 		if state_changed && invalidations.is_empty() && !reset {
 			return Err(ServiceUpdateError::MissingInvalidation(S::SERVICE_ID));
 		}
 
 		if state_changed {
-			self
-				.delta
-				.states
-				.insert(TypeId::of::<S>(), ErasedServiceState::new::<S>(state));
+			self.delta.states.insert(TypeId::of::<S>(), state);
 		}
 		if reset {
 			self.delta.reset_observations(S::SERVICE_ID);
@@ -294,10 +294,10 @@ mod tests {
 	use crate::execution::{load, observe, OutputMaterializer, ResolutionDependency};
 	use crate::{
 		Artifact, Compiler, ContentId, DependencyKey, EncodedRecord, Entity, HistoryError,
-		ImplementationId, Input, InputValue, InvocationId, MemoryStorage, MemoryStorageError,
+		ImplementationId, Input, InputValue, InvocationId, Many, MemoryStorage, MemoryStorageError,
 		MutableService, Observations, Output, OutputValue, PersistableValue, Query, QueryShape,
 		RecordKey, RefreshOutcome, ResolveError, RevisionId, SchemaId, Service, ServiceAccessError,
-		ServiceId, ShapeId, Storage, StorageCorruption, StoreOutcome, ValueId, ValueIdentity,
+		ServiceId, Set, ShapeId, Storage, StorageCorruption, StoreOutcome, ValueId, ValueIdentity,
 		WeakCompiler,
 	};
 
@@ -596,6 +596,48 @@ mod tests {
 		builder.resolver(leaf);
 		builder.resolver(parent);
 		block_on(builder.build()).expect("optional pipeline compiler should build")
+	}
+
+	fn collection_pipeline(leaf_runs: Arc<AtomicUsize>, parent_runs: Arc<AtomicUsize>) -> Compiler {
+		let leaf = move |input: Input<u64>| {
+			let leaf_runs = leaf_runs.clone();
+			async move {
+				leaf_runs.fetch_add(1, Ordering::SeqCst);
+				let key = DocumentKey(input.into_inner());
+				let text = observe::<Editor, _, _, _>(key, |_, state| state.0.clone())?;
+				let present = text.as_ref() != "missing";
+				let many = if present {
+					Many::new(vec![Source(text.clone()), Source(text.clone())])
+				} else {
+					Many::new(Vec::new())
+				};
+				let set = if present {
+					Set::new(vec![Source(text)])
+				} else {
+					Set::new(Vec::new())
+				};
+				Ok::<_, ServiceAccessError>(Output::new((many, set)))
+			}
+		};
+		let parent = move |input: Input<u32>| {
+			let parent_runs = parent_runs.clone();
+			async move {
+				parent_runs.fetch_add(1, Ordering::SeqCst);
+				let (many, set) =
+					crate::invoke::<Query<u64, (Many<Source>, Set<Source>)>>(u64::from(input.into_inner()))
+						.await?;
+				let mut values = Vec::new();
+				for source in many.iter().chain(set.iter()) {
+					values.push(load(*source).await?.0.to_string());
+				}
+				Ok::<_, ResolveError>(Output::new(values.join(",")))
+			}
+		};
+		let mut builder = Compiler::builder();
+		builder.service::<Editor>(None);
+		builder.resolver(leaf);
+		builder.resolver(parent);
+		block_on(builder.build()).expect("collection pipeline compiler should build")
 	}
 
 	#[derive(Debug, thiserror::Error)]
@@ -1170,6 +1212,28 @@ mod tests {
 
 		assert_eq!(first, "before");
 		assert_eq!(second, "missing");
+		assert_eq!(leaf_runs.load(Ordering::SeqCst), 2);
+		assert_eq!(parent_runs.load(Ordering::SeqCst), 2);
+	}
+
+	#[test]
+	fn shortened_many_and_changed_set_membership_make_the_parent_candidate_stale() {
+		let leaf_runs = Arc::new(AtomicUsize::new(0));
+		let parent_runs = Arc::new(AtomicUsize::new(0));
+		let compiler = collection_pipeline(leaf_runs.clone(), parent_runs.clone());
+
+		let first = block_on(compiler.invoke::<Query<u32, String>>(1))
+			.expect("initial collection pipeline should resolve");
+		block_on(compiler.mutate(|mutation| {
+			set_text(mutation, "missing")?;
+			Ok::<_, ServiceUpdateError<Infallible>>(())
+		}))
+		.expect("collection-removing mutation should publish");
+		let second = block_on(compiler.invoke::<Query<u32, String>>(1))
+			.expect("removed collection dependencies should rerun their parent");
+
+		assert_eq!(first, "before,before,before");
+		assert_eq!(second, "");
 		assert_eq!(leaf_runs.load(Ordering::SeqCst), 2);
 		assert_eq!(parent_runs.load(Ordering::SeqCst), 2);
 	}
