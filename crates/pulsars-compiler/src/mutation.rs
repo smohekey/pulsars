@@ -567,6 +567,37 @@ mod tests {
 		block_on(builder.build()).expect("pipeline compiler should build")
 	}
 
+	fn optional_pipeline(leaf_runs: Arc<AtomicUsize>, parent_runs: Arc<AtomicUsize>) -> Compiler {
+		let leaf = move |input: Input<u64>| {
+			let leaf_runs = leaf_runs.clone();
+			async move {
+				leaf_runs.fetch_add(1, Ordering::SeqCst);
+				let key = DocumentKey(input.into_inner());
+				let text = observe::<Editor, _, _, _>(key, |_, state| state.0.clone())?;
+				let source = (text.as_ref() != "missing").then_some(Source(text));
+				Ok::<_, ServiceAccessError>(Output::new(source))
+			}
+		};
+		let parent = move |input: Input<u32>| {
+			let parent_runs = parent_runs.clone();
+			async move {
+				parent_runs.fetch_add(1, Ordering::SeqCst);
+				let source =
+					crate::invoke::<Query<u64, Option<Source>>>(u64::from(input.into_inner())).await?;
+				let value = match source {
+					Some(source) => load(source).await?.0.to_string(),
+					None => String::from("missing"),
+				};
+				Ok::<_, ResolveError>(Output::new(value))
+			}
+		};
+		let mut builder = Compiler::builder();
+		builder.service::<Editor>(None);
+		builder.resolver(leaf);
+		builder.resolver(parent);
+		block_on(builder.build()).expect("optional pipeline compiler should build")
+	}
+
 	#[derive(Debug, thiserror::Error)]
 	enum ConditionalFailure {
 		#[error("leaf is unavailable in the current service state")]
@@ -1117,6 +1148,28 @@ mod tests {
 
 		assert_eq!(first, "before");
 		assert_eq!(second, "after");
+		assert_eq!(leaf_runs.load(Ordering::SeqCst), 2);
+		assert_eq!(parent_runs.load(Ordering::SeqCst), 2);
+	}
+
+	#[test]
+	fn disappeared_entity_dependency_makes_the_parent_candidate_stale() {
+		let leaf_runs = Arc::new(AtomicUsize::new(0));
+		let parent_runs = Arc::new(AtomicUsize::new(0));
+		let compiler = optional_pipeline(leaf_runs.clone(), parent_runs.clone());
+
+		let first = block_on(compiler.invoke::<Query<u32, String>>(1))
+			.expect("initial optional pipeline should resolve");
+		block_on(compiler.mutate(|mutation| {
+			set_text(mutation, "missing")?;
+			Ok::<_, ServiceUpdateError<Infallible>>(())
+		}))
+		.expect("entity-removing mutation should publish");
+		let second = block_on(compiler.invoke::<Query<u32, String>>(1))
+			.expect("a disappeared dependency should rerun its parent");
+
+		assert_eq!(first, "before");
+		assert_eq!(second, "missing");
 		assert_eq!(leaf_runs.load(Ordering::SeqCst), 2);
 		assert_eq!(parent_runs.load(Ordering::SeqCst), 2);
 	}

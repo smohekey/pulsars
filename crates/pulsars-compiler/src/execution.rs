@@ -612,29 +612,9 @@ impl ExecutionState {
 			dependencies,
 			resolution,
 		};
-		let mut contents = content_store
-			.contents
-			.write()
-			.map_err(|_| ResolveError::engine(EngineError::ContentStorePoisoned))?;
-		contents.remove_expired(content_store.reclamation.drain());
-		let mut entities = self
-			.current
-			.entities
-			.write()
-			.map_err(|_| ResolveError::engine(EngineError::EntityStorePoisoned))?;
-		let memo_write = self.current.memos.write(invocation);
 
 		let mut staged_types = HashMap::new();
 		for artifact in &artifacts {
-			if let Some((existing_type, existing_name)) = contents.schema_types.get(&artifact.schema)
-				&& *existing_type != artifact.type_id
-			{
-				return Err(schema_type_conflict(
-					artifact.schema,
-					existing_name,
-					artifact.type_name,
-				));
-			}
 			if let Some((existing_type, existing_name)) =
 				staged_types.insert(artifact.schema, (artifact.type_id, artifact.type_name))
 				&& existing_type != artifact.type_id
@@ -645,93 +625,148 @@ impl ExecutionState {
 					artifact.type_name,
 				));
 			}
+		}
 
-			let content_key = ContentKey {
-				schema: artifact.schema,
-				content: artifact.content,
-			};
-			if let Some(existing) = contents.contents.get(&content_key).and_then(Weak::upgrade)
-				&& existing.type_id != artifact.type_id
-			{
-				return Err(schema_type_conflict(
-					artifact.schema,
-					existing.type_name,
-					artifact.type_name,
-				));
-			}
+		let mut entities = self
+			.current
+			.entities
+			.write()
+			.map_err(|_| ResolveError::engine(EngineError::EntityStorePoisoned))?;
+		for artifact in &artifacts {
 			let entity_key = EntityKey {
 				schema: artifact.schema,
 				entity: artifact.entity,
 			};
-			if let Some(existing) = contents.producers.get(&entity_key)
-				&& *existing != artifact.producer
-			{
-				return Err(ResolveError::engine(EngineError::EntityProducerConflict {
-					schema: artifact.schema,
-					entity: artifact.entity,
-					existing: *existing,
-					incoming: artifact.producer,
-				}));
-			}
-			if let Some(existing) = entities.get(&entity_key)
-				&& existing.content != artifact.content
-			{
-				return Err(ResolveError::engine(EngineError::EntityBindingConflict {
-					schema: artifact.schema,
-					entity: artifact.entity,
-					existing: existing.content,
-					incoming: artifact.content,
-				}));
+			if let Some(existing) = entities.get(&entity_key) {
+				if existing.producer != artifact.producer {
+					return Err(ResolveError::engine(EngineError::EntityProducerConflict {
+						schema: artifact.schema,
+						entity: artifact.entity,
+						existing: existing.producer,
+						incoming: artifact.producer,
+					}));
+				}
+				if existing.content != artifact.content {
+					return Err(ResolveError::engine(EngineError::EntityBindingConflict {
+						schema: artifact.schema,
+						entity: artifact.entity,
+						existing: existing.content,
+						incoming: artifact.content,
+					}));
+				}
 			}
 		}
-		let existing = validate_memo(memo_write.existing(), invocation, &memo)?;
 
-		for artifact in artifacts {
-			let content_key = ContentKey {
-				schema: artifact.schema,
-				content: artifact.content,
-			};
-			contents
-				.schema_types
-				.entry(artifact.schema)
-				.or_insert((artifact.type_id, artifact.type_name));
-			let stored = match contents.contents.get(&content_key).and_then(Weak::upgrade) {
-				Some(stored) => {
-					contents.activity.interner_reuses = contents.activity.interner_reuses.saturating_add(1);
-					stored
+		// Reject a deterministic duplicate-completion conflict before admitting
+		// any content. The in-flight leader gate prevents another completion for
+		// this invocation from racing the final locked check below.
+		let existing_memo = self.current.memos.peek_if(invocation, |_| true);
+		validate_memo(existing_memo.as_ref(), invocation, &memo)?;
+
+		let bindings = {
+			let mut contents = content_store
+				.contents
+				.write()
+				.map_err(|_| ResolveError::engine(EngineError::ContentStorePoisoned))?;
+			contents.remove_expired(content_store.reclamation.drain());
+
+			for artifact in &artifacts {
+				if let Some((existing_type, existing_name)) = contents.schema_types.get(&artifact.schema)
+					&& *existing_type != artifact.type_id
+				{
+					return Err(schema_type_conflict(
+						artifact.schema,
+						existing_name,
+						artifact.type_name,
+					));
 				}
-				None => {
-					contents.activity.allocations = contents.activity.allocations.saturating_add(1);
-					let stored = Arc::new(StoredContent {
-						key: content_key,
-						reclamation: Arc::downgrade(&content_store.reclamation),
-						value: artifact.value,
-						type_id: artifact.type_id,
-						type_name: artifact.type_name,
-					});
-					content_store.reclamation.admit();
-					contents
-						.contents
-						.insert(content_key, Arc::downgrade(&stored));
-					stored
-				}
-			};
-			let entity_key = EntityKey {
-				schema: artifact.schema,
-				entity: artifact.entity,
-			};
-			contents
-				.producers
-				.entry(entity_key)
-				.or_insert(artifact.producer);
-			entities.insert(
-				entity_key,
-				EntityBinding {
-					producer: artifact.producer,
+				let content_key = ContentKey {
+					schema: artifact.schema,
 					content: artifact.content,
-					stored,
-				},
-			);
+				};
+				if let Some(existing) = contents.contents.get(&content_key).and_then(Weak::upgrade)
+					&& existing.type_id != artifact.type_id
+				{
+					return Err(schema_type_conflict(
+						artifact.schema,
+						existing.type_name,
+						artifact.type_name,
+					));
+				}
+				let entity_key = EntityKey {
+					schema: artifact.schema,
+					entity: artifact.entity,
+				};
+				if let Some(existing) = contents.producers.get(&entity_key)
+					&& *existing != artifact.producer
+				{
+					return Err(ResolveError::engine(EngineError::EntityProducerConflict {
+						schema: artifact.schema,
+						entity: artifact.entity,
+						existing: *existing,
+						incoming: artifact.producer,
+					}));
+				}
+			}
+
+			let mut bindings = Vec::with_capacity(artifacts.len());
+			for artifact in artifacts {
+				let content_key = ContentKey {
+					schema: artifact.schema,
+					content: artifact.content,
+				};
+				contents
+					.schema_types
+					.entry(artifact.schema)
+					.or_insert((artifact.type_id, artifact.type_name));
+				let stored = match contents.contents.get(&content_key).and_then(Weak::upgrade) {
+					Some(stored) => {
+						contents.activity.interner_reuses = contents.activity.interner_reuses.saturating_add(1);
+						stored
+					}
+					None => {
+						contents.activity.allocations = contents.activity.allocations.saturating_add(1);
+						let stored = Arc::new(StoredContent {
+							key: content_key,
+							reclamation: Arc::downgrade(&content_store.reclamation),
+							value: artifact.value,
+							type_id: artifact.type_id,
+							type_name: artifact.type_name,
+						});
+						content_store.reclamation.admit();
+						contents
+							.contents
+							.insert(content_key, Arc::downgrade(&stored));
+						stored
+					}
+				};
+				let entity_key = EntityKey {
+					schema: artifact.schema,
+					entity: artifact.entity,
+				};
+				contents
+					.producers
+					.entry(entity_key)
+					.or_insert(artifact.producer);
+				bindings.push((
+					entity_key,
+					EntityBinding {
+						producer: artifact.producer,
+						content: artifact.content,
+						stored,
+					},
+				));
+			}
+			bindings
+		};
+
+		// Content interning is complete before taking the compiler-global memo
+		// cache lock, so content validation and allocation never serialize LRU
+		// maintenance for unrelated resolutions.
+		let memo_write = self.current.memos.write(invocation);
+		let existing = validate_memo(memo_write.existing(), invocation, &memo)?;
+		for (entity, binding) in bindings {
+			entities.insert(entity, binding);
 		}
 		if let Some(existing) = existing {
 			memo_write.touch();
@@ -780,19 +815,28 @@ impl ExecutionState {
 		schema: SchemaId,
 		entity: EntityId,
 	) -> Result<EntityObservation, ResolveError> {
+		self
+			.observation_if_present(schema, entity)?
+			.ok_or_else(|| ResolveError::engine(EngineError::UnknownEntity { schema, entity }))
+	}
+
+	fn observation_if_present(
+		&self,
+		schema: SchemaId,
+		entity: EntityId,
+	) -> Result<Option<EntityObservation>, ResolveError> {
 		let binding = self
 			.current
 			.entities
 			.read()
 			.map_err(|_| ResolveError::engine(EngineError::EntityStorePoisoned))?
 			.get(&EntityKey { schema, entity })
-			.cloned()
-			.ok_or_else(|| ResolveError::engine(EngineError::UnknownEntity { schema, entity }))?;
-		Ok(EntityObservation {
+			.cloned();
+		Ok(binding.map(|binding| EntityObservation {
 			schema,
 			entity,
 			content: binding.content,
-		})
+		}))
 	}
 
 	pub(crate) fn memo(
@@ -1404,9 +1448,12 @@ fn dependencies_are_current(
 						Err(error) if error.is::<EngineError>() => return Err(error),
 						Err(_) => return Ok(false),
 					}
-					let current = revision
+					let Some(current) = revision
 						.execution
-						.observation(expected.schema, expected.entity)?;
+						.observation_if_present(expected.schema, expected.entity)?
+					else {
+						return Ok(false);
+					};
 					if current != expected {
 						return Ok(false);
 					}
