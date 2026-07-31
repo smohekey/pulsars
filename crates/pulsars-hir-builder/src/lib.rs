@@ -2450,9 +2450,9 @@ pub enum HirGenerateError {
 		/// Parser error from the generated token stream.
 		message: String,
 	},
-	/// Generated recursive values require one category root per family.
+	/// Generated recursive values require at least one category root per family.
 	#[error(
-		"recursive family {targets:?} requires exactly one category root, found {category_roots:?}"
+		"recursive family {targets:?} requires at least one category root, found {category_roots:?}"
 	)]
 	UnsupportedRecursiveFamily {
 		/// Targets participating in the recursive family.

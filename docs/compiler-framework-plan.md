@@ -752,7 +752,7 @@ The generated representation must have these properties:
 - fields use their generated Rust types and declared cardinalities directly;
 - fixed products and category members remain inline;
 - repeated fields use `Arc<[T]>`;
-- each recursive type family has one `Arc`-backed root handle;
+- every category in a recursive type family owns an `Arc`-backed root handle;
 - recursive fields use that root handle without adding per-edge indirection;
 - incremental cache ownership such as `Arc<Lowered<T>>` remains outside the generated value type;
 - there is no universal node sum, field-labelled edge array, value arena, runtime cast, or field
@@ -2542,7 +2542,7 @@ occurrence sidecar.
 - canonical schema-scoped target and field enums;
 - a whole-plan schema fingerprint;
 - typed product structs and category enums;
-- one `Arc`-backed root for each supported recursive family;
+- an `Arc`-backed boundary for every category in a recursive family;
 - private singular, optional, and repeated fields with borrowed accessors;
 - contextual type-state product builders;
 - explicit category member constructors;
@@ -2559,7 +2559,8 @@ Evidence:
 - runtime tests cover construction, borrowed access, recursive projection, collection defaults,
   and content identity;
 - compile tests reject missing required fields and duplicate field assignment;
-- generator tests cover recursive-root selection and unsupported recursive families; and
+- generator tests cover single- and multiple-category recursive roots and reject product-only
+  recursive families; and
 - generation and the schema fingerprint are stable when reachable helpers are called before the
   root.
 

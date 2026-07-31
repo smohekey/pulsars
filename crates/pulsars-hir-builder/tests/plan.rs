@@ -1109,7 +1109,47 @@ fn generation_is_independent_of_prior_helper_calls() {
 }
 
 #[test]
-fn rejects_a_recursive_family_without_one_category_root() {
+fn generates_multiple_category_roots_in_one_recursive_family() {
+	fn error_program() -> Lowering {
+		lowering("recursive-error", |_program: Input<ast::Program>| unit())
+	}
+
+	fn first_category() -> Lowering {
+		lowering("first-category", |_program: Input<ast::Program>| {
+			category((first_product(),)).recover_with(error_program())
+		})
+	}
+
+	fn first_product() -> Lowering {
+		lowering("first-product", |program: Input<ast::Program>| {
+			named("second", program.recursive().lower_with(second_category())).propagate_failure()
+		})
+	}
+
+	fn second_category() -> Lowering {
+		lowering("second-category", |_program: Input<ast::Program>| {
+			category((second_product(),)).recover_with(error_program())
+		})
+	}
+
+	fn second_product() -> Lowering {
+		lowering("second-product", |program: Input<ast::Program>| {
+			named("first", program.recursive().lower_with(first_category())).propagate_failure()
+		})
+	}
+
+	let hir = LoweringPlan::build((), |hir| hir.name("fixture").root(first_category())).unwrap();
+	let source = hir.generate().unwrap();
+
+	syn::parse_file(&source).expect("multiple recursive category roots should generate valid Rust");
+	assert!(source.contains("pub struct FirstCategory(::std::sync::Arc<FirstCategoryVariant>);"));
+	assert!(source.contains("pub struct SecondCategory(::std::sync::Arc<SecondCategoryVariant>);"));
+	assert!(source.contains("second: SecondCategory"));
+	assert!(source.contains("first: FirstCategory"));
+}
+
+#[test]
+fn rejects_a_recursive_family_without_a_category_root() {
 	fn recursive_product() -> Lowering {
 		lowering("recursive-product", |program: Input<ast::Program>| {
 			named(

@@ -2216,7 +2216,7 @@ fn recursive_category_roots(hir: &Hir) -> Result<HashSet<TargetId>, HirGenerateE
 			})
 			.copied()
 			.collect::<Vec<_>>();
-		if categories.len() != 1 {
+		if categories.is_empty() {
 			return Err(HirGenerateError::UnsupportedRecursiveFamily {
 				targets: component
 					.iter()
@@ -2228,7 +2228,7 @@ fn recursive_category_roots(hir: &Hir) -> Result<HashSet<TargetId>, HirGenerateE
 					.collect(),
 			});
 		}
-		roots.insert(categories[0]);
+		roots.extend(categories);
 	}
 
 	Ok(roots)
