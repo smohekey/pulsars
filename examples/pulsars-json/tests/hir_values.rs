@@ -5,8 +5,9 @@ mod hir {
 }
 
 use hir::{
-	Document, ErrorDocument, HirField, HirTarget, Key, Member, Object, ReservedArray,
-	UnknownDocument, UnknownValue, Value, ValueVariant, HIR_NAME, HIR_SCHEMA,
+	CapturedValues, Document, ErrorDocument, HirField, HirTarget, Key, Member, Object,
+	RecoveredValue, ReservedArray, UnknownDocument, UnknownValue, Value, ValueVariant, HIR_NAME,
+	HIR_SCHEMA,
 };
 use pulsars_hir::{DiagnosticKind, HirStep, Origin, SyntheticReason};
 use pulsars_json::{
@@ -50,9 +51,9 @@ fn generated_values_have_the_intended_public_api() {
 	assert_eq!(HIR_NAME, "json-fixture");
 	assert_ne!(HIR_SCHEMA.as_bytes(), &[0; 32]);
 	assert_eq!(HirTarget::Object.name(), "object");
-	assert_eq!(HirTarget::Object.id(), pulsars_hir::HirTargetId::new(4));
+	assert_eq!(HirTarget::Object.id(), pulsars_hir::HirTargetId::new(5));
 	assert_eq!(HirField::MemberValue.name(), "value");
-	assert_eq!(HirField::MemberValue.id(), pulsars_hir::HirFieldId::new(1));
+	assert_eq!(HirField::MemberValue.id(), pulsars_hir::HirFieldId::new(2));
 	assert_eq!(HirField::MemberValue.owner(), HirTarget::Member);
 	let error_document = ErrorDocument::new();
 	assert_eq!(
@@ -84,6 +85,14 @@ fn generated_values_have_the_intended_public_api() {
 		ValueVariant::UnknownValue(value)
 			if value.content_id() == UnknownValue::new().content_id()
 	));
+	let captured = CapturedValues::build(|captured| captured.values([unknown.clone()]));
+	assert_eq!(captured.values(), [unknown]);
+	assert_eq!(captured.content_id(), captured.content_id());
+	let recovered_api = |value: &RecoveredValue| {
+		let _syntax = value.syntax();
+		let _content = value.content_id();
+	};
+	let _ = recovered_api;
 
 	let member = &object.members()[0];
 	assert_eq!(key_text(member.key()), r#""answer""#);
@@ -93,6 +102,9 @@ fn generated_values_have_the_intended_public_api() {
 		ValueVariant::UnknownValue(value) => {
 			assert_eq!(value, &UnknownValue::new());
 			panic!("explicitly constructed object became an unknown value");
+		}
+		ValueVariant::RecoveredValue(_) => {
+			panic!("explicitly constructed object became a recovered syntax value");
 		}
 	}
 }
@@ -241,6 +253,28 @@ fn ordered_recognition_lowers_typed_captures_with_their_source_anchor() {
 		lowered
 			.origins()
 			.origin(&[HirStep::new(HirField::ReservedArrayObject.id(), 0)]),
+		&Origin::direct(SyntaxAnchor::root().child(SyntaxRole::ArrayElements.id(), 1))
+	);
+}
+
+#[test]
+fn same_type_repeated_capture_lowers_the_typed_suffix() {
+	let root = ast::parse(r#"[true, {"answer": 42}]"#);
+	let (lowered, diagnostics) = hir::lower(&root);
+
+	assert!(diagnostics.is_empty());
+	let Document::CapturedValues(captured) = lowered.value() else {
+		panic!("same-type repeated capture did not win ordered recognition");
+	};
+	assert_eq!(captured.values().len(), 1);
+	assert!(matches!(
+		captured.values()[0].variant(),
+		ValueVariant::Object(_)
+	));
+	assert_eq!(
+		lowered
+			.origins()
+			.origin(&[HirStep::new(HirField::CapturedValuesValues.id(), 0)]),
 		&Origin::direct(SyntaxAnchor::root().child(SyntaxRole::ArrayElements.id(), 1))
 	);
 }

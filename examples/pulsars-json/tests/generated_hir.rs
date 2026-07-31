@@ -1,15 +1,25 @@
 use std::{fs, path::Path};
 
 use pulsars_hir_builder::{
-	capture, category, exact, lowering, named, syntax, unit, Input, Lowering, LoweringPlan,
+	capture, capture_many, category, exact, lowering, named, syntax, unit, Input, Lowering,
+	LoweringPlan,
 };
 use pulsars_json::ast::{self, ArrayRoles, MemberRoles, ObjectRoles};
 
 fn document() -> Lowering {
 	lowering("document", |_value: Input<ast::Value>| {
-		category((reserved_array(), object()))
+		category((reserved_array(), captured_values(), object()))
 			.otherwise(unknown_document())
 			.recover_with(error_document())
+	})
+}
+
+fn captured_values() -> Lowering {
+	lowering("captured-values", |array: Input<ast::Array>| {
+		array.elements().match_sequence(
+			(exact("true").commit(), capture_many::<ast::Value>()),
+			|(values,)| named("values", values.lower_with(value())).propagate_failure(),
+		)
 	})
 }
 
@@ -54,8 +64,12 @@ fn value() -> Lowering {
 	lowering("value", |_value: Input<ast::Value>| {
 		category((object(),))
 			.otherwise(unknown_value())
-			.recover_with(unknown_value())
+			.recover_with(recovered_value())
 	})
+}
+
+fn recovered_value() -> Lowering {
+	lowering("recovered-value", |value: Input<ast::Value>| syntax(value))
 }
 
 fn unknown_value() -> Lowering {

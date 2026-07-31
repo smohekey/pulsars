@@ -594,6 +594,96 @@ fn resolves_token_recognition_without_construction_captures() {
 }
 
 #[test]
+fn propagates_the_failure_bound_by_a_fallible_recovery_call() {
+	fn source_leaf() -> Lowering {
+		lowering("source-leaf", |command: Input<ast::Command>| {
+			syntax(command)
+		})
+	}
+
+	fn source_recovery() -> Lowering {
+		lowering("source-recovery", |command: Input<ast::Command>| {
+			syntax(command)
+		})
+	}
+
+	fn recovered() -> Lowering {
+		lowering("recovered", |_command: Input<ast::Command>| {
+			category((source_leaf(),)).recover_with(source_recovery())
+		})
+	}
+
+	fn total_recovery() -> Lowering {
+		lowering("total-recovery", |_command: Input<ast::Command>| unit())
+	}
+
+	fn root() -> Lowering {
+		lowering("recovery-root", |_command: Input<ast::Command>| {
+			category((recovered(),)).recover_with(total_recovery())
+		})
+	}
+
+	let hir = LoweringPlan::build((), |hir| hir.name("fixture").root(root())).unwrap();
+	let source = hir.generate().unwrap();
+
+	syn::parse_file(&source).expect("fallible recovery should generate valid Rust syntax");
+	assert!(!source.contains("recovery_failure"), "{source}");
+	assert!(
+		source.matches("Err(failure)").count() >= 2,
+		"the recovery match should bind and propagate the same failure: {source}"
+	);
+}
+
+#[test]
+fn same_type_capture_many_has_no_impossible_cast_failure() {
+	fn command_leaf() -> Lowering {
+		lowering("command-leaf", |_command: Input<ast::Command>| unit())
+	}
+
+	fn recognized_commands() -> Lowering {
+		lowering("recognized-commands", |program: Input<ast::Program>| {
+			program.commands().match_sequence(
+				(exact("import").commit(), capture_many::<ast::Command>()),
+				|(commands,)| named("commands", commands.lower_with(command_leaf())),
+			)
+		})
+	}
+
+	fn error_program() -> Lowering {
+		lowering("capture-error-program", |_program: Input<ast::Program>| {
+			unit()
+		})
+	}
+
+	fn root() -> Lowering {
+		lowering("capture-root", |_program: Input<ast::Program>| {
+			category((recognized_commands(),)).otherwise(error_program())
+		})
+	}
+
+	let hir = LoweringPlan::build((), |hir| hir.name("fixture").root(root())).unwrap();
+	let recognized = hir.target("recognized-commands").unwrap().0;
+	assert_eq!(
+		hir.outcomes(recognized),
+		pulsars_hir_builder::OutcomeSummary {
+			may_no_match: true,
+			may_fail: false,
+		}
+	);
+
+	let source = hir.generate().unwrap();
+	syn::parse_file(&source).expect("same-type repeated capture should generate valid Rust syntax");
+	assert!(
+		source.contains("__pulsars_sequence[__pulsars_source_index].clone()"),
+		"{source}"
+	);
+	assert!(
+		!source.contains("<syntax::Command as ::pulsars_syntax::AstNode>::cast"),
+		"same-type captures should not recast typed syntax values: {source}"
+	);
+}
+
+#[test]
 fn resolves_singular_token_recognition_without_sequence_projection() {
 	fn recognized_operator() -> Lowering {
 		lowering("recognized-operator", |program: Input<ast::Program>| {

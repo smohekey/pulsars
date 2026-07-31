@@ -940,33 +940,32 @@ fn generate_recognition(
 	for (index, element) in recognition.elements.iter().enumerate() {
 		let pattern_index =
 			u32::try_from(index).expect("resolved recognition pattern index fits in u32");
-		let missing = recognition_mismatch(
-			shape,
-			committed,
-			owner_variant,
-			&role_id,
-			pattern_index,
-			quote! { __pulsars_source_index },
-			quote! { anchor.clone() },
-		);
-		let present = recognition_mismatch(
-			shape,
-			committed,
-			owner_variant,
-			&role_id,
-			pattern_index,
-			quote! { __pulsars_source_index },
-			quote! {
-				anchor.child(
-					#role_id,
-					u32::try_from(__pulsars_source_index)
-						.expect("syntax role index exceeds u32"),
-				)
-			},
-		);
-
 		let statement = match element {
 			PatternElement::Exact { spelling, .. } => {
+				let missing = recognition_mismatch(
+					shape,
+					committed,
+					owner_variant,
+					&role_id,
+					pattern_index,
+					quote! { __pulsars_source_index },
+					quote! { anchor.clone() },
+				);
+				let present = recognition_mismatch(
+					shape,
+					committed,
+					owner_variant,
+					&role_id,
+					pattern_index,
+					quote! { __pulsars_source_index },
+					quote! {
+						anchor.child(
+							#role_id,
+							u32::try_from(__pulsars_source_index)
+								.expect("syntax role index exceeds u32"),
+						)
+					},
+				);
 				let matches = match &recognition.item {
 					SequenceItem::Node { .. } => quote! {
 						syntax::__pulsars_matches_exact(
@@ -990,6 +989,7 @@ fn generate_recognition(
 			}
 			PatternElement::NodeCapture {
 				capture,
+				source_type,
 				source_rust_name,
 				cardinality,
 				..
@@ -1002,37 +1002,74 @@ fn generate_recognition(
 					format!("recognition capture {capture} for `{}`", target.name),
 				)?;
 				let local = format_ident!("__pulsars_capture_{capture}");
-				let cast = quote! {
-					<syntax::#captured as ::pulsars_syntax::AstNode>::cast(
-						<syntax::#source as ::pulsars_syntax::AstNode>::editor(
-							&__pulsars_sequence[__pulsars_source_index],
-						),
-						<syntax::#source as ::pulsars_syntax::AstNode>::handle(
-							&__pulsars_sequence[__pulsars_source_index],
-						),
-					)
-				};
-				match cardinality {
-					Cardinality::One => quote! {
-						if __pulsars_source_index >= __pulsars_sequence.len() {
-							return #missing;
-						}
-						let ::std::option::Option::Some(__pulsars_captured) = #cast else {
+				let same_type = matches!(
+					&recognition.item,
+					SequenceItem::Node { source_type: item, .. } if item == source_type
+				);
+				let capture = if same_type {
+					quote! {
+						let __pulsars_captured =
+							__pulsars_sequence[__pulsars_source_index].clone();
+					}
+				} else {
+					let present = recognition_mismatch(
+						shape,
+						committed,
+						owner_variant,
+						&role_id,
+						pattern_index,
+						quote! { __pulsars_source_index },
+						quote! {
+							anchor.child(
+								#role_id,
+								u32::try_from(__pulsars_source_index)
+									.expect("syntax role index exceeds u32"),
+							)
+						},
+					);
+					quote! {
+						let ::std::option::Option::Some(__pulsars_captured) =
+							<syntax::#captured as ::pulsars_syntax::AstNode>::cast(
+								<syntax::#source as ::pulsars_syntax::AstNode>::editor(
+									&__pulsars_sequence[__pulsars_source_index],
+								),
+								<syntax::#source as ::pulsars_syntax::AstNode>::handle(
+									&__pulsars_sequence[__pulsars_source_index],
+								),
+							)
+						else {
 							return #present;
 						};
-						let #local = (
-							u32::try_from(__pulsars_source_index)
-								.expect("syntax role index exceeds u32"),
-							__pulsars_captured,
+					}
+				};
+				match cardinality {
+					Cardinality::One => {
+						let missing = recognition_mismatch(
+							shape,
+							committed,
+							owner_variant,
+							&role_id,
+							pattern_index,
+							quote! { __pulsars_source_index },
+							quote! { anchor.clone() },
 						);
-						__pulsars_source_index += 1;
-					},
+						quote! {
+							if __pulsars_source_index >= __pulsars_sequence.len() {
+								return #missing;
+							}
+							#capture
+							let #local = (
+								u32::try_from(__pulsars_source_index)
+									.expect("syntax role index exceeds u32"),
+								__pulsars_captured,
+							);
+							__pulsars_source_index += 1;
+						}
+					}
 					Cardinality::Many => quote! {
 						let mut #local = ::std::vec::Vec::new();
 						while __pulsars_source_index < __pulsars_sequence.len() {
-							let ::std::option::Option::Some(__pulsars_captured) = #cast else {
-								return #present;
-							};
+							#capture
 							#local.push((
 								u32::try_from(__pulsars_source_index)
 									.expect("syntax role index exceeds u32"),
@@ -2055,7 +2092,7 @@ fn category_failure(
 				TokenStream::new()
 			};
 			let recovery_failure = if recovery_outcomes.may_fail {
-				shape.failed(quote! { recovery_failure })
+				shape.failed(quote! { failure })
 			} else {
 				TokenStream::new()
 			};
