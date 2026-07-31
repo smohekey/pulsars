@@ -1,6 +1,7 @@
 use pulsars_syntax_builder::{
-	alt, category, named, named_regex, named_token, node, repeat, rule, seq, terminal, Grammar,
-	LanguageError, ParseTable, Rule, Terminal,
+	alt, category, named, named_regex, named_token, no_break_before, node, repeat, rule, seq,
+	terminal, CategoryMemberError, CategoryMemberShape, Grammar, LanguageError, ParseTable, Rule,
+	Terminal,
 };
 
 /// Build the classic calculator grammar:
@@ -164,6 +165,105 @@ fn mutator_colliding_with_another_accessor_is_rejected() {
 		Err(other) => panic!("expected RoleNameCollision, got {other:?}"),
 		Ok(_) => panic!("expected RoleNameCollision, got Ok"),
 	}
+}
+
+#[test]
+fn unsupported_category_members_are_rejected_during_build() {
+	fn word() -> Terminal {
+		terminal("word", || named_regex("word", "[a-z]+"))
+	}
+	fn item() -> Rule {
+		rule("item", |_me| (&word()).into())
+	}
+	fn value() -> Rule {
+		rule("value", |_me| category((&word(), seq((&word(), &item())))))
+	}
+
+	let result = Grammar::build((), |language| {
+		language.name("invalid-category").root(value())
+	});
+
+	match result {
+		Err(LanguageError::InvalidCategoryMembers(errors)) => assert_eq!(
+			errors,
+			vec![
+				CategoryMemberError {
+					category: "value".to_owned(),
+					member_index: 0,
+					shape: CategoryMemberShape::Terminal,
+				},
+				CategoryMemberError {
+					category: "value".to_owned(),
+					member_index: 1,
+					shape: CategoryMemberShape::Sequence,
+				},
+			]
+		),
+		Err(other) => panic!("expected InvalidCategoryMembers, got {other:?}"),
+		Ok(_) => panic!("expected InvalidCategoryMembers, got Ok"),
+	}
+}
+
+#[test]
+fn a_category_cannot_be_nested_inside_another_expression() {
+	fn word() -> Terminal {
+		terminal("word", || named_regex("word", "[a-z]+"))
+	}
+	fn item() -> Rule {
+		rule("item", |_me| (&word()).into())
+	}
+	fn root() -> Rule {
+		rule("root", |_me| seq((&word(), category((&item(),)))))
+	}
+
+	let result = Grammar::build((), |language| language.name("nested-category").root(root()));
+
+	match result {
+		Err(LanguageError::NestedCategory(rule)) => assert_eq!(rule, "root"),
+		Err(other) => panic!("expected NestedCategory, got {other:?}"),
+		Ok(_) => panic!("expected NestedCategory, got Ok"),
+	}
+}
+
+#[test]
+fn guarded_and_nested_rule_categories_remain_valid() {
+	fn word() -> Terminal {
+		terminal("word", || named_regex("word", "[a-z]+"))
+	}
+	fn item() -> Rule {
+		rule("item", |_me| (&word()).into())
+	}
+	fn guarded() -> Rule {
+		rule("guarded", |_me| {
+			category((seq((&no_break_before(), &item())),))
+		})
+	}
+	fn value() -> Rule {
+		rule("value", |_me| category((&guarded(),)))
+	}
+
+	let language = Grammar::build((), |language| {
+		language.name("valid-categories").root(value())
+	})
+	.expect("guarded and nested rule categories are valid");
+	let categories = language.categories();
+
+	assert_eq!(
+		categories
+			.iter()
+			.find(|(name, _)| name == "guarded")
+			.expect("guarded category")
+			.1,
+		["item"]
+	);
+	assert_eq!(
+		categories
+			.iter()
+			.find(|(name, _)| name == "value")
+			.expect("outer category")
+			.1,
+		["item"]
+	);
 }
 
 #[test]

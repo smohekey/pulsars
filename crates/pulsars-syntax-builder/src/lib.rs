@@ -13,8 +13,8 @@
 //!   language ships as plain code with nothing hand-written.
 //!
 //! The engine is **language-agnostic**: nothing here is specific to any target language.
-//! Grammar-shape mistakes (an undefined rule, a non-LL(1) conflict under `compile`, a nested
-//! `pratt`) are reported as a [`LanguageError`], not a panic.
+//! Grammar-shape mistakes (an undefined rule, an invalid category, a non-LL(1) conflict under
+//! `compile`, or a nested `pratt` / `category`) are reported as a [`LanguageError`], not a panic.
 //!
 //! See `examples/pulsars-json` (a tutorial LL(1) grammar) and `examples/pulsars-arithmetic`
 //! (Pratt expressions) in the repository for complete `build.rs` grammars.
@@ -38,7 +38,10 @@ pub use self::{
 		OperatorPosition, Pratt, PrattOperator, PrattRole, RoleSlot,
 	},
 	language::Language,
-	language_error::{Conflict, LanguageError, RoleCollision, RoleSelectorOverlap},
+	language_error::{
+		CategoryMemberError, CategoryMemberShape, Conflict, LanguageError, RoleCollision,
+		RoleSelectorOverlap,
+	},
 	non_terminal::Rule,
 	roles::{Cardinality, Role, RoleTarget},
 	terminal::{

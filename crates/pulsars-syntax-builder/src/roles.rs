@@ -10,7 +10,7 @@
 use crate::{
 	codegen::{derive_mutator_base, role_method_names},
 	expression::{PrattRole, RoleSlot},
-	language_error::{RoleCollision, RoleSelectorOverlap},
+	language_error::{CategoryMemberError, CategoryMemberShape, RoleCollision, RoleSelectorOverlap},
 	Expression, Language, LanguageError, Rule,
 };
 
@@ -297,16 +297,7 @@ pub(crate) fn compute_categories(rules: &[Rule]) -> Vec<(String, Vec<String>)> {
 			}
 			Some(Expression::Category(items)) => {
 				for item in items {
-					// A member is a bare non-terminal, or a non-terminal fronted by zero-width
-					// assertion guards (`seq((not_when_followed_by(…), &expression_stmt))` — the
-					// statement-list `let` guard): the assertions emit no node, so the member's
-					// kind is still the inner non-terminal's.
-					let name = match item {
-						Expression::Rule(r) => Some(r.name().to_owned()),
-						Expression::Sequence(parts) => guarded_member_nonterminal(parts),
-						_ => None,
-					};
-					if let Some(name) = name
+					if let Some(name) = category_member_nonterminal(item)
 						&& !members.contains(&name)
 					{
 						members.push(name);
@@ -337,19 +328,96 @@ pub(crate) fn compute_categories(rules: &[Rule]) -> Vec<(String, Vec<String>)> {
 		.collect()
 }
 
+/// Validate the same category-member shapes that [`compute_categories`] later
+/// turns into generated AST variants. Keeping one classifier for both paths
+/// prevents a parseable alternative from disappearing from typed metadata.
+pub(crate) fn validate_categories(rules: &[Rule]) -> Result<(), LanguageError> {
+	let mut invalid = Vec::new();
+
+	for rule in rules {
+		let expression = rule.expression();
+		let Some(expression) = expression.as_ref() else {
+			continue;
+		};
+
+		match expression {
+			Expression::Category(items) => {
+				for (member_index, item) in items.iter().enumerate() {
+					if category_member_nonterminal(item).is_none() {
+						invalid.push(CategoryMemberError {
+							category: rule.name().to_owned(),
+							member_index,
+							shape: category_member_shape(item),
+						});
+					}
+				}
+			}
+			other if contains_category(other) => {
+				return Err(LanguageError::NestedCategory(rule.name().to_owned()));
+			}
+			_ => {}
+		}
+	}
+
+	if invalid.is_empty() {
+		Ok(())
+	} else {
+		Err(LanguageError::InvalidCategoryMembers(invalid))
+	}
+}
+
+fn contains_category(expression: &Expression) -> bool {
+	match expression {
+		Expression::Category(_) => true,
+		Expression::Named(_, _, inner)
+		| Expression::Optional { inner, .. }
+		| Expression::Repeat(inner) => contains_category(inner),
+		Expression::Alternate(items) | Expression::Sequence(items) => {
+			items.iter().any(contains_category)
+		}
+		Expression::Pratt(pratt) => contains_category(&pratt.atom),
+		Expression::Terminal(_) | Expression::Rule(_) | Expression::NameSlot(_) => false,
+	}
+}
+
+fn category_member_shape(expression: &Expression) -> CategoryMemberShape {
+	match expression {
+		Expression::Terminal(_) => CategoryMemberShape::Terminal,
+		Expression::Rule(_) => unreachable!("rules are valid category members"),
+		Expression::Named(_, _, _) => CategoryMemberShape::Named,
+		Expression::Optional { .. } => CategoryMemberShape::Optional,
+		Expression::Alternate(_) => CategoryMemberShape::Alternate,
+		Expression::Sequence(_) => CategoryMemberShape::Sequence,
+		Expression::Repeat(_) => CategoryMemberShape::Repeat,
+		Expression::Pratt(_) => CategoryMemberShape::Pratt,
+		Expression::Category(_) => CategoryMemberShape::Category,
+		Expression::NameSlot(_) => CategoryMemberShape::NameSlot,
+	}
+}
+
+/// A category member is either a bare non-terminal or a non-terminal fronted by
+/// zero-width assertion guards. The assertions emit no node, so the concrete
+/// member kind remains the final non-terminal's kind.
+fn category_member_nonterminal(expression: &Expression) -> Option<String> {
+	match expression {
+		Expression::Rule(rule) => Some(rule.name().to_owned()),
+		Expression::Sequence(parts) => guarded_member_nonterminal(parts),
+		_ => None,
+	}
+}
+
 /// A category member written as a sequence of zero-width assertion guards followed by a single
 /// non-terminal — the only `Sequence` shape a category member may take (the guards emit no node,
 /// so the member's kind is that lone non-terminal). Returns `None` for any other sequence.
 fn guarded_member_nonterminal(parts: &[Expression]) -> Option<String> {
-	let mut member = None;
-	for part in parts {
-		match part {
-			Expression::Terminal(t) if t.is_assertion() => {}
-			Expression::Rule(r) if member.is_none() => member = Some(r.name().to_owned()),
-			_ => return None,
-		}
-	}
-	member
+	let (member, guards) = parts.split_last()?;
+	let Expression::Rule(member) = member else {
+		return None;
+	};
+	guards
+		.iter()
+		.all(|guard| matches!(guard, Expression::Terminal(terminal) if terminal.is_assertion()))
+		.then(|| member.name().to_owned())
 }
 
 /// Append `category`'s concrete (non-category) members to `out`, recursing through any

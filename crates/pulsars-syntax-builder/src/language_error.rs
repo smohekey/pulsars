@@ -48,6 +48,18 @@ pub enum LanguageError {
 	#[error("overlapping AST role selectors: {}", format_role_selector_overlaps(.0))]
 	RoleSelectorOverlap(Vec<RoleSelectorOverlap>),
 
+	/// One or more members of a transparent category cannot contribute a generated
+	/// AST variant. Category members must be non-terminal rules, optionally preceded
+	/// by zero-width assertion guards.
+	#[error("invalid category members: {}", format_category_member_errors(.0))]
+	InvalidCategoryMembers(Vec<CategoryMemberError>),
+
+	/// A `category(...)` expression was nested inside another expression rather than
+	/// standing alone as a rule body. Only a complete rule can own the transparent
+	/// typed sum generated for a category.
+	#[error("`category(...)` must be a rule body, not nested in another expression (rule `{0}`)")]
+	NestedCategory(String),
+
 	/// A `pratt(...)` expression was nested inside another expression (e.g.
 	/// `seq(pratt(...))`, `opt(pratt(...))`) rather than standing alone as a rule body.
 	/// A Pratt rule compiles to a precedence-climbing spec at the rule level and has no
@@ -55,6 +67,56 @@ pub enum LanguageError {
 	/// whose body nests it.
 	#[error("`pratt(...)` must be a rule body, not nested in another expression (rule `{0}`)")]
 	NestedPratt(String),
+}
+
+/// One category member that cannot become a generated AST variant.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CategoryMemberError {
+	/// Grammar rule whose body defines the category.
+	pub category: String,
+	/// Zero-based position in the authored `category(...)` alternatives.
+	pub member_index: usize,
+	/// Unsupported expression at that position.
+	pub shape: CategoryMemberShape,
+}
+
+/// Unsupported top-level expression shape used as a category member.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CategoryMemberShape {
+	/// A directly authored lexer terminal.
+	Terminal,
+	/// A named role expression.
+	Named,
+	/// An optional expression.
+	Optional,
+	/// An ordinary alternation.
+	Alternate,
+	/// A sequence other than assertion guards followed by one rule.
+	Sequence,
+	/// A repeated expression.
+	Repeat,
+	/// A nested Pratt expression.
+	Pratt,
+	/// A nested category expression.
+	Category,
+	/// A contextual name slot.
+	NameSlot,
+}
+
+impl CategoryMemberShape {
+	fn description(self) -> &'static str {
+		match self {
+			Self::Terminal => "a terminal",
+			Self::Named => "a named expression",
+			Self::Optional => "an optional expression",
+			Self::Alternate => "an alternate expression",
+			Self::Sequence => "an unsupported sequence",
+			Self::Repeat => "a repeated expression",
+			Self::Pratt => "a Pratt expression",
+			Self::Category => "a nested category expression",
+			Self::NameSlot => "a name slot",
+		}
+	}
 }
 
 /// Roles in one rule that generate the same AST method name.
@@ -105,6 +167,21 @@ fn format_role_selector_overlaps(overlaps: &[RoleSelectorOverlap]) -> String {
 				overlap.second_role,
 				overlap.second_target,
 				overlap.shared_kinds.join(", ")
+			)
+		})
+		.collect::<Vec<_>>()
+		.join("; ")
+}
+
+fn format_category_member_errors(errors: &[CategoryMemberError]) -> String {
+	errors
+		.iter()
+		.map(|error| {
+			format!(
+				"category `{}` member {} is {}",
+				error.category,
+				error.member_index,
+				error.shape.description()
 			)
 		})
 		.collect::<Vec<_>>()

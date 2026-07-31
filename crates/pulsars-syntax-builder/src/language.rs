@@ -46,6 +46,7 @@ impl Language {
 		if !undefined.is_empty() {
 			return Err(LanguageError::UndefinedRules(undefined));
 		}
+		crate::roles::validate_categories(&rules)?;
 
 		// Append trivia terminals after the production terminals (deduped by
 		// pattern), so they get table columns without being parser inputs.

@@ -7,8 +7,12 @@ Gitana storage adapter. The current branch contains generated HIR data and direc
 structural role-sequence matching, source-backed HIR leaves, the incremental resolver and
 persistence layers, and an end-to-end generated modules example with measured edit and restart
 workloads. The allocation-free `Syntax::non_trivial()` projection provides the agreed
-trivia-skipping view for semantic query equivalence. Named lowering actions and Excess adoption
-remain deferred until a concrete consumer requires them.
+trivia-skipping view for semantic query equivalence. Named lowering actions remain deferred until a
+concrete structural transformation requires them. Excess adoption has begun at the design-review
+boundary and identified two language-agnostic prerequisites — singular-token lowering recognition
+and strict syntax-category member validation. Category validation is implemented; singular-token
+recognition is the next slice in
+[`singular-token-recognition-and-category-validation.md`](singular-token-recognition-and-category-validation.md).
 
 **Scope:** reusable lowering, generated HIR, and incremental compiler infrastructure for
 Pulsars-generated languages.
@@ -2694,6 +2698,18 @@ Review gate:
 - if actions become necessary, verify that dispatch is a direct generated call; and
 - verify total lowering of malformed test inputs.
 
+#### Excess adoption prerequisites
+
+The first concrete Excess migration plan demonstrated one structural recognition shape that the
+implemented Stage 5.1 API cannot yet express: exact-spelling dispatch on a singular generated token
+role such as a Pratt node's `operator: AnyToken`. The same review found that an unsupported terminal
+inside grammar `category(...)` is currently parsed but omitted from the generated typed category.
+
+Both gaps are generic framework concerns. Their design and implementation slices are specified in
+[`singular-token-recognition-and-category-validation.md`](singular-token-recognition-and-category-validation.md).
+They do not authorize named actions, token-to-scalar construction, a runtime pattern interpreter,
+or any Excess-specific target or operator names.
+
 ### Stage 6: incremental resolver core
 
 Review the current query prototype against the required contract, then implement or retain the
@@ -4837,8 +4853,9 @@ The following should not be inferred from the prototype or silently settled duri
 - concurrency and SCC scheduling;
 - durable cache compaction.
 
-The next decision is whether to begin the separately scoped Excess adoption or first deepen generic
-coverage with another full incremental language fixture. The Gitana adapter is retained, while
-its compaction policy remains deferred. Stage 8.1 does not authorize either direction
-automatically, and the absence of a concrete structural transformation still does not justify
-named-action generation.
+Excess adoption has begun at the design-review boundary and identified the two generic prerequisite
+slices linked above. The singular-token authoring shape is agreed as
+`tokens.recognize(exact("spelling"), || ...)`; category validation is implemented and
+workspace-verified, leaving singular-token recognition as the next slice. The Gitana adapter is
+retained while its compaction policy remains deferred, and the absence of a concrete structural
+transformation still does not justify named-action generation.
