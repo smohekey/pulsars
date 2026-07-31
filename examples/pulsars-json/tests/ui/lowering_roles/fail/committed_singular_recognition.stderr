@@ -1,0 +1,26 @@
+error[E0277]: the trait bound `Committed<pulsars_hir_builder::Exact>: pulsars_hir_builder::SingularTokenPattern` is not satisfied
+ --> tests/ui/lowering_roles/fail/committed_singular_recognition.rs:7:15
+  |
+7 |             .recognize(exact("\"member\"").commit(), unit)
+  |              --------- ^^^^^^^^^^^^^^^^^^^^^^^^^^^^ the trait `pulsars_hir_builder::SingularTokenPattern` is not implemented for `Committed<pulsars_hir_builder::Exact>`
+  |              |
+  |              required by a bound introduced by this call
+  |
+help: the trait `pulsars_hir_builder::SingularTokenPattern` is implemented for `pulsars_hir_builder::Exact`
+ --> $WORKSPACE/crates/pulsars-hir-builder/src/lib.rs
+  |
+  | impl SingularTokenPattern for Exact {
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+note: required by a bound in `Tokens::<pulsars_hir_builder::One>::recognize`
+ --> $WORKSPACE/crates/pulsars-hir-builder/src/lib.rs
+  |
+  |     pub fn recognize<Pattern, Body>(
+  |            --------- required by a bound in this associated function
+...
+  |         Pattern: SingularTokenPattern,
+  |                  ^^^^^^^^^^^^^^^^^^^^ required by this bound in `Tokens::<One>::recognize`
+help: consider removing this method call, as the receiver has type `pulsars_hir_builder::Exact` and `pulsars_hir_builder::Exact: pulsars_hir_builder::SingularTokenPattern` trivially holds
+  |
+7 -             .recognize(exact("\"member\"").commit(), unit)
+7 +             .recognize(exact("\"member\""), unit)
+  |

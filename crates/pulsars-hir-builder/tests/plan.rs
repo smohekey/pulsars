@@ -203,6 +203,17 @@ mod roles {
 		0
 	);
 	token_role!(ProgramWords, ast::Program, Many, "words", 9);
+	token_role!(ProgramOperator, ast::Program, One, "operator", 10);
+
+	pub enum ProgramSingularWords {}
+	impl AstRole for ProgramSingularWords {
+		type Owner = ast::Program;
+		type Target = TokenRoleTarget;
+		type Cardinality = One;
+		const NAME: &'static str = "words";
+		const RUST_NAME: &'static str = "ProgramWords";
+		const ID: pulsars_syntax::SyntaxRoleId = pulsars_syntax::SyntaxRoleId::new(9);
+	}
 }
 
 // These traits have the shape emitted by syntax generation. Their generated
@@ -216,7 +227,9 @@ trait ProgramRoles: RoleSource<roles::ProgramCommands> {
 impl<Source> ProgramRoles for Source where Source: RoleSource<roles::ProgramCommands> {}
 
 trait ProgramCardinalityRoles:
-	RoleSource<roles::ProgramOptionalCommand> + RoleSource<roles::ProgramWords>
+	RoleSource<roles::ProgramOptionalCommand>
+	+ RoleSource<roles::ProgramWords>
+	+ RoleSource<roles::ProgramOperator>
 {
 	fn optional_command(&self) -> <Self as RoleSource<roles::ProgramOptionalCommand>>::Output {
 		<Self as RoleSource<roles::ProgramOptionalCommand>>::role(self)
@@ -225,10 +238,27 @@ trait ProgramCardinalityRoles:
 	fn words(&self) -> <Self as RoleSource<roles::ProgramWords>>::Output {
 		<Self as RoleSource<roles::ProgramWords>>::role(self)
 	}
+
+	fn operator(&self) -> <Self as RoleSource<roles::ProgramOperator>>::Output {
+		<Self as RoleSource<roles::ProgramOperator>>::role(self)
+	}
 }
 
 impl<Source> ProgramCardinalityRoles for Source where
-	Source: RoleSource<roles::ProgramOptionalCommand> + RoleSource<roles::ProgramWords>
+	Source: RoleSource<roles::ProgramOptionalCommand>
+		+ RoleSource<roles::ProgramWords>
+		+ RoleSource<roles::ProgramOperator>
+{
+}
+
+trait ProgramSingularWordsRole: RoleSource<roles::ProgramSingularWords> {
+	fn singular_words(&self) -> <Self as RoleSource<roles::ProgramSingularWords>>::Output {
+		<Self as RoleSource<roles::ProgramSingularWords>>::role(self)
+	}
+}
+
+impl<Source> ProgramSingularWordsRole for Source where
+	Source: RoleSource<roles::ProgramSingularWords>
 {
 }
 
@@ -532,6 +562,7 @@ fn resolves_token_recognition_without_construction_captures() {
 	let (_, recognized) = hir.target("recognized-words").unwrap();
 	let recognition = recognized.recognition.as_ref().unwrap();
 	assert_eq!(recognition.role, "words");
+	assert_eq!(recognition.cardinality, Cardinality::Many);
 	assert_eq!(recognition.item, SequenceItem::Token);
 	assert!(matches!(
 		&recognition.elements[..],
@@ -560,6 +591,97 @@ fn resolves_token_recognition_without_construction_captures() {
 	assert!(source.contains("__pulsars_sequence[__pulsars_source_index] == \"name\""));
 	assert!(!source.contains("__pulsars_capture_"));
 	assert!(source.contains("DiagnosticKind::PatternMismatch"));
+}
+
+#[test]
+fn resolves_singular_token_recognition_without_sequence_projection() {
+	fn recognized_operator() -> Lowering {
+		lowering("recognized-operator", |program: Input<ast::Program>| {
+			program.operator().recognize(exact("+"), unit)
+		})
+	}
+
+	fn error_program() -> Lowering {
+		lowering("error-program", |_program: Input<ast::Program>| unit())
+	}
+
+	fn root() -> Lowering {
+		lowering("singular-root", |_program: Input<ast::Program>| {
+			category((recognized_operator(),))
+				.otherwise(error_program())
+				.recover_with(error_program())
+		})
+	}
+
+	let hir = LoweringPlan::build((), |hir| hir.name("fixture").root(root())).unwrap();
+	let (_, recognized) = hir.target("recognized-operator").unwrap();
+	let recognition = recognized.recognition.as_ref().unwrap();
+	assert_eq!(recognition.role, "operator");
+	assert_eq!(recognition.cardinality, Cardinality::One);
+	assert_eq!(recognition.item, SequenceItem::Token);
+	assert!(matches!(
+		&recognition.elements[..],
+		[PatternElement::Exact {
+			spelling,
+			commit: false,
+		}] if spelling == "+"
+	));
+	assert_eq!(
+		hir.outcomes(hir.target("recognized-operator").unwrap().0),
+		pulsars_hir_builder::OutcomeSummary {
+			may_no_match: true,
+			may_fail: false,
+		}
+	);
+
+	let source = hir.generate().unwrap();
+	assert!(source.contains("Option::Some(__pulsars_token)"), "{source}");
+	assert!(source.contains("__pulsars_token != \"+\""), "{source}");
+	assert!(!source.contains("collect::<::std::vec::Vec<_>>()"));
+	assert!(!source.contains("__pulsars_sequence"));
+	assert!(!source.contains("dynamic target"));
+}
+
+#[test]
+fn recognition_source_cardinality_changes_the_schema_fingerprint() {
+	fn repeated_recognition() -> Lowering {
+		lowering("recognized", |program: Input<ast::Program>| {
+			program
+				.words()
+				.match_sequence((exact("word"),), |()| unit())
+		})
+	}
+
+	fn singular_recognition() -> Lowering {
+		lowering("recognized", |program: Input<ast::Program>| {
+			program.singular_words().recognize(exact("word"), unit)
+		})
+	}
+
+	fn error_program() -> Lowering {
+		lowering("error-program", |_program: Input<ast::Program>| unit())
+	}
+
+	fn repeated_root() -> Lowering {
+		lowering("root", |_program: Input<ast::Program>| {
+			category((repeated_recognition(),))
+				.otherwise(error_program())
+				.recover_with(error_program())
+		})
+	}
+
+	fn singular_root() -> Lowering {
+		lowering("root", |_program: Input<ast::Program>| {
+			category((singular_recognition(),))
+				.otherwise(error_program())
+				.recover_with(error_program())
+		})
+	}
+
+	let repeated = LoweringPlan::build((), |hir| hir.name("fixture").root(repeated_root())).unwrap();
+	let singular = LoweringPlan::build((), |hir| hir.name("fixture").root(singular_root())).unwrap();
+
+	assert_ne!(repeated.schema_fingerprint(), singular.schema_fingerprint());
 }
 
 #[test]

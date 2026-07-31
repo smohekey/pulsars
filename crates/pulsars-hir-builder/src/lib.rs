@@ -294,6 +294,7 @@ impl<T: AstNode> Nodes<T, Many> {
 				scope,
 				role: self.role,
 				role_rust_name: self.role_rust_name,
+				cardinality: Cardinality::Many,
 				item: SequenceItemExpression::Node {
 					source_type: T::AST_TYPE,
 					source_rust_name: T::RUST_NAME,
@@ -330,10 +331,40 @@ impl Tokens<Many> {
 				scope,
 				role: self.role,
 				role_rust_name: self.role_rust_name,
+				cardinality: Cardinality::Many,
 				item: SequenceItemExpression::Token,
 				elements,
 			},
 			body: build(captures),
+		}
+	}
+}
+
+impl Tokens<One> {
+	/// Selects this target when the singular token role matches `pattern`.
+	///
+	/// Singular recognition is an exact predicate rather than a sequence: the
+	/// callback receives no captures, and a mismatch leaves the target
+	/// unselected.
+	pub fn recognize<Pattern, Body>(
+		self,
+		pattern: Pattern,
+		build: impl FnOnce() -> Body,
+	) -> Recognized<Body>
+	where
+		Pattern: SingularTokenPattern,
+	{
+		let scope = Rc::new(());
+		Recognized {
+			recognition: RecognitionExpression {
+				scope,
+				role: self.role,
+				role_rust_name: self.role_rust_name,
+				cardinality: Cardinality::One,
+				item: SequenceItemExpression::Token,
+				elements: vec![pattern.into_singular_token_pattern()],
+			},
+			body: build(),
 		}
 	}
 }
@@ -363,6 +394,32 @@ pub const fn capture_many<T: AstNode>() -> CaptureMany<T> {
 #[must_use]
 pub struct Exact {
 	spelling: String,
+}
+
+mod singular_token_pattern_sealed {
+	pub trait Pattern {}
+}
+
+/// Exact predicate accepted by singular token recognition.
+///
+/// This protocol is sealed; [`exact`] is currently the only supported
+/// singular-token predicate.
+#[doc(hidden)]
+#[allow(private_bounds)]
+pub trait SingularTokenPattern: singular_token_pattern_sealed::Pattern {
+	/// Converts the predicate into its symbolic plan representation.
+	fn into_singular_token_pattern(self) -> PatternElementExpression;
+}
+
+impl singular_token_pattern_sealed::Pattern for Exact {}
+
+impl SingularTokenPattern for Exact {
+	fn into_singular_token_pattern(self) -> PatternElementExpression {
+		PatternElementExpression::Exact {
+			spelling: self.spelling,
+			commit: false,
+		}
+	}
 }
 
 impl Exact {
@@ -809,6 +866,7 @@ struct RecognitionExpression {
 	scope: Rc<()>,
 	role: String,
 	role_rust_name: &'static str,
+	cardinality: Cardinality,
 	item: SequenceItemExpression,
 	elements: Vec<PatternElementExpression>,
 }
@@ -1445,6 +1503,7 @@ fn resolve_recognition(
 	Ok(Recognition {
 		role: expression.role.clone(),
 		role_rust_name: expression.role_rust_name.to_owned(),
+		cardinality: expression.cardinality,
 		item,
 		elements,
 	})
@@ -1865,11 +1924,15 @@ impl fmt::Display for Hir {
 				match &recognition.item {
 					SequenceItem::Node { source_type, .. } => writeln!(
 						formatter,
-						"  recognize {}: {}::{} nodes",
-						recognition.role, source_type.language, source_type.name
+						"  recognize {}: {} {}::{} nodes",
+						recognition.role, recognition.cardinality, source_type.language, source_type.name
 					)?,
 					SequenceItem::Token => {
-						writeln!(formatter, "  recognize {}: tokens", recognition.role)?;
+						writeln!(
+							formatter,
+							"  recognize {}: {} tokens",
+							recognition.role, recognition.cardinality
+						)?;
 					}
 				}
 				for (index, element) in recognition.elements.iter().enumerate() {
@@ -1984,7 +2047,9 @@ pub struct Recognition {
 	pub role: String,
 	/// Exact generated Rust identifier for the role marker type.
 	pub role_rust_name: String,
-	/// Kind of item projected from the repeated source role.
+	/// Cardinality of the projected source role.
+	pub cardinality: Cardinality,
+	/// Kind of item projected from the source role.
 	pub item: SequenceItem,
 	/// Complete ordered pattern matched against the projected role.
 	pub elements: Vec<PatternElement>,
@@ -1999,17 +2064,17 @@ impl Recognition {
 	}
 }
 
-/// Item projected from a repeated source role for structural recognition.
+/// Item projected from a source role for structural recognition.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SequenceItem {
-	/// Repeated generated syntax nodes.
+	/// Generated syntax nodes.
 	Node {
 		/// Stable generated item AST type.
 		source_type: AstTypeId,
 		/// Exact generated Rust identifier for the item AST type.
 		source_rust_name: String,
 	},
-	/// Repeated source token spellings.
+	/// Source token spellings.
 	Token,
 }
 

@@ -1,7 +1,7 @@
 use pulsars_hir_builder::{
-	capture, exact, named, Input, Lowering, Many, Nodes, One,
+	capture, exact, named, unit, Input, Lowering, Many, Nodes, One,
 };
-use pulsars_json::ast::{self, ArrayRoles, MemberRoles, ObjectRoles};
+use pulsars_json::ast::{self, ArrayRoles, KeyRoles, MemberRoles, ObjectRoles};
 
 fn expect_members(_: Nodes<ast::Member, Many>) {}
 fn expect_value_category(_: Nodes<ast::Value, One>) {}
@@ -24,7 +24,12 @@ fn recognition(array: Input<ast::Array>) {
 	);
 }
 
+fn singular_recognition(key: Input<ast::Key>) {
+	let _ = key.value().recognize(exact("\"member\""), unit);
+}
+
 fn main() {
 	let _ = projections;
 	let _ = recognition;
+	let _ = singular_recognition;
 }

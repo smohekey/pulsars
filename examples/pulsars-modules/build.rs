@@ -2,7 +2,9 @@
 
 use std::{env, fs, path::Path};
 
-use pulsars_hir_builder::{category, lowering, named, syntax, unit, Input, Lowering, LoweringPlan};
+use pulsars_hir_builder::{
+	category, exact, lowering, named, syntax, unit, Input, Lowering, LoweringPlan,
+};
 use pulsars_modules_syntax::ast::{
 	self, AdditionRoles, CallExpressionRoles, DefinitionRoles, ImportRoles, ModuleRoles,
 	ParenthesizedRoles,
@@ -89,9 +91,11 @@ fn parenthesized() -> Lowering {
 
 fn addition() -> Lowering {
 	lowering("addition", |addition: Input<ast::Addition>| {
-		named("lhs", addition.lhs().lower_with(expression()))
-			.named("rhs", addition.rhs().lower_with(expression()))
-			.propagate_failure()
+		addition.operator().recognize(exact("+"), || {
+			named("lhs", addition.lhs().lower_with(expression()))
+				.named("rhs", addition.rhs().lower_with(expression()))
+				.propagate_failure()
+		})
 	})
 }
 

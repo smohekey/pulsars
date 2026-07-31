@@ -4,9 +4,9 @@
 pub const HIR_NAME: &str = "json-fixture";
 /// Canonical fingerprint of the complete resolved HIR schema.
 pub const HIR_SCHEMA: ::pulsars_hir::SchemaFingerprint = ::pulsars_hir::SchemaFingerprint::new([
-    167u8, 124u8, 47u8, 32u8, 252u8, 135u8, 197u8, 135u8, 196u8, 53u8, 171u8, 180u8,
-    167u8, 88u8, 144u8, 197u8, 25u8, 213u8, 174u8, 5u8, 13u8, 153u8, 159u8, 43u8, 0u8,
-    243u8, 169u8, 52u8, 100u8, 203u8, 154u8, 201u8,
+    173u8, 182u8, 245u8, 91u8, 133u8, 161u8, 44u8, 111u8, 35u8, 241u8, 181u8, 109u8,
+    138u8, 12u8, 252u8, 32u8, 33u8, 70u8, 146u8, 134u8, 86u8, 243u8, 138u8, 230u8, 168u8,
+    198u8, 66u8, 149u8, 147u8, 29u8, 94u8, 215u8,
 ]);
 /// Root value type generated for this HIR.
 pub type HirRoot = Document;

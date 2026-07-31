@@ -10,8 +10,8 @@ workloads. The allocation-free `Syntax::non_trivial()` projection provides the a
 trivia-skipping view for semantic query equivalence. Named lowering actions remain deferred until a
 concrete structural transformation requires them. Excess adoption has begun at the design-review
 boundary and identified two language-agnostic prerequisites — singular-token lowering recognition
-and strict syntax-category member validation. Category validation is implemented; singular-token
-recognition is the next slice in
+and strict syntax-category member validation. Both are now implemented and workspace-verified as
+described in
 [`singular-token-recognition-and-category-validation.md`](singular-token-recognition-and-category-validation.md).
 
 **Scope:** reusable lowering, generated HIR, and incremental compiler infrastructure for
@@ -2700,12 +2700,13 @@ Review gate:
 
 #### Excess adoption prerequisites
 
-The first concrete Excess migration plan demonstrated one structural recognition shape that the
-implemented Stage 5.1 API cannot yet express: exact-spelling dispatch on a singular generated token
-role such as a Pratt node's `operator: AnyToken`. The same review found that an unsupported terminal
-inside grammar `category(...)` is currently parsed but omitted from the generated typed category.
+The first concrete Excess migration plan demonstrated two missing framework boundaries:
+exact-spelling dispatch on a singular generated token role such as a Pratt node's
+`operator: AnyToken`, and build-time rejection of unsupported members inside grammar
+`category(...)` before generated typed categories silently omit them.
 
-Both gaps are generic framework concerns. Their design and implementation slices are specified in
+Both generic prerequisites are now implemented. Their design, semantics, and verification are
+recorded in
 [`singular-token-recognition-and-category-validation.md`](singular-token-recognition-and-category-validation.md).
 They do not authorize named actions, token-to-scalar construction, a runtime pattern interpreter,
 or any Excess-specific target or operator names.
@@ -4855,7 +4856,7 @@ The following should not be inferred from the prototype or silently settled duri
 
 Excess adoption has begun at the design-review boundary and identified the two generic prerequisite
 slices linked above. The singular-token authoring shape is agreed as
-`tokens.recognize(exact("spelling"), || ...)`; category validation is implemented and
-workspace-verified, leaving singular-token recognition as the next slice. The Gitana adapter is
-retained while its compaction policy remains deferred, and the absence of a concrete structural
-transformation still does not justify named-action generation.
+`tokens.recognize(exact("spelling"), || ...)`; it and strict category validation are implemented
+and workspace-verified. The Gitana adapter is retained while its compaction policy remains
+deferred, and the absence of a concrete structural transformation still does not justify
+named-action generation.

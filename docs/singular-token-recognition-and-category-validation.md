@@ -2,8 +2,8 @@
 
 ## Design and implementation plan
 
-**Status:** category validation is implemented and workspace-verified. The singular-token builder
-spelling is agreed and is the next independent slice.
+**Status:** both prerequisites are implemented and workspace-verified. The generated modules
+lowerer exercises the agreed singular-token builder spelling end to end.
 
 **Scope:** two language-agnostic prerequisites exposed by a real downstream consumer:
 
@@ -128,6 +128,10 @@ Likely implementation files:
 
 ## Slice 2 — recognize a singular token role
 
+**Status: implemented.** `Tokens<One>::recognize` accepts the sealed exact-token predicate,
+records source cardinality in the resolved plan and schema identity, and generates a direct match
+against the role's `Option<String>` projection without constructing a sequence.
+
 Add a sealed singular-token pattern bound implemented only for the existing exact pattern. The
 authoring method returns the same `Recognized<Body>` boundary as repeated recognition.
 
@@ -155,6 +159,18 @@ Tests:
 - compile-fail coverage proves it is unavailable on unrelated role shapes; and
 - the modules Pratt fixture exercises the generated runtime path through its singular operator
   role.
+
+Evidence:
+
+- resolved-plan tests cover singular metadata and a cardinality-only schema-fingerprint change;
+- generated-source inspection confirms direct singular role projection with no temporary
+  collection;
+- trybuild coverage accepts `recognize` on `Tokens<One>`, rejects it on an unrelated repeated role
+  shape, and rejects the deliberately meaningless committed wrapper;
+- the modules fixture covers exact success, spelling fallthrough, a missing malformed operator,
+  and recovery from dependent failure after a successful match;
+- focused Clippy passes with warnings denied; and
+- `cargo test --workspace` passes.
 
 Likely implementation files:
 

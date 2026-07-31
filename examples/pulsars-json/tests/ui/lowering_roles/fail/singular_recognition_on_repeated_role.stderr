@@ -1,0 +1,9 @@
+error[E0599]: no method named `recognize` found for struct `Nodes<T, C>` in the current scope
+ --> tests/ui/lowering_roles/fail/singular_recognition_on_repeated_role.rs:8:5
+  |
+6 | /         array
+7 | |             .elements()
+8 | |             .recognize(exact("null"), unit)
+  | |             -^^^^^^^^^ method not found in `Nodes<pulsars_json::ast::Value, pulsars_hir_builder::Many>`
+  | |_____________|
+  |

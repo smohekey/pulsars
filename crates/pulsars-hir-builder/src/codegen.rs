@@ -896,6 +896,21 @@ fn generate_recognition(
 		&recognition.role_rust_name,
 		format!("recognition role for `{}`", target.name),
 	)?;
+	match recognition.cardinality {
+		Cardinality::One => {
+			return Ok(generate_singular_token_recognition(
+				hir,
+				id,
+				recognition,
+				&owner,
+				&role,
+			));
+		}
+		Cardinality::Many => {}
+		Cardinality::Optional => {
+			unreachable!("optional source roles cannot author structural recognition")
+		}
+	}
 	let owner_variant = &names.targets[&id].type_ident;
 	let role_id = quote! {
 		<syntax::roles::#role as ::pulsars_syntax::AstRole>::ID
@@ -1062,6 +1077,39 @@ fn generate_recognition(
 	}
 
 	Ok(quote! { #(#statements)* })
+}
+
+fn generate_singular_token_recognition(
+	hir: &Hir,
+	id: TargetId,
+	recognition: &Recognition,
+	owner: &Ident,
+	role: &Ident,
+) -> TokenStream {
+	let spelling = match (&recognition.item, &recognition.elements[..]) {
+		(
+			SequenceItem::Token,
+			[PatternElement::Exact {
+				spelling,
+				commit: false,
+			}],
+		) => spelling,
+		_ => unreachable!("singular recognition is one uncommitted exact-token predicate"),
+	};
+	let no_match = LoweringShape::of(hir, id).no_match();
+
+	quote! {
+		let ::std::option::Option::Some(__pulsars_token) =
+			<syntax::#owner as ::pulsars_syntax::RoleSource<
+				syntax::roles::#role
+			>>::role(source)
+		else {
+			return #no_match;
+		};
+		if __pulsars_token != #spelling {
+			return #no_match;
+		}
+	}
 }
 
 fn recognition_mismatch(
@@ -2251,6 +2299,11 @@ fn schema_fingerprint(hir: &Hir) -> [u8; 32] {
 			Some(recognition) => {
 				encoder.u8(1);
 				encoder.text(&recognition.role);
+				encoder.u8(match recognition.cardinality {
+					Cardinality::One => 1,
+					Cardinality::Optional => 2,
+					Cardinality::Many => 3,
+				});
 				match recognition.item {
 					SequenceItem::Node { source_type, .. } => {
 						encoder.u8(1);
