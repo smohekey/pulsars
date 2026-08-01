@@ -57,6 +57,10 @@ pub struct PrattOperator {
 	pub terminal: Terminal,
 	pub node: Rule,
 	pub operator_position: OperatorPosition,
+	/// Roles exposed by the produced node. Names and collection singulars are
+	/// customizable; [`Language::compile`](crate::Language::compile) resolves
+	/// distinct slots independent of vector order and rejects missing, duplicate,
+	/// or form-incompatible slots as a [`LanguageError`](crate::LanguageError).
 	pub roles: Vec<PrattRole>,
 }
 

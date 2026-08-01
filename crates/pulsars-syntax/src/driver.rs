@@ -1326,6 +1326,7 @@ where
 					match (prefix, atom_applies) {
 						(Some(op), true) => {
 							let mut pfx = fork.clone();
+							pfx.events.push_pratt_owner_start(op.node_rule);
 							pfx.stack = push_frame(gss, pfx.stack, Frame::PrattLed { rule, min_bp });
 							pfx.stack = push_frame(
 								gss,
@@ -1355,6 +1356,7 @@ where
 							return Step::Fork(vec![pfx, atm]);
 						}
 						(Some(op), false) => {
+							fork.events.push_pratt_owner_start(op.node_rule);
 							fork.stack = push_frame(gss, fork.stack, Frame::PrattLed { rule, min_bp });
 							fork.stack = push_frame(
 								gss,
@@ -1458,6 +1460,7 @@ where
 					// Wrap the level so far from its marker (relative), not an absolute event index.
 					fork.events.push(Event::OpenAtMarker(node_rule));
 					fork.events.push(Event::Close);
+					fork.events.push_pratt_owner_end();
 				}
 				Some(Frame::MemberName { name }) => {
 					let mode = fork.mode();
@@ -1552,6 +1555,7 @@ where
 				fork.stack = push_frame(gss, fork.stack, $frame)
 			};
 		}
+		fork.events.push_pratt_owner_start(op.node_rule);
 		push!(Frame::PrattLed { rule, min_bp });
 		push!(Frame::PrattWrap {
 			node_rule: op.node_rule,
@@ -1740,6 +1744,7 @@ where
 					if fork.markers_open > 0 {
 						fork.events.push(Event::OpenAtMarker(node_rule));
 						fork.events.push(Event::Close);
+						fork.events.push_pratt_owner_end();
 					}
 				}
 				// An *obligation* the grammar still had when the input ran out: a member name,
@@ -1968,7 +1973,7 @@ where
 	let bytes = source.as_bytes();
 	let start = table.start();
 	let events = run::<L, _>(table, bytes, &token_id, start).unwrap_or_default();
-	crate::builder::replay(&src, table.trivia_policy(), &events, token_id, rule_kind)
+	crate::builder::replay(&src, table, &events, token_id, rule_kind)
 }
 
 /// Lex and parse `source` *as the rule `rule`*, returning its green node — the engine behind a
@@ -2010,5 +2015,5 @@ where
 {
 	let src = Source::from(source);
 	let events = run::<L, _>(table, source.as_bytes(), &token_id, rule).unwrap_or_default();
-	crate::builder::replay(&src, table.trivia_policy(), &events, token_id, rule_kind)
+	crate::builder::replay(&src, table, &events, token_id, rule_kind)
 }

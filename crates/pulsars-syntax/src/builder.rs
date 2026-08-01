@@ -1,9 +1,9 @@
-use std::rc::Rc;
+use std::{collections::HashMap, rc::Rc};
 
 use crate::{
-	role_boundaries::{RoleBoundaries, RoleBoundary},
-	Cache, Event, Language, Node, Source, Syntax, SyntaxKind, SyntaxRoleId, SyntaxTree, Token,
-	TokenKind, TokenReader, TriviaPolicy,
+	role_boundaries::{RoleBoundaries, RoleBoundary, RoleOwner},
+	Cache, Event, Language, Node, ParseTable, Source, Syntax, SyntaxKind, SyntaxRoleId, SyntaxTree,
+	Token, TokenKind, TokenReader, TriviaPolicy,
 };
 
 /// Lookahead id meaning "end of input" (matches the table's EOF sentinel).
@@ -33,6 +33,8 @@ pub(crate) struct EventLog {
 pub(crate) enum ReplayEvent {
 	Public(Event),
 	RoleCapture(u32),
+	PrattOwnerStart(usize),
+	PrattOwnerEnd,
 }
 
 impl From<Event> for ReplayEvent {
@@ -53,6 +55,14 @@ impl EventLog {
 
 	pub(crate) fn push_role_capture(&mut self, role: u32) {
 		self.push_replay(ReplayEvent::RoleCapture(role));
+	}
+
+	pub(crate) fn push_pratt_owner_start(&mut self, rule: usize) {
+		self.push_replay(ReplayEvent::PrattOwnerStart(rule));
+	}
+
+	pub(crate) fn push_pratt_owner_end(&mut self) {
+		self.push_replay(ReplayEvent::PrattOwnerEnd);
 	}
 
 	fn push_replay(&mut self, event: ReplayEvent) {
@@ -135,8 +145,9 @@ where
 	token_id: FromKind,
 	rule_kind: ToKind,
 	children: Vec<Node<L>>,
+	owner_children: Vec<RoleOwner>,
 	/// Open nodes: where their children start, and their kind.
-	nodes: Vec<(usize, L::SyntaxKind)>,
+	nodes: Vec<OpenNode<L::SyntaxKind>>,
 	diagnostics: Vec<Diagnostic>,
 	offset: usize,
 	/// Leading trivia for the pending significant token (lexed on demand).
@@ -160,11 +171,22 @@ where
 	/// significant token moves past the boundary.
 	boundary_divided: bool,
 	significant_count: u32,
+	owner_stack: Vec<usize>,
+	owner_count: usize,
 	open_roles: Vec<OpenRole>,
 	role_boundaries: Vec<RoleBoundary>,
+	role_boundary_index: HashMap<(usize, SyntaxRoleId), usize>,
+}
+
+struct OpenNode<K> {
+	start: usize,
+	kind: K,
+	owner: Option<usize>,
+	closes_owner: bool,
 }
 
 struct OpenRole {
+	owner: usize,
 	role: SyntaxRoleId,
 	index: usize,
 	captured: bool,
@@ -189,6 +211,7 @@ where
 			token_id,
 			rule_kind,
 			children: Vec::new(),
+			owner_children: Vec::new(),
 			nodes: Vec::new(),
 			diagnostics: Vec::new(),
 			offset: 0,
@@ -200,8 +223,11 @@ where
 			diagnostic_offset: 0,
 			boundary_divided: false,
 			significant_count: 0,
+			owner_stack: Vec::new(),
+			owner_count: 0,
 			open_roles: Vec::new(),
 			role_boundaries: Vec::new(),
+			role_boundary_index: HashMap::new(),
 		}
 	}
 
@@ -243,6 +269,7 @@ where
 		self.offset += token.len();
 		self.diagnostic_offset = self.offset;
 		self.children.push(token.into());
+		self.owner_children.push(RoleOwner::Token);
 	}
 
 	/// Place the pending leading trivia and the significant token (if any).
@@ -267,8 +294,11 @@ where
 				.iter()
 				.all(|n| matches!(n, Node::Token(_)));
 
-		let root = if self.children.len() == 1 {
-			self.children.pop().expect("len == 1")
+		let (root, owner_root) = if self.children.len() == 1 {
+			(
+				self.children.pop().expect("len == 1"),
+				self.owner_children.pop().expect("owner len == 1"),
+			)
 		} else if trailing_trivia_only {
 			// The top rule produced a single node followed only by trivia that had
 			// no subsequent token to lead (end of input). Fold that trivia into the
@@ -284,17 +314,38 @@ where
 				.cloned()
 				.chain(self.children[1..].iter().cloned())
 				.collect();
-			Syntax::new(kind, children.into_iter()).into()
+			let mut owners = std::mem::take(&mut self.owner_children);
+			let RoleOwner::Syntax {
+				owner,
+				children: mut owner_children,
+			} = owners.remove(0)
+			else {
+				unreachable!("syntax root has syntax ownership")
+			};
+			owner_children.extend(owners);
+			(
+				Syntax::new(kind, children.into_iter()).into(),
+				RoleOwner::Syntax {
+					owner,
+					children: owner_children,
+				},
+			)
 		} else {
 			// Content the top rule didn't enclose: wrap it so nothing is lost.
 			let kind = <L::SyntaxKind as SyntaxKind>::error();
 			let len = self.children.len();
 			let syntax = self.cache.syntax(kind, &mut self.children, 0..len);
-			syntax.into()
+			(
+				syntax.into(),
+				RoleOwner::Syntax {
+					owner: None,
+					children: std::mem::take(&mut self.owner_children),
+				},
+			)
 		};
 
 		(
-			SyntaxTree::with_role_boundaries(root, RoleBoundaries::new(self.role_boundaries)),
+			SyntaxTree::with_role_boundaries(root, RoleBoundaries::new(self.role_boundaries, owner_root)),
 			self.diagnostics,
 		)
 	}
@@ -314,9 +365,49 @@ where
 		}
 	}
 
-	fn open(&mut self, rule: usize) {
+	fn start_owner(&mut self, roles: &[u32]) -> usize {
+		let owner = self.owner_count;
+		self.owner_count += 1;
+		self.owner_stack.push(owner);
+		for &role in roles {
+			let role = SyntaxRoleId::new(role);
+			let index = self.role_boundaries.len();
+			self.role_boundaries.push(RoleBoundary {
+				owner,
+				role,
+				start: self.significant_count,
+				end: self.significant_count,
+			});
+			let previous = self.role_boundary_index.insert((owner, role), index);
+			debug_assert!(previous.is_none(), "duplicate role in one rule layout");
+		}
+		owner
+	}
+
+	fn end_owner(&mut self, owner: usize) {
+		while self
+			.open_roles
+			.last()
+			.is_some_and(|role| role.owner == owner)
+		{
+			let open = self.open_roles.pop().expect("checked above");
+			if open.captured {
+				self.role_boundaries[open.index].end = self.significant_count;
+			}
+		}
+		let opened = self.owner_stack.pop().expect("owner end without start");
+		debug_assert_eq!(opened, owner, "syntax role owners must nest");
+	}
+
+	fn open(&mut self, rule: usize, roles: &[u32]) {
 		let kind = (self.rule_kind)(rule);
-		self.nodes.push((self.children.len(), kind));
+		let owner = self.start_owner(roles);
+		self.nodes.push(OpenNode {
+			start: self.children.len(),
+			kind,
+			owner: Some(owner),
+			closes_owner: true,
+		});
 	}
 
 	fn checkpoint(&self) -> usize {
@@ -328,12 +419,34 @@ where
 		// enclose the children emitted since then (the operand parsed before the
 		// operator was seen). `close` already folds `children[start..len]`.
 		let kind = (self.rule_kind)(rule);
-		self.nodes.push((at, kind));
+		self.nodes.push(OpenNode {
+			start: at,
+			kind,
+			owner: self.owner_stack.last().copied(),
+			closes_owner: false,
+		});
 	}
 
 	fn open_error(&mut self) {
 		let kind = <L::SyntaxKind as SyntaxKind>::error();
-		self.nodes.push((self.children.len(), kind));
+		self.nodes.push(OpenNode {
+			start: self.children.len(),
+			kind,
+			owner: None,
+			closes_owner: false,
+		});
+	}
+
+	fn pratt_owner_start(&mut self, roles: &[u32]) {
+		self.start_owner(roles);
+	}
+
+	fn pratt_owner_end(&mut self) {
+		let owner = *self
+			.owner_stack
+			.last()
+			.expect("Pratt owner end without start");
+		self.end_owner(owner);
 	}
 
 	fn advance(&mut self) {
@@ -350,14 +463,29 @@ where
 	}
 
 	fn role_start(&mut self, role: u32) {
+		let owner = *self
+			.owner_stack
+			.last()
+			.expect("RoleStart without a syntax owner");
 		let role = SyntaxRoleId::new(role);
-		let index = self.role_boundaries.len();
-		self.role_boundaries.push(RoleBoundary {
-			role,
-			start: self.significant_count,
-			end: self.significant_count,
-		});
+		let index = if let Some(&index) = self.role_boundary_index.get(&(owner, role)) {
+			let boundary = &mut self.role_boundaries[index];
+			boundary.start = self.significant_count;
+			boundary.end = self.significant_count;
+			index
+		} else {
+			let index = self.role_boundaries.len();
+			self.role_boundaries.push(RoleBoundary {
+				owner,
+				role,
+				start: self.significant_count,
+				end: self.significant_count,
+			});
+			self.role_boundary_index.insert((owner, role), index);
+			index
+		};
 		self.open_roles.push(OpenRole {
+			owner,
 			role,
 			index,
 			captured: false,
@@ -384,6 +512,11 @@ where
 		let role = SyntaxRoleId::new(role);
 		let open = self.open_roles.pop().expect("RoleEnd without RoleStart");
 		debug_assert_eq!(open.role, role, "grammar role events must nest");
+		debug_assert_eq!(
+			open.owner,
+			self.owner_stack.last().copied().unwrap_or(open.owner),
+			"grammar role must end in its owning syntax node"
+		);
 		if open.captured {
 			self.role_boundaries[open.index].end = self.significant_count;
 		}
@@ -421,17 +554,31 @@ where
 		// a Pratt product opens *retroactively* at a checkpoint before its operand, so its
 		// open replays at the offset where it closes and any offset comparison reads it as
 		// empty. The width of what it encloses is the same question without the proxy.
-		let spans_source = self
-			.nodes
-			.last()
-			.is_some_and(|&(start, _)| self.children[start..].iter().any(|child| child.width() > 0));
+		let spans_source = self.nodes.last().is_some_and(|node| {
+			self.children[node.start..]
+				.iter()
+				.any(|child| child.width() > 0)
+		});
 		if spans_source {
 			self.place_trailing_trivia(next_mode);
 		}
-		let (start, kind) = self.nodes.pop().expect("close without a matching open");
+		let OpenNode {
+			start,
+			kind,
+			owner,
+			closes_owner,
+		} = self.nodes.pop().expect("close without a matching open");
 		let len = self.children.len();
+		let owner_children = self.owner_children.drain(start..len).collect();
 		let syntax = self.cache.syntax(kind, &mut self.children, start..len);
 		self.children.push(syntax.into());
+		self.owner_children.push(RoleOwner::Syntax {
+			owner,
+			children: owner_children,
+		});
+		if closes_owner {
+			self.end_owner(owner.expect("ordinary syntax node owns its boundary region"));
+		}
 	}
 
 	/// Place the share of the pending trivia that belongs to the node about to close.
@@ -504,7 +651,7 @@ where
 /// `Marker` on the replay-local marker stack.
 pub(crate) fn replay<L, FromKind, ToKind>(
 	source: &Source,
-	trivia_policy: TriviaPolicy,
+	table: &ParseTable,
 	events: &[ReplayEvent],
 	token_id: FromKind,
 	rule_kind: ToKind,
@@ -514,7 +661,7 @@ where
 	FromKind: Fn(L::TokenKind) -> usize,
 	ToKind: Fn(usize) -> L::SyntaxKind,
 {
-	let mut driver = LexDriver::new(source, trivia_policy, token_id, rule_kind);
+	let mut driver = LexDriver::new(source, table.trivia_policy(), token_id, rule_kind);
 	// The precedence-climb marker stack: `Marker` pushes the current children checkpoint, an
 	// `OpenAtMarker` wraps from the top one (without popping — a level wraps repeatedly as it
 	// climbs left-associatively), and `MarkerEnd` pops.
@@ -539,7 +686,9 @@ where
 
 	for (index, event) in events.iter().enumerate() {
 		match event {
-			ReplayEvent::Public(Event::Open(rule)) => driver.open(*rule),
+			ReplayEvent::Public(Event::Open(rule)) => {
+				driver.open(*rule, table.roles_for_rule(*rule));
+			}
 			ReplayEvent::Public(Event::Marker) => markers.push(driver.checkpoint()),
 			ReplayEvent::Public(Event::OpenAtMarker(rule)) => {
 				let at = *markers.last().expect("OpenAtMarker without an open Marker");
@@ -551,6 +700,10 @@ where
 			ReplayEvent::Public(Event::OpenError) => driver.open_error(),
 			ReplayEvent::Public(Event::RoleStart(role)) => driver.role_start(*role),
 			ReplayEvent::RoleCapture(role) => driver.role_capture(*role),
+			ReplayEvent::PrattOwnerStart(rule) => {
+				driver.pratt_owner_start(table.roles_for_rule(*rule));
+			}
+			ReplayEvent::PrattOwnerEnd => driver.pratt_owner_end(),
 			ReplayEvent::Public(Event::RoleEnd(role)) => driver.role_end(*role),
 			ReplayEvent::Public(Event::Close) => driver.close(next_modes[index]),
 			ReplayEvent::Public(Event::Advance { mode, rekind }) => {

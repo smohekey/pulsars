@@ -194,6 +194,19 @@ where
 		self.role_boundaries.resolve(&self.root, role, occurrence)
 	}
 
+	/// Resolves the parser-recorded grammar-role boundary owned by `handle`.
+	#[doc(hidden)]
+	#[must_use]
+	pub fn role_boundary_at(
+		&self,
+		handle: Handle,
+		role: SyntaxRoleId,
+	) -> Option<std::ops::Range<usize>> {
+		self
+			.role_boundaries
+			.resolve_at(&self.root, self.path(handle)?, role)
+	}
+
 	/// How many (green) children the node has (0 for a token).
 	pub fn child_count(&self, handle: Handle) -> Option<usize> {
 		Some(self.resolve(handle)?.children().len())

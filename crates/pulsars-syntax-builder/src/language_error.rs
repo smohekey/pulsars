@@ -67,6 +67,26 @@ pub enum LanguageError {
 	/// whose body nests it.
 	#[error("`pratt(...)` must be a rule body, not nested in another expression (rule `{0}`)")]
 	NestedPratt(String),
+
+	/// One or more public Pratt operators declared a role set that cannot supply
+	/// the semantic slots required by their operator form.
+	#[error("invalid Pratt role layouts: {}", format_pratt_role_layout_errors(.0))]
+	InvalidPrattRoleLayout(Vec<PrattRoleLayoutError>),
+}
+
+/// A malformed role layout on one Pratt operator.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrattRoleLayoutError {
+	/// Pratt product node the malformed operator would produce.
+	pub node: String,
+	/// Trigger terminal naming the operator.
+	pub operator: String,
+	/// Stable name of the operator form, such as `prefix` or `call`.
+	pub form: String,
+	/// Semantic role slots required by that form, in runtime order.
+	pub expected: Vec<String>,
+	/// Authored role names and semantic slots.
+	pub actual: Vec<String>,
 }
 
 /// One category member that cannot become a generated AST variant.
@@ -149,6 +169,23 @@ fn format_role_collisions(collisions: &[RoleCollision]) -> String {
 				c.rule,
 				c.roles.join(", "),
 				c.method
+			)
+		})
+		.collect::<Vec<_>>()
+		.join("; ")
+}
+
+fn format_pratt_role_layout_errors(errors: &[PrattRoleLayoutError]) -> String {
+	errors
+		.iter()
+		.map(|error| {
+			format!(
+				"{} operator `{}` producing `{}` expected [{}], found [{}]",
+				error.form,
+				error.operator,
+				error.node,
+				error.expected.join(", "),
+				error.actual.join(", ")
 			)
 		})
 		.collect::<Vec<_>>()

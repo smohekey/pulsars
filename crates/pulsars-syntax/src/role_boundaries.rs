@@ -13,15 +13,27 @@ use crate::{Language, Node, SyntaxRoleId, TokenKind};
 /// non-trivia tokens.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct RoleBoundary {
+	pub(crate) owner: usize,
 	pub(crate) role: SyntaxRoleId,
 	pub(crate) start: u32,
 	pub(crate) end: u32,
+}
+
+#[derive(Debug)]
+pub(crate) enum RoleOwner {
+	Token,
+	Syntax {
+		owner: Option<usize>,
+		children: Vec<RoleOwner>,
+	},
 }
 
 #[derive(Debug, Default)]
 pub(crate) struct RoleBoundaries {
 	entries: Arc<[RoleBoundary]>,
 	occurrences: Arc<HashMap<SyntaxRoleId, Vec<usize>>>,
+	owners: Option<Arc<RoleOwner>>,
+	by_owner: Arc<HashMap<(usize, SyntaxRoleId), usize>>,
 	offsets: OnceLock<Vec<usize>>,
 }
 
@@ -30,6 +42,8 @@ impl Clone for RoleBoundaries {
 		Self {
 			entries: self.entries.clone(),
 			occurrences: self.occurrences.clone(),
+			owners: self.owners.clone(),
+			by_owner: self.by_owner.clone(),
 			// A clone may be retained across a token-text edit. Significant-token
 			// coordinates remain valid, but their byte offsets must be rebuilt for
 			// the edited root.
@@ -39,15 +53,20 @@ impl Clone for RoleBoundaries {
 }
 
 impl RoleBoundaries {
-	pub(crate) fn new(entries: impl Into<Arc<[RoleBoundary]>>) -> Self {
+	pub(crate) fn new(entries: impl Into<Arc<[RoleBoundary]>>, owners: RoleOwner) -> Self {
 		let entries = entries.into();
 		let mut occurrences = HashMap::<SyntaxRoleId, Vec<usize>>::new();
+		let mut by_owner = HashMap::new();
 		for (index, boundary) in entries.iter().enumerate() {
 			occurrences.entry(boundary.role).or_default().push(index);
+			let previous = by_owner.insert((boundary.owner, boundary.role), index);
+			debug_assert!(previous.is_none(), "duplicate boundary for one node role");
 		}
 		Self {
 			entries,
 			occurrences: Arc::new(occurrences),
+			owners: Some(Arc::new(owners)),
+			by_owner: Arc::new(by_owner),
 			offsets: OnceLock::new(),
 		}
 	}
@@ -59,6 +78,33 @@ impl RoleBoundaries {
 		occurrence: usize,
 	) -> Option<Range<usize>> {
 		let index = *self.occurrences.get(&role)?.get(occurrence)?;
+		self.resolve_index(root, index)
+	}
+
+	pub(crate) fn resolve_at<L: Language>(
+		&self,
+		root: &Node<L>,
+		path: &[usize],
+		role: SyntaxRoleId,
+	) -> Option<Range<usize>> {
+		let mut node = self.owners.as_deref()?;
+		for &index in path {
+			let RoleOwner::Syntax { children, .. } = node else {
+				return None;
+			};
+			node = children.get(index)?;
+		}
+		let RoleOwner::Syntax {
+			owner: Some(owner), ..
+		} = node
+		else {
+			return None;
+		};
+		let index = *self.by_owner.get(&(*owner, role))?;
+		self.resolve_index(root, index)
+	}
+
+	fn resolve_index<L: Language>(&self, root: &Node<L>, index: usize) -> Option<Range<usize>> {
 		let boundary = self.entries.get(index)?;
 		let offsets = self.offsets.get_or_init(|| significant_boundaries(root));
 		let start = *offsets.get(boundary.start as usize)?;
@@ -190,28 +236,53 @@ mod tests {
 	fn occurrence_lookup_indexes_once_and_clones_invalidate_byte_offsets() {
 		let first = SyntaxRoleId::new(3);
 		let second = SyntaxRoleId::new(7);
-		let boundaries = RoleBoundaries::new(vec![
-			RoleBoundary {
-				role: first,
-				start: 0,
-				end: 1,
+		let boundaries = RoleBoundaries::new(
+			vec![
+				RoleBoundary {
+					owner: 0,
+					role: first,
+					start: 0,
+					end: 1,
+				},
+				RoleBoundary {
+					owner: 1,
+					role: second,
+					start: 2,
+					end: 2,
+				},
+				RoleBoundary {
+					owner: 2,
+					role: first,
+					start: 1,
+					end: 2,
+				},
+			],
+			RoleOwner::Syntax {
+				owner: None,
+				children: vec![
+					RoleOwner::Syntax {
+						owner: Some(0),
+						children: Vec::new(),
+					},
+					RoleOwner::Syntax {
+						owner: Some(1),
+						children: Vec::new(),
+					},
+					RoleOwner::Syntax {
+						owner: Some(2),
+						children: Vec::new(),
+					},
+				],
 			},
-			RoleBoundary {
-				role: second,
-				start: 2,
-				end: 2,
-			},
-			RoleBoundary {
-				role: first,
-				start: 1,
-				end: 2,
-			},
-		]);
+		);
 		let original = root("a");
 
 		assert_eq!(boundaries.resolve(&original, first, 0), Some(0..1));
 		assert_eq!(boundaries.resolve(&original, first, 1), Some(1..4));
 		assert_eq!(boundaries.resolve(&original, second, 0), Some(4..4));
+		assert_eq!(boundaries.resolve_at(&original, &[0], first), Some(0..1));
+		assert_eq!(boundaries.resolve_at(&original, &[2], first), Some(1..4));
+		assert_eq!(boundaries.resolve_at(&original, &[1], second), Some(4..4));
 		let cached = boundaries.offsets.get().unwrap().as_ptr();
 		assert_eq!(boundaries.resolve(&original, first, 0), Some(0..1));
 		assert_eq!(boundaries.offsets.get().unwrap().as_ptr(), cached);

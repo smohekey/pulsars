@@ -1164,7 +1164,7 @@ impl Language {
 					if role.cardinality != Cardinality::Many {
 						let _ = write!(
 							statements,
-							"\tlet {boundary} = next_role_boundary(&node.editor, {id}, boundary_cursors);\n\
+							"\tlet {boundary} = role_boundary(&node.editor, node.handle, {id});\n\
 							 \tif let Some(range) = &{boundary} {{\n\
 							 \t\tinsertions.push((::pulsars_syntax::SyntaxInsertion::new(anchor.clone(), {id}, 0), range.start..range.start));\n\
 							 \t}}\n"
@@ -1178,8 +1178,8 @@ impl Language {
 								let offset = *ordinal.get(&format!("rule:{target_ty}")).unwrap_or(&0);
 								let _ = write!(
 									statements,
-									"\tlet __pulsars_len = matching_indices::<{target_ty}>(&node.editor, node.handle).len().saturating_sub({offset});\n\
-									 \tlet {boundary} = next_role_boundary(&node.editor, {id}, boundary_cursors);\n\
+									 "\tlet __pulsars_len = matching_indices::<{target_ty}>(&node.editor, node.handle).len().saturating_sub({offset});\n\
+									 \tlet {boundary} = role_boundary(&node.editor, node.handle, {id});\n\
 									 \tif let Some(range) = &{boundary} {{\n\
 									 \t\tinsertions.push((::pulsars_syntax::SyntaxInsertion::new(anchor.clone(), {id}, 0), range.start..range.start));\n\
 									 \t}}\n"
@@ -1189,7 +1189,7 @@ impl Language {
 										"\tfor (index, child) in children::<{target_ty}>(&node.editor, node.handle, {offset}).enumerate() {{\n\
 										 \t\tlet index = u32::try_from(index).expect(\"syntax role index exceeds u32\");\n\
 										 \t\tlet child_anchor = anchor.child({id}, index);\n\
-										 \t\t{target_collector}(&child, &child_anchor, entries, insertions, boundary_cursors);\n\
+										 \t\t{target_collector}(&child, &child_anchor, entries, insertions);\n\
 										 \t}}\n"
 									);
 								let _ = write!(
@@ -1207,7 +1207,7 @@ impl Language {
 										statements,
 										"\tif let Some(child) = nth_child::<{target_ty}>(&node.editor, node.handle, {index}) {{\n\
 										 \t\tlet child_anchor = anchor.child({id}, 0);\n\
-										 \t\t{target_collector}(&child, &child_anchor, entries, insertions, boundary_cursors);\n\
+										 \t\t{target_collector}(&child, &child_anchor, entries, insertions);\n\
 										 \t}}\n"
 									);
 							}
@@ -1216,8 +1216,8 @@ impl Language {
 							if role.cardinality == Cardinality::Many {
 								let _ = write!(
 									statements,
-									"\tlet __pulsars_len = token_spans(&node.editor, node.handle, {kind:?}).len();\n\
-									 \tlet {boundary} = next_role_boundary(&node.editor, {id}, boundary_cursors);\n\
+									 "\tlet __pulsars_len = token_spans(&node.editor, node.handle, {kind:?}).len();\n\
+									 \tlet {boundary} = role_boundary(&node.editor, node.handle, {id});\n\
 									 \tif let Some(range) = &{boundary} {{\n\
 									 \t\tinsertions.push((::pulsars_syntax::SyntaxInsertion::new(anchor.clone(), {id}, 0), range.start..range.start));\n\
 									 \t}}\n"
@@ -1265,7 +1265,7 @@ impl Language {
 			let _ = write!(
 					location_collectors,
 					"\n#[allow(clippy::ptr_arg, dead_code, non_snake_case, unused_variables)]\n\
-					 fn {collector}(node: &{ty}, anchor: &::pulsars_syntax::SyntaxAnchor, entries: &mut Vec<(::pulsars_syntax::SyntaxAnchor, std::ops::Range<usize>)>, insertions: &mut Vec<(::pulsars_syntax::SyntaxInsertion, std::ops::Range<usize>)>, boundary_cursors: &mut std::collections::HashMap<::pulsars_syntax::SyntaxRoleId, usize>) {{\n\
+						 fn {collector}(node: &{ty}, anchor: &::pulsars_syntax::SyntaxAnchor, entries: &mut Vec<(::pulsars_syntax::SyntaxAnchor, std::ops::Range<usize>)>, insertions: &mut Vec<(::pulsars_syntax::SyntaxInsertion, std::ops::Range<usize>)>) {{\n\
 					 \tlet Some((start, end)) = node.editor.borrow().span(node.handle) else {{ return; }};\n\
 					 \tentries.push((anchor.clone(), start..end));\n\
 					 {statements}}}\n"
@@ -1280,13 +1280,15 @@ impl Language {
 				.map(|member| {
 					let variant = pascal_case(member);
 					let member_collector = location_collector(member);
-					format!(" {ty}::{variant}(node) => {member_collector}(node, anchor, entries, insertions, boundary_cursors),")
+					format!(
+						" {ty}::{variant}(node) => {member_collector}(node, anchor, entries, insertions),"
+					)
 				})
 				.collect::<String>();
 			let _ = write!(
 					location_collectors,
 					"\n#[allow(clippy::ptr_arg, dead_code, non_snake_case, unused_variables)]\n\
-					 fn {collector}(node: &{ty}, anchor: &::pulsars_syntax::SyntaxAnchor, entries: &mut Vec<(::pulsars_syntax::SyntaxAnchor, std::ops::Range<usize>)>, insertions: &mut Vec<(::pulsars_syntax::SyntaxInsertion, std::ops::Range<usize>)>, boundary_cursors: &mut std::collections::HashMap<::pulsars_syntax::SyntaxRoleId, usize>) {{\n\
+						 fn {collector}(node: &{ty}, anchor: &::pulsars_syntax::SyntaxAnchor, entries: &mut Vec<(::pulsars_syntax::SyntaxAnchor, std::ops::Range<usize>)>, insertions: &mut Vec<(::pulsars_syntax::SyntaxInsertion, std::ops::Range<usize>)>) {{\n\
 					 \tmatch node {{{arms} }}\n\
 					 }}\n"
 				);
@@ -1301,8 +1303,7 @@ impl Language {
 				 \tlet anchor = ::pulsars_syntax::SyntaxAnchor::root();\n\
 				 \tlet mut entries = Vec::new();\n\
 				 \tlet mut insertions = Vec::new();\n\
-				 \tlet mut boundary_cursors = std::collections::HashMap::new();\n\
-				 \t{root_collector}(root, &anchor, &mut entries, &mut insertions, &mut boundary_cursors);\n\
+					 \t{root_collector}(root, &anchor, &mut entries, &mut insertions);\n\
 				 \t::pulsars_syntax::SourceLocations::from_entries_and_insertions(SYNTAX_SCHEMA_FINGERPRINT, source, entries, insertions)\n\
 				 }}\n"
 			);
@@ -1395,15 +1396,12 @@ impl Language {
 			 fn green_of<T: AstNode<Kind = Kind, Editor = Editor>>(value: &T) -> Option<Node<super::{prefix}>> {{\n\
 			 \tSome(value.editor().borrow().resolve(value.handle())?.green().clone())\n}}\n\n\
 			 #[allow(dead_code)]\n\
-			 fn next_role_boundary(\n\
+			 fn role_boundary(\n\
 			 \teditor: &Editor,\n\
+			 \towner: Handle,\n\
 			 \trole: ::pulsars_syntax::SyntaxRoleId,\n\
-			 \tcursors: &mut std::collections::HashMap<::pulsars_syntax::SyntaxRoleId, usize>,\n\
 			 ) -> Option<std::ops::Range<usize>> {{\n\
-			 \tlet occurrence = *cursors.get(&role).unwrap_or(&0);\n\
-			 \tlet range = editor.borrow().role_boundary(role, occurrence)?;\n\
-			 \tcursors.insert(role, occurrence + 1);\n\
-			 \tSome(range)\n\
+			 \teditor.borrow().role_boundary_at(owner, role)\n\
 }}\n\n\
 			 /// Green-child indices of `parent`'s syntax children of kind `kind`, in order.\n\
 			 #[allow(dead_code)]\n\

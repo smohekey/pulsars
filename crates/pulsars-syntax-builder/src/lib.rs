@@ -39,8 +39,8 @@ pub use self::{
 	},
 	language::Language,
 	language_error::{
-		CategoryMemberError, CategoryMemberShape, Conflict, LanguageError, RoleCollision,
-		RoleSelectorOverlap,
+		CategoryMemberError, CategoryMemberShape, Conflict, LanguageError, PrattRoleLayoutError,
+		RoleCollision, RoleSelectorOverlap,
 	},
 	non_terminal::Rule,
 	roles::{Cardinality, Role, RoleTarget},

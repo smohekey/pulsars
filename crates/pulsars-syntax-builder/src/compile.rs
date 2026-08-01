@@ -3,11 +3,11 @@ use std::collections::HashSet;
 use fxhash::FxHashMap;
 
 use crate::{
-	expression::{OperatorPosition, Pratt},
+	expression::{OperatorPosition, Pratt, PrattOperator, PrattRole, RoleSlot},
 	roles::resolve_roles,
 	terminal::DEFAULT_MODE,
 	Conflict, Expression, Guard, LanguageError, LedForm, ParseTable, PrattAtom, PrattLed,
-	PrattPrefix, PrattSpec, Predicate, Rule, Symbol, Terminal, TriviaPolicy,
+	PrattPrefix, PrattRoleLayoutError, PrattSpec, Predicate, Rule, Symbol, Terminal, TriviaPolicy,
 };
 
 /// Compile a validated set of terminals + rules into an LL(1) [`ParseTable`].
@@ -50,7 +50,7 @@ fn compile_inner(
 		match rule.expression().clone() {
 			Some(Expression::Pratt(spec)) => {
 				c.rule_transparent[i] = true;
-				c.pratt_specs[i] = Some(c.build_pratt_spec(&spec));
+				c.pratt_specs[i] = Some(c.build_pratt_spec(&spec)?);
 			}
 			// A category is a transparent alternation: real productions (so FIRST and
 			// LL(1) dispatch work), but no wrapper node — the chosen member inlines.
@@ -141,6 +141,102 @@ fn lower_guard(guard: &Guard, idx: &FxHashMap<String, usize>) -> Predicate {
 	}
 }
 
+#[derive(Clone, Copy)]
+enum ExpectedPrattSlot<'a> {
+	Operand,
+	Operands,
+	OperatorToken,
+	Token(&'a Terminal),
+	Rule(&'a Rule),
+}
+
+impl ExpectedPrattSlot<'_> {
+	fn matches(self, slot: &RoleSlot) -> bool {
+		match (self, slot) {
+			(Self::Operand, RoleSlot::Operand)
+			| (Self::Operands, RoleSlot::Operands)
+			| (Self::OperatorToken, RoleSlot::OperatorToken) => true,
+			(Self::Token(expected), RoleSlot::Token(actual)) => expected.value() == actual.value(),
+			(Self::Rule(expected), RoleSlot::Rule(actual)) => expected.key() == actual.key(),
+			_ => false,
+		}
+	}
+
+	fn label(self) -> String {
+		match self {
+			Self::Operand => "operand".to_owned(),
+			Self::Operands => "operands".to_owned(),
+			Self::OperatorToken => "operator-token".to_owned(),
+			Self::Token(terminal) => format!("token `{}`", terminal.name()),
+			Self::Rule(rule) => format!("rule `{}`", rule.name()),
+		}
+	}
+}
+
+fn role_slot_label(role: &PrattRole) -> String {
+	let slot = match &role.slot {
+		RoleSlot::Operand => "operand".to_owned(),
+		RoleSlot::Operands => "operands".to_owned(),
+		RoleSlot::OperatorToken => "operator-token".to_owned(),
+		RoleSlot::Token(terminal) => format!("token `{}`", terminal.name()),
+		RoleSlot::Rule(rule) => format!("rule `{}`", rule.name()),
+	};
+	format!("`{}`: {slot}", role.name)
+}
+
+fn expected_pratt_slots(position: &OperatorPosition) -> (&'static str, Vec<ExpectedPrattSlot<'_>>) {
+	match position {
+		OperatorPosition::Prefix { .. } => (
+			"prefix",
+			vec![ExpectedPrattSlot::OperatorToken, ExpectedPrattSlot::Operand],
+		),
+		OperatorPosition::Infix { .. } => (
+			"infix",
+			vec![
+				ExpectedPrattSlot::Operand,
+				ExpectedPrattSlot::OperatorToken,
+				ExpectedPrattSlot::Operand,
+			],
+		),
+		OperatorPosition::Postfix { .. } => (
+			"postfix",
+			vec![ExpectedPrattSlot::Operand, ExpectedPrattSlot::OperatorToken],
+		),
+		OperatorPosition::Ternary { .. } => (
+			"ternary",
+			vec![
+				ExpectedPrattSlot::Operand,
+				ExpectedPrattSlot::Operand,
+				ExpectedPrattSlot::Operand,
+			],
+		),
+		OperatorPosition::Index { .. } => (
+			"index",
+			vec![ExpectedPrattSlot::Operand, ExpectedPrattSlot::Operand],
+		),
+		OperatorPosition::OptionalIndex { .. } => (
+			"optional-index",
+			vec![ExpectedPrattSlot::Operand, ExpectedPrattSlot::Operands],
+		),
+		OperatorPosition::TailRule { rule, .. } => (
+			"tail-rule",
+			vec![ExpectedPrattSlot::Operand, ExpectedPrattSlot::Rule(rule)],
+		),
+		OperatorPosition::Call { .. } => (
+			"call",
+			vec![ExpectedPrattSlot::Operand, ExpectedPrattSlot::Operands],
+		),
+		OperatorPosition::Member { name, .. } => (
+			"member",
+			vec![ExpectedPrattSlot::Operand, ExpectedPrattSlot::Token(name)],
+		),
+		OperatorPosition::InfixSeq { .. } => (
+			"infix-sequence",
+			vec![ExpectedPrattSlot::Operand, ExpectedPrattSlot::Operand],
+		),
+	}
+}
+
 struct Compiler {
 	terminal_idx: FxHashMap<String, usize>,
 	terminal_names: Vec<String>,
@@ -162,6 +258,8 @@ struct Compiler {
 	rule_role_capture: Vec<Option<u32>>,
 	/// One shared capture-action rule per generated role.
 	role_capture_rules: FxHashMap<u32, usize>,
+	/// Canonical generated role IDs owned by each concrete rule.
+	rule_roles: Vec<Vec<u32>>,
 	/// `pratt_specs[rule] = Some` for a Pratt expression rule (by original rule id).
 	pratt_specs: Vec<Option<PrattSpec>>,
 	/// `terminal_modes[terminal] = the lexer-mode indices the terminal lives in`.
@@ -262,11 +360,15 @@ impl Compiler {
 			})
 			.collect::<Vec<_>>();
 		canonical_roles.sort();
-		let role_ids = canonical_roles
-			.into_iter()
-			.enumerate()
-			.map(|(index, role)| (role, index as u32))
-			.collect();
+		let mut rule_roles = vec![Vec::new(); rules.len()];
+		let mut role_ids = FxHashMap::default();
+		for (index, role) in canonical_roles.into_iter().enumerate() {
+			let role_id = index as u32;
+			if let Some(rule) = rules.iter().position(|rule| rule.name() == role.0) {
+				rule_roles[rule].push(role_id);
+			}
+			role_ids.insert(role, role_id);
+		}
 
 		Self {
 			terminal_idx,
@@ -280,6 +382,7 @@ impl Compiler {
 			rule_greedy: vec![false; rules.len()],
 			rule_role_capture: vec![None; rules.len()],
 			role_capture_rules: FxHashMap::default(),
+			rule_roles,
 			pratt_specs: vec![None; rules.len()],
 			terminal_modes,
 			mode_count,
@@ -306,31 +409,81 @@ impl Compiler {
 
 	/// Lower a builder `Pratt` (terminal/rule references) into the runtime
 	/// [`PrattSpec`] (terminal/rule *ids*) the table carries.
-	fn build_pratt_spec(&self, pratt: &Pratt) -> PrattSpec {
+	fn resolve_pratt_roles(&self, op: &PrattOperator) -> Result<Vec<u32>, PrattRoleLayoutError> {
+		let (form, expected) = expected_pratt_slots(&op.operator_position);
+		let mut remaining = op.roles.iter().collect::<Vec<_>>();
+		let mut resolved = Vec::with_capacity(expected.len());
+		for slot in &expected {
+			let Some(index) = remaining.iter().position(|role| slot.matches(&role.slot)) else {
+				return Err(PrattRoleLayoutError {
+					node: op.node.name().to_owned(),
+					operator: op.terminal.name().to_owned(),
+					form: form.to_owned(),
+					expected: expected.iter().map(|slot| slot.label()).collect(),
+					actual: op.roles.iter().map(role_slot_label).collect(),
+				});
+			};
+			resolved.push(remaining.remove(index));
+		}
+		if !remaining.is_empty() {
+			return Err(PrattRoleLayoutError {
+				node: op.node.name().to_owned(),
+				operator: op.terminal.name().to_owned(),
+				form: form.to_owned(),
+				expected: expected.iter().map(|slot| slot.label()).collect(),
+				actual: op.roles.iter().map(role_slot_label).collect(),
+			});
+		}
+
+		Ok(
+			resolved
+				.into_iter()
+				.map(|role| self.role_ids[&(op.node.name().to_owned(), role.name.clone())])
+				.collect(),
+		)
+	}
+
+	fn build_pratt_spec(&self, pratt: &Pratt) -> Result<PrattSpec, LanguageError> {
 		let atom = match pratt.atom.as_ref() {
 			Expression::Terminal(t) => Some(PrattAtom::Terminal(self.terminal_idx[t.value()])),
 			Expression::Rule(r) => Some(PrattAtom::Rule(self.rule_idx[&r.key()])),
 			_ => None, // an atom is a single terminal or rule; anything else has no operand
 		};
 
+		let mut resolved_roles = Vec::with_capacity(pratt.operators.len());
+		let mut role_errors = Vec::new();
+		for op in &pratt.operators {
+			match self.resolve_pratt_roles(op) {
+				Ok(roles) => resolved_roles.push(Some(roles)),
+				Err(error) => {
+					role_errors.push(error);
+					resolved_roles.push(None);
+				}
+			}
+		}
+		if !role_errors.is_empty() {
+			return Err(LanguageError::InvalidPrattRoleLayout(role_errors));
+		}
+
 		let mut prefix = Vec::new();
 		let mut led = Vec::new();
-		for op in &pratt.operators {
+		for (op, roles) in pratt.operators.iter().zip(resolved_roles) {
 			let terminal = self.terminal_idx[op.terminal.value()];
 			let node_rule = self.rule_idx[&op.node.key()];
 			let term = |t: &Terminal| self.terminal_idx[t.value()];
-			let roles = op
-				.roles
-				.iter()
-				.map(|role| self.role_ids[&(op.node.name().to_owned(), role.name.clone())])
-				.collect::<Vec<_>>();
+			let roles = roles.expect("Pratt roles were validated above");
 			match &op.operator_position {
-				OperatorPosition::Prefix { right_bp } => prefix.push(PrattPrefix {
-					terminal,
-					right_bp: *right_bp,
-					node_rule,
-					roles: [roles[0], roles[1]],
-				}),
+				OperatorPosition::Prefix { right_bp } => {
+					let [operator, operand] = roles.as_slice() else {
+						unreachable!("validated prefix role layout")
+					};
+					prefix.push(PrattPrefix {
+						terminal,
+						right_bp: *right_bp,
+						node_rule,
+						roles: [*operator, *operand],
+					});
+				}
 				OperatorPosition::Infix { left_bp, right_bp } => led.push(PrattLed {
 					terminal,
 					left_bp: *left_bp,
@@ -438,7 +591,7 @@ impl Compiler {
 			}
 		}
 
-		PrattSpec { atom, prefix, led }
+		Ok(PrattSpec { atom, prefix, led })
 	}
 
 	/// Normalize `expr` into a list of flat alternative productions. Errors only if a
@@ -483,6 +636,7 @@ impl Compiler {
 				// reads it to drop the ε reading when `inner`'s first token is present.
 				self.rule_greedy.push(*greedy);
 				self.rule_role_capture.push(None);
+				self.rule_roles.push(Vec::new());
 
 				let mut prods = self.normalize(inner, role_plan)?;
 				prods.push(Vec::new()); // ε
@@ -526,6 +680,7 @@ impl Compiler {
 				self.rule_transparent.push(true);
 				self.rule_greedy.push(false);
 				self.rule_role_capture.push(None);
+				self.rule_roles.push(Vec::new());
 
 				let inner_alts = self.normalize(inner, role_plan)?;
 				let mut prods: Vec<Vec<Symbol>> = inner_alts
@@ -660,6 +815,7 @@ impl Compiler {
 		self.rule_transparent.push(true);
 		self.rule_greedy.push(false);
 		self.rule_role_capture.push(Some(role));
+		self.rule_roles.push(Vec::new());
 		self.role_capture_rules.insert(role, rule);
 		rule
 	}
@@ -998,6 +1154,7 @@ impl Compiler {
 			self.terminal_predicate,
 		);
 		table.set_role_captures(self.rule_role_capture);
+		table.set_rule_roles(self.rule_roles);
 		// Pratt specs are by original rule id; pad to the final rule count (synthetic
 		// `Repeat`/`Optional` rules, appended during normalize, are never Pratt rules).
 		let mut pratt_specs = self.pratt_specs;

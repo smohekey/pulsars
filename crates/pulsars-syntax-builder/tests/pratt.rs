@@ -7,9 +7,9 @@
 //! generated language.
 
 use pulsars_syntax_builder::{
-	alt, call, infix, member, named_regex, named_token, node, pratt, prefix, rule, seq, terminal,
-	ternary, trivia_regex, Cardinality, Grammar, Language, LanguageError, ParseTable, RoleSlot,
-	RoleTarget, Rule, Terminal,
+	alt, call, infix, member, named_regex, named_token, node, postfix, pratt, prefix, rule, seq,
+	terminal, ternary, trivia_regex, Cardinality, Grammar, Language, LanguageError, ParseTable,
+	RoleSlot, RoleTarget, Rule, Terminal,
 };
 
 /// `expr = pratt(number, ! prefix, + / * infix)`. `*` binds tighter than `+`; both
@@ -95,6 +95,84 @@ fn a_pratt_nested_in_an_expression_is_reported_not_panicked() {
 		Err(other) => panic!("expected NestedPratt, got {other:?}"),
 		Ok(_) => panic!("expected NestedPratt, got Ok"),
 	}
+}
+
+#[test]
+fn malformed_public_pratt_roles_are_reported_before_runtime_indexing() {
+	fn ident() -> Terminal {
+		terminal("ident", || named_regex("ident", "[a-z]+"))
+	}
+	fn bang() -> Terminal {
+		terminal("bang", || named_token("bang", "!"))
+	}
+	fn plus() -> Terminal {
+		terminal("plus", || named_token("plus", "+"))
+	}
+	fn unary() -> Rule {
+		node("unary")
+	}
+	fn binary() -> Rule {
+		node("binary")
+	}
+
+	fn assert_invalid<T>(result: Result<T, LanguageError>, form: &str) {
+		match result {
+			Err(LanguageError::InvalidPrattRoleLayout(errors)) => {
+				assert_eq!(errors.len(), 1);
+				assert_eq!(errors[0].form, form);
+			}
+			Err(other) => panic!("expected InvalidPrattRoleLayout, got {other:?}"),
+			Ok(_) => panic!("expected InvalidPrattRoleLayout, got Ok"),
+		}
+	}
+
+	let prefix_language = Grammar::build((), |language| {
+		let expr = rule("expr", |_me| {
+			let mut operator = prefix(&bang(), &unary(), 9);
+			operator.roles.pop();
+			pratt(&ident(), [operator])
+		});
+		language.name("bad-prefix").root(expr)
+	})
+	.expect("malformed Pratt role layouts are compile-time errors");
+	assert_invalid(prefix_language.compile(), "prefix");
+	assert_invalid(prefix_language.compile_forking(), "prefix");
+	assert_invalid(prefix_language.generate(), "prefix");
+
+	let led_language = Grammar::build((), |language| {
+		let expr = rule("expr", |_me| {
+			let mut operator = infix(&plus(), &binary(), 5, 6);
+			operator.roles.pop();
+			pratt(&ident(), [operator])
+		});
+		language.name("bad-led").root(expr)
+	})
+	.expect("malformed Pratt role layouts are compile-time errors");
+	assert_invalid(led_language.compile(), "infix");
+
+	let wrong_slot_language = Grammar::build((), |language| {
+		let expr = rule("expr", |_me| {
+			let mut operator = postfix(&bang(), &unary(), 9);
+			operator.roles[1].slot = RoleSlot::Operands;
+			pratt(&ident(), [operator])
+		});
+		language.name("bad-slot").root(expr)
+	})
+	.expect("malformed Pratt role layouts are compile-time errors");
+	assert_invalid(wrong_slot_language.compile(), "postfix");
+
+	let reordered_language = Grammar::build((), |language| {
+		let expr = rule("expr", |_me| {
+			let mut operator = prefix(&bang(), &unary(), 9);
+			operator.roles.swap(0, 1);
+			pratt(&ident(), [operator])
+		});
+		language.name("reordered-slots").root(expr)
+	})
+	.expect("slot order is not part of the public Pratt role contract");
+	reordered_language
+		.compile()
+		.expect("distinct slots are normalized before runtime lowering");
 }
 
 /// A richer grammar (mixfix operators) for asserting the synthesized roles.

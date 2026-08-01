@@ -274,6 +274,10 @@ pub struct ParseTable {
 	/// first actually reached capture for the given grammar role. Ordinary rules
 	/// and other synthetics contain `None`.
 	role_capture: Vec<Option<u32>>,
+	/// Canonical generated roles owned by each concrete rule. Replay uses this to
+	/// seed exactly one boundary per role and syntax-node occurrence before more
+	/// precise grammar or Pratt capture events refine it.
+	rule_roles: Vec<Vec<u32>>,
 	/// `lex_mode[rule_id]` – the lexer mode in which the rule's lookahead is
 	/// lexed (0 is the default mode). The PDA pushes it on entering the rule and
 	/// pops on leaving, so the active mode shadows the parse stack.
@@ -334,6 +338,7 @@ impl ParseTable {
 			rule_transparent,
 			rule_greedy,
 			role_capture: vec![None; rule_count],
+			rule_roles: vec![Vec::new(); rule_count],
 			pratt_specs: vec![None; rule_count],
 			lex_mode,
 			mode_count,
@@ -393,6 +398,15 @@ impl ParseTable {
 
 	pub(crate) fn role_capture(&self, rule: usize) -> Option<u32> {
 		self.role_capture.get(rule).copied().flatten()
+	}
+
+	#[doc(hidden)]
+	pub fn set_rule_roles(&mut self, roles: Vec<Vec<u32>>) {
+		self.rule_roles = roles;
+	}
+
+	pub(crate) fn roles_for_rule(&self, rule: usize) -> &[u32] {
+		self.rule_roles.get(rule).map_or(&[], Vec::as_slice)
 	}
 
 	/// The [`Predicate`] a zero-width assertion `terminal` must satisfy for its reading to
@@ -592,7 +606,8 @@ const MAGIC: &[u8; 4] = b"LL1T";
 // 19 adds grammar-role boundary action symbols and role IDs on Pratt operators. Older blobs
 // cannot decode those tags or the extended Pratt records. 20 adds per-rule capture-action
 // metadata used to refine promoted role regions without adding a public action-symbol variant.
-const VERSION: u8 = 20;
+// 21 adds the per-rule role layouts used to seed node-owned role boundaries.
+const VERSION: u8 = 21;
 
 struct Writer {
 	buf: Vec<u8>,
@@ -783,6 +798,14 @@ impl ParseTable {
 			w.option_usize(role.map(|role| role as usize));
 		}
 
+		w.usize(self.rule_roles.len());
+		for roles in &self.rule_roles {
+			w.usize(roles.len());
+			for &role in roles {
+				w.usize(role as usize);
+			}
+		}
+
 		w.usize(self.lex_mode.len());
 		for &mode in &self.lex_mode {
 			w.usize(mode);
@@ -928,6 +951,23 @@ impl ParseTable {
 			);
 		}
 
+		let role_rule_len = r.usize()?;
+		let mut rule_roles = Vec::with_capacity(role_rule_len);
+		for _ in 0..role_rule_len {
+			let role_len = r.usize()?;
+			let mut roles = Vec::with_capacity(role_len);
+			for _ in 0..role_len {
+				let role = r.usize()?;
+				roles.push(
+					u32::try_from(role).map_err(|_| DeserializeError::UnknownId {
+						field: "syntax role",
+						value: role,
+					})?,
+				);
+			}
+			rule_roles.push(roles);
+		}
+
 		let lex_mode_len = r.usize()?;
 		let mut lex_mode = Vec::with_capacity(lex_mode_len);
 		for _ in 0..lex_mode_len {
@@ -1050,6 +1090,7 @@ impl ParseTable {
 			rule_transparent,
 			rule_greedy,
 			role_capture,
+			rule_roles,
 			lex_mode,
 			mode_count,
 			trivia_policy,
