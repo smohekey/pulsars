@@ -2,7 +2,7 @@ use pulsars_json::{
 	ast::{self, roles, SyntaxRole},
 	SYNTAX_SCHEMA_FINGERPRINT,
 };
-use pulsars_syntax::{AstNode, AstRole, SyntaxAnchor, SyntaxSchemaFingerprint};
+use pulsars_syntax::{AstNode, AstRole, SyntaxAnchor, SyntaxInsertion, SyntaxSchemaFingerprint};
 
 fn member_anchor(index: u32) -> SyntaxAnchor {
 	SyntaxAnchor::root().child(SyntaxRole::ObjectMembers.id(), index)
@@ -82,6 +82,22 @@ fn absent_roles_are_absent_and_other_schemas_are_rejected() {
 }
 
 #[test]
+fn repeated_roles_expose_the_append_boundary_after_the_last_item() {
+	let root = ast::parse(r#"{"a":1,"b":2}"#);
+	let locations = ast::source_locations(&root, "document");
+	let insertion = SyntaxInsertion::new(SyntaxAnchor::root(), SyntaxRole::ObjectMembers.id(), 2);
+
+	assert_eq!(
+		locations
+			.resolve_insertion(SYNTAX_SCHEMA_FINGERPRINT, &insertion)
+			.unwrap()
+			.unwrap()
+			.range(),
+		12..12
+	);
+}
+
+#[test]
 fn rebuilding_after_an_edit_does_not_mutate_the_older_snapshot() {
 	let root = ast::parse(r#"{"a":1}"#);
 	let before = ast::source_locations(&root, "document");
@@ -109,5 +125,34 @@ fn rebuilding_after_an_edit_does_not_mutate_the_older_snapshot() {
 			.unwrap()
 			.range(),
 		1..9
+	);
+}
+
+#[test]
+fn missing_required_roles_resolve_to_parser_recorded_insertions() {
+	let source = r#"{"answer":}"#;
+	let root = ast::parse(source);
+	let locations = ast::source_locations(&root, "document");
+	let insertion = SyntaxInsertion::new(member_anchor(0), SyntaxRole::MemberValue.id(), 0);
+
+	assert_eq!(
+		locations
+			.resolve_insertion(SYNTAX_SCHEMA_FINGERPRINT, &insertion)
+			.unwrap()
+			.unwrap()
+			.range(),
+		10..10
+	);
+
+	let formatted_root = ast::parse(r#"{"answer":   }"#);
+	let formatted = ast::source_locations(&formatted_root, "document");
+	assert_eq!(
+		formatted
+			.resolve_insertion(SYNTAX_SCHEMA_FINGERPRINT, &insertion)
+			.unwrap()
+			.unwrap()
+			.range(),
+		10..10,
+		"trivia after the significant boundary must not move the insertion"
 	);
 }

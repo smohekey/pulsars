@@ -11,6 +11,7 @@ categories.workspace = true
 
 [dependencies]
 impl-trait-for-tuples = "0.2.3"
+in_definite = "1.1.2"
 prettyplease = "0.2.37"
 proc-macro2 = "1.0.106"
 pulsars-syntax = { version = "0.1.0", path = "../pulsars-syntax" }

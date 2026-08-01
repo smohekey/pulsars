@@ -1,0 +1,16 @@
+[package]
+name = "pulsars-presentation-miette"
+description = "Owned miette presentation for Pulsars compiler diagnostics."
+documentation = "https://docs.rs/pulsars-presentation-miette"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+miette = { version = "7.6.0", default-features = false }
+pulsars-hir = { path = "../pulsars-hir", version = "0.1.0" }
+pulsars-syntax = { path = "../pulsars-syntax", version = "0.1.0" }
+thiserror = "2.0.18"

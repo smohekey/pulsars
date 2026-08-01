@@ -315,6 +315,7 @@ enum Frame {
 		rule: usize,
 		separator: usize,
 		close: usize,
+		role: u32,
 		expect_arg: bool,
 	},
 	/// An *optional*-inner index `[ inner? ]` (TS `T[]` vs `T[K]`): peek after the `[` (now the
@@ -322,6 +323,7 @@ enum Frame {
 	OptionalIndexTail {
 		rule: usize,
 		close: usize,
+		role: u32,
 	},
 }
 
@@ -1093,6 +1095,14 @@ where
 					);
 					return Step::Spawn(resumes);
 				}
+				Some(Frame::Sym(Symbol::RoleStart(role))) => {
+					fork.stack = pop_frame(gss, fork.stack);
+					fork.events.push(Event::RoleStart(role));
+				}
+				Some(Frame::Sym(Symbol::RoleEnd(role))) => {
+					fork.stack = pop_frame(gss, fork.stack);
+					fork.events.push(Event::RoleEnd(role));
+				}
 				Some(Frame::Sym(Symbol::Terminal(t))) => {
 					let mode = fork.mode();
 					// A zero-width assertion consumes no token and emits no event: its reading
@@ -1312,15 +1322,21 @@ where
 									node_rule: op.node_rule,
 								},
 							);
-							pfx.stack = push_frame(
+							push_role_frame(
+								&mut pfx,
 								gss,
-								pfx.stack,
+								op.roles[1],
 								Frame::PrattExpr {
 									rule,
 									min_bp: op.right_bp,
 								},
 							);
-							pfx.stack = push_frame(gss, pfx.stack, Frame::Sym(Symbol::Terminal(op.terminal)));
+							push_role_frame(
+								&mut pfx,
+								gss,
+								op.roles[0],
+								Frame::Sym(Symbol::Terminal(op.terminal)),
+							);
 							let mut atm = fork.clone();
 							atm.stack = push_frame(gss, atm.stack, Frame::PrattLed { rule, min_bp });
 							push_pratt_atom(&mut atm, gss, spec.atom);
@@ -1335,15 +1351,21 @@ where
 									node_rule: op.node_rule,
 								},
 							);
-							fork.stack = push_frame(
+							push_role_frame(
+								fork,
 								gss,
-								fork.stack,
+								op.roles[1],
 								Frame::PrattExpr {
 									rule,
 									min_bp: op.right_bp,
 								},
 							);
-							fork.stack = push_frame(gss, fork.stack, Frame::Sym(Symbol::Terminal(op.terminal)));
+							push_role_frame(
+								fork,
+								gss,
+								op.roles[0],
+								Frame::Sym(Symbol::Terminal(op.terminal)),
+							);
 						}
 						(None, _) => {
 							if spec.atom.is_none() {
@@ -1441,19 +1463,20 @@ where
 						return Step::Dead;
 					}
 				}
-				Some(Frame::OptionalIndexTail { rule, close }) => {
+				Some(Frame::OptionalIndexTail { rule, close, role }) => {
 					let mode = fork.mode();
 					let (tok, _, _) = look!(mode);
 					fork.stack = pop_frame(gss, fork.stack);
 					fork.stack = push_frame(gss, fork.stack, Frame::Sym(Symbol::Terminal(close)));
 					if tok != close {
-						fork.stack = push_frame(gss, fork.stack, Frame::PrattExpr { rule, min_bp: 0 });
+						push_role_frame(fork, gss, role, Frame::PrattExpr { rule, min_bp: 0 });
 					}
 				}
 				Some(Frame::PrattArgs {
 					rule,
 					separator,
 					close,
+					role,
 					expect_arg,
 				}) => {
 					let mode = fork.mode();
@@ -1466,15 +1489,17 @@ where
 							rule,
 							separator,
 							close,
+							role,
 							expect_arg: false,
 						};
 						fork.stack = push_frame(gss, fork.stack, next);
-						fork.stack = push_frame(gss, fork.stack, Frame::PrattExpr { rule, min_bp: 0 });
+						push_role_frame(fork, gss, role, Frame::PrattExpr { rule, min_bp: 0 });
 					} else if tok == separator {
 						let next = Frame::PrattArgs {
 							rule,
 							separator,
 							close,
+							role,
 							expect_arg: true,
 						};
 						fork.stack = push_frame(gss, fork.stack, next);
@@ -1505,58 +1530,97 @@ where
 		min_bp: u8,
 		op: &PrattLed,
 	) {
-		let mut push = |frame| fork.stack = push_frame(gss, fork.stack, frame);
-		push(Frame::PrattLed { rule, min_bp });
-		push(Frame::PrattWrap {
+		macro_rules! push {
+			($frame:expr) => {
+				fork.stack = push_frame(gss, fork.stack, $frame)
+			};
+		}
+		push!(Frame::PrattLed { rule, min_bp });
+		push!(Frame::PrattWrap {
 			node_rule: op.node_rule,
 		});
 		let t = |sym| Frame::Sym(Symbol::Terminal(sym));
 		match &op.form {
-			LedForm::Infix => push(Frame::PrattExpr {
-				rule,
-				min_bp: op.right_bp,
-			}),
+			LedForm::Infix => push_role_frame(
+				fork,
+				gss,
+				op.roles[2],
+				Frame::PrattExpr {
+					rule,
+					min_bp: op.right_bp,
+				},
+			),
 			LedForm::Postfix => {}
 			LedForm::Ternary { separator, mid } => {
 				// The consequent uses its own pratt rule (a distinct middle-operand rule).
-				push(Frame::PrattExpr {
-					rule,
-					min_bp: op.right_bp,
-				});
-				push(t(*separator));
-				push(Frame::PrattExpr {
-					rule: *mid,
-					min_bp: 0,
-				});
+				push_role_frame(
+					fork,
+					gss,
+					op.roles[2],
+					Frame::PrattExpr {
+						rule,
+						min_bp: op.right_bp,
+					},
+				);
+				push!(t(*separator));
+				push_role_frame(
+					fork,
+					gss,
+					op.roles[1],
+					Frame::PrattExpr {
+						rule: *mid,
+						min_bp: 0,
+					},
+				);
 			}
 			LedForm::Index { close } => {
-				push(t(*close));
-				push(Frame::PrattExpr { rule, min_bp: 0 });
+				push!(t(*close));
+				push_role_frame(fork, gss, op.roles[1], Frame::PrattExpr { rule, min_bp: 0 });
 			}
-			LedForm::OptionalIndex { close } => push(Frame::OptionalIndexTail {
+			LedForm::OptionalIndex { close } => push!(Frame::OptionalIndexTail {
 				rule,
 				close: *close,
+				role: op.roles[1],
 			}),
-			LedForm::Tail { rule: tail } => push(Frame::Sym(Symbol::NonTerminal(*tail))),
-			LedForm::Call { separator, close } => push(Frame::PrattArgs {
+			LedForm::Tail { rule: tail } => push_role_frame(
+				fork,
+				gss,
+				op.roles[1],
+				Frame::Sym(Symbol::NonTerminal(*tail)),
+			),
+			LedForm::Call { separator, close } => push!(Frame::PrattArgs {
 				rule,
 				separator: *separator,
 				close: *close,
+				role: op.roles[1],
 				expect_arg: true,
 			}),
-			LedForm::Member { name } => push(Frame::MemberName { name: *name }),
+			LedForm::Member { name } => {
+				push_role_frame(fork, gss, op.roles[1], Frame::MemberName { name: *name });
+			}
 			LedForm::InfixSeq { tail } => {
-				push(Frame::PrattExpr {
-					rule,
-					min_bp: op.right_bp,
-				});
+				push_role_frame(
+					fork,
+					gss,
+					op.roles[op.roles.len() - 1],
+					Frame::PrattExpr {
+						rule,
+						min_bp: op.right_bp,
+					},
+				);
 				// Consume the tail tokens in order after the trigger (pushed reversed onto the stack).
 				for &tok in tail.iter().rev() {
-					push(t(tok));
+					push!(t(tok));
 				}
 			}
 		}
-		push(t(op.terminal));
+		push!(t(op.terminal));
+	}
+
+	fn push_role_frame<L: Language>(fork: &mut Fork<L>, gss: &mut StackGss, role: u32, frame: Frame) {
+		fork.stack = push_frame(gss, fork.stack, Frame::Sym(Symbol::RoleEnd(role)));
+		fork.stack = push_frame(gss, fork.stack, frame);
+		fork.stack = push_frame(gss, fork.stack, Frame::Sym(Symbol::RoleStart(role)));
 	}
 
 	/// Push the atom symbol of a Pratt rule.
@@ -1887,9 +1951,28 @@ where
 	FromKind: Fn(L::TokenKind) -> usize + Copy,
 	ToKind: Fn(usize) -> L::SyntaxKind,
 {
+	let (tree, diagnostics) = parse_fragment_tree(table, source, rule, token_id, rule_kind);
+	(tree.root().clone(), diagnostics)
+}
+
+/// Parses a standalone rule while retaining its parser role-boundary sidecar.
+///
+/// Generated typed AST constructors use this form. Green-only callers can use
+/// [`parse_fragment`] and deliberately discard the sidecar.
+#[doc(hidden)]
+pub fn parse_fragment_tree<L, FromKind, ToKind>(
+	table: &ParseTable,
+	source: &str,
+	rule: usize,
+	token_id: FromKind,
+	rule_kind: ToKind,
+) -> (SyntaxTree<L>, Vec<crate::builder::Diagnostic>)
+where
+	L: Language,
+	FromKind: Fn(L::TokenKind) -> usize + Copy,
+	ToKind: Fn(usize) -> L::SyntaxKind,
+{
 	let src = Source::from(source);
 	let events = run::<L, _>(table, source.as_bytes(), &token_id, rule).unwrap_or_default();
-	let (tree, diagnostics) =
-		crate::builder::replay(&src, table.trivia_policy(), &events, token_id, rule_kind);
-	(tree.root().clone(), diagnostics)
+	crate::builder::replay(&src, table.trivia_policy(), &events, token_id, rule_kind)
 }

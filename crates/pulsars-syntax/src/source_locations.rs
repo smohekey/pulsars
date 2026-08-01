@@ -2,7 +2,7 @@ use std::{fmt, ops::Range, sync::Arc};
 
 use crate::{content::ContentEncoder, SyntaxContentId};
 
-const RANGES_CONTENT_DOMAIN: &[u8] = b"source-location-ranges/v1";
+const RANGES_CONTENT_DOMAIN: &[u8] = b"source-location-ranges/v2";
 
 /// Fingerprint of one generated syntax schema.
 ///
@@ -117,6 +117,44 @@ impl SyntaxAnchor {
 	}
 }
 
+/// A source insertion point within one grammar-named role.
+///
+/// `index` is the semantic collection boundary: zero is before the first
+/// element and the collection length is the append position. Singular roles
+/// use zero.
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct SyntaxInsertion {
+	owner: SyntaxAnchor,
+	role: SyntaxRoleId,
+	index: u32,
+}
+
+impl SyntaxInsertion {
+	/// Constructs an insertion point under `owner`.
+	#[must_use]
+	pub const fn new(owner: SyntaxAnchor, role: SyntaxRoleId, index: u32) -> Self {
+		Self { owner, role, index }
+	}
+
+	/// Logical syntax occurrence that owns the role.
+	#[must_use]
+	pub const fn owner(&self) -> &SyntaxAnchor {
+		&self.owner
+	}
+
+	/// Generated identity of the role receiving the insertion.
+	#[must_use]
+	pub const fn role(&self) -> SyntaxRoleId {
+		self.role
+	}
+
+	/// Semantic boundary within the role.
+	#[must_use]
+	pub const fn index(&self) -> u32 {
+		self.index
+	}
+}
+
 /// A resolved current source location.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SourceLocation<'a, SourceId> {
@@ -147,6 +185,7 @@ pub struct SourceLocations<SourceId> {
 	schema: SyntaxSchemaFingerprint,
 	source: SourceId,
 	entries: Arc<[(SyntaxAnchor, Range<usize>)]>,
+	insertions: Arc<[(SyntaxInsertion, Range<usize>)]>,
 }
 
 impl<SourceId> SourceLocations<SourceId> {
@@ -183,7 +222,32 @@ impl<SourceId> SourceLocations<SourceId> {
 			schema,
 			source,
 			entries: unique.into(),
+			insertions: Arc::from([]),
 		}
+	}
+
+	/// Constructs a snapshot with both occurrences and parser-derived insertion points.
+	#[doc(hidden)]
+	#[must_use]
+	pub fn from_entries_and_insertions(
+		schema: SyntaxSchemaFingerprint,
+		source: SourceId,
+		entries: impl IntoIterator<Item = (SyntaxAnchor, Range<usize>)>,
+		insertions: impl IntoIterator<Item = (SyntaxInsertion, Range<usize>)>,
+	) -> Self {
+		let mut snapshot = Self::from_entries(schema, source, entries);
+		let mut insertions = insertions.into_iter().collect::<Vec<_>>();
+		insertions.sort_by(|left, right| left.0.cmp(&right.0));
+		insertions.dedup_by(|left, right| {
+			if left.0 == right.0 {
+				debug_assert_eq!(left.1, right.1);
+				true
+			} else {
+				false
+			}
+		});
+		snapshot.insertions = insertions.into();
+		snapshot
 	}
 
 	/// Syntax schema under which this snapshot was generated.
@@ -230,7 +294,44 @@ impl<SourceId> SourceLocations<SourceId> {
 			encoder.u64(range.start as u64);
 			encoder.u64(range.end as u64);
 		}
+		encoder.u64(self.insertions.len() as u64);
+		for (insertion, range) in self.insertions.iter() {
+			encoder.u64(insertion.owner.steps().len() as u64);
+			for step in insertion.owner.steps() {
+				encoder.u32(step.role.get());
+				encoder.u32(step.index);
+			}
+			encoder.u32(insertion.role.get());
+			encoder.u32(insertion.index);
+			encoder.u64(range.start as u64);
+			encoder.u64(range.end as u64);
+		}
 		encoder.finish()
+	}
+
+	/// Resolves a grammar-role insertion point after checking its syntax schema.
+	pub fn resolve_insertion(
+		&self,
+		schema: SyntaxSchemaFingerprint,
+		insertion: &SyntaxInsertion,
+	) -> Result<Option<SourceLocation<'_, SourceId>>, SyntaxSchemaMismatch> {
+		if self.schema != schema {
+			return Err(SyntaxSchemaMismatch {
+				expected: self.schema,
+				actual: schema,
+			});
+		}
+
+		let Ok(index) = self
+			.insertions
+			.binary_search_by(|(candidate, _)| candidate.cmp(insertion))
+		else {
+			return Ok(None);
+		};
+		Ok(Some(SourceLocation {
+			source: &self.source,
+			range: self.insertions[index].1.clone(),
+		}))
 	}
 
 	/// Resolves `anchor` after checking that its artifact uses this syntax schema.
@@ -328,5 +429,32 @@ mod tests {
 
 		assert_eq!(left.ranges_content_id(), reordered.ranges_content_id());
 		assert_ne!(left.ranges_content_id(), moved.ranges_content_id());
+	}
+
+	#[test]
+	fn insertion_ranges_are_schema_checked_and_content_addressed() {
+		let schema = SyntaxSchemaFingerprint::new([3; 32]);
+		let owner = SyntaxAnchor::root().child(SyntaxRoleId::new(1), 0);
+		let insertion = SyntaxInsertion::new(owner, SyntaxRoleId::new(2), 0);
+		let with_insertion = SourceLocations::from_entries_and_insertions(
+			schema,
+			"fixture",
+			[],
+			[(insertion.clone(), 7..7)],
+		);
+		let without_insertion = SourceLocations::from_entries(schema, "fixture", []);
+
+		assert_eq!(
+			with_insertion
+				.resolve_insertion(schema, &insertion)
+				.unwrap()
+				.unwrap()
+				.range(),
+			7..7
+		);
+		assert_ne!(
+			with_insertion.ranges_content_id(),
+			without_insertion.ranges_content_id()
+		);
 	}
 }

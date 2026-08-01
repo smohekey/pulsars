@@ -749,6 +749,8 @@ impl Language {
 			 impl SyntaxRole {\n\
 			 \t#[must_use]\n\
 			 \tpub const fn id(self) -> ::pulsars_syntax::SyntaxRoleId { match self {} }\n\
+			 \t#[must_use]\n\
+			 \tpub const fn from_id(_id: ::pulsars_syntax::SyntaxRoleId) -> Option<Self> { None }\n\
 			 }\n\n"
 				.to_owned()
 		} else {
@@ -780,6 +782,15 @@ impl Language {
 				})
 				.collect::<Vec<_>>()
 				.join(", ");
+			let from_ids = canonical_roles
+				.iter()
+				.enumerate()
+				.map(|(index, (owner, role))| {
+					let marker = format!("{}{}", pascal_case(owner), pascal_case(&role.name));
+					format!("{index} => Some(Self::{marker})")
+				})
+				.collect::<Vec<_>>()
+				.join(", ");
 			format!(
 				"/// Canonical schema-scoped identity of a generated syntax role.\n\
 				 #[repr(u32)]\n\
@@ -790,6 +801,11 @@ impl Language {
 				 \t#[must_use]\n\
 				 \tpub const fn id(self) -> ::pulsars_syntax::SyntaxRoleId {{\n\
 				 \t\t::pulsars_syntax::SyntaxRoleId::new(self as u32)\n\
+				 \t}}\n\
+				 \t/// Decodes a schema-scoped runtime identity.\n\
+				 \t#[must_use]\n\
+				 \tpub const fn from_id(id: ::pulsars_syntax::SyntaxRoleId) -> Option<Self> {{\n\
+				 \t\tmatch id.get() {{ {from_ids}, _ => None }}\n\
 				 \t}}\n\
 				 \t/// Returns the grammar-defined role name.\n\
 				 \t#[must_use]\n\
@@ -1144,6 +1160,16 @@ impl Language {
 				for role in rule_roles.iter() {
 					let marker = format!("{ty}{}", pascal_case(&role.name));
 					let id = format!("<roles::{marker} as ::pulsars_syntax::AstRole>::ID");
+					let boundary = format!("__pulsars_boundary_{marker}");
+					if role.cardinality != Cardinality::Many {
+						let _ = write!(
+							statements,
+							"\tlet {boundary} = next_role_boundary(&node.editor, {id}, boundary_cursors);\n\
+							 \tif let Some(range) = &{boundary} {{\n\
+							 \t\tinsertions.push((::pulsars_syntax::SyntaxInsertion::new(anchor.clone(), {id}, 0), range.start..range.start));\n\
+							 \t}}\n"
+						);
+					}
 					match &role.target {
 						RoleTarget::Rule(target) => {
 							let target_ty = pascal_case(target);
@@ -1151,13 +1177,28 @@ impl Language {
 							if role.cardinality == Cardinality::Many {
 								let offset = *ordinal.get(&format!("rule:{target_ty}")).unwrap_or(&0);
 								let _ = write!(
+									statements,
+									"\tlet __pulsars_len = matching_indices::<{target_ty}>(&node.editor, node.handle).len().saturating_sub({offset});\n\
+									 \tlet {boundary} = next_role_boundaries(&node.editor, {id}, __pulsars_len, boundary_cursors);\n\
+									 \tif let Some(range) = &{boundary} {{\n\
+									 \t\tinsertions.push((::pulsars_syntax::SyntaxInsertion::new(anchor.clone(), {id}, 0), range.start..range.start));\n\
+									 \t}}\n"
+								);
+								let _ = write!(
 										statements,
 										"\tfor (index, child) in children::<{target_ty}>(&node.editor, node.handle, {offset}).enumerate() {{\n\
 										 \t\tlet index = u32::try_from(index).expect(\"syntax role index exceeds u32\");\n\
 										 \t\tlet child_anchor = anchor.child({id}, index);\n\
-										 \t\t{target_collector}(&child, &child_anchor, entries);\n\
+										 \t\t{target_collector}(&child, &child_anchor, entries, insertions, boundary_cursors);\n\
 										 \t}}\n"
 									);
+								let _ = write!(
+									statements,
+									"\tif let Some(range) = &{boundary} {{\n\
+									 \tlet len = u32::try_from(__pulsars_len).expect(\"syntax role length exceeds u32\");\n\
+									 \tinsertions.push((::pulsars_syntax::SyntaxInsertion::new(anchor.clone(), {id}, len), range.end..range.end));\n\
+									 \t}}\n"
+								);
 							} else {
 								let count = ordinal.entry(format!("rule:{target_ty}")).or_insert(0);
 								let index = *count;
@@ -1166,7 +1207,7 @@ impl Language {
 										statements,
 										"\tif let Some(child) = nth_child::<{target_ty}>(&node.editor, node.handle, {index}) {{\n\
 										 \t\tlet child_anchor = anchor.child({id}, 0);\n\
-										 \t\t{target_collector}(&child, &child_anchor, entries);\n\
+										 \t\t{target_collector}(&child, &child_anchor, entries, insertions, boundary_cursors);\n\
 										 \t}}\n"
 									);
 							}
@@ -1174,12 +1215,27 @@ impl Language {
 						RoleTarget::Terminal(kind) => {
 							if role.cardinality == Cardinality::Many {
 								let _ = write!(
+									statements,
+									"\tlet __pulsars_len = token_spans(&node.editor, node.handle, {kind:?}).len();\n\
+									 \tlet {boundary} = next_role_boundaries(&node.editor, {id}, __pulsars_len, boundary_cursors);\n\
+									 \tif let Some(range) = &{boundary} {{\n\
+									 \t\tinsertions.push((::pulsars_syntax::SyntaxInsertion::new(anchor.clone(), {id}, 0), range.start..range.start));\n\
+									 \t}}\n"
+								);
+								let _ = write!(
 										statements,
 										"\tfor (index, range) in token_spans(&node.editor, node.handle, {kind:?}).into_iter().enumerate() {{\n\
 										 \t\tlet index = u32::try_from(index).expect(\"syntax role index exceeds u32\");\n\
 										 \t\tentries.push((anchor.child({id}, index), range));\n\
 										 \t}}\n"
 									);
+								let _ = write!(
+									statements,
+									"\tif let Some(range) = &{boundary} {{\n\
+									 \tlet len = u32::try_from(__pulsars_len).expect(\"syntax role length exceeds u32\");\n\
+									 \tinsertions.push((::pulsars_syntax::SyntaxInsertion::new(anchor.clone(), {id}, len), range.end..range.end));\n\
+									 \t}}\n"
+								);
 							} else {
 								let count = ordinal.entry(format!("tok:{kind}")).or_insert(0);
 								let index = *count;
@@ -1208,8 +1264,8 @@ impl Language {
 			}
 			let _ = write!(
 					location_collectors,
-					"\n#[allow(dead_code, non_snake_case)]\n\
-					 fn {collector}(node: &{ty}, anchor: &::pulsars_syntax::SyntaxAnchor, entries: &mut Vec<(::pulsars_syntax::SyntaxAnchor, std::ops::Range<usize>)>) {{\n\
+					"\n#[allow(clippy::ptr_arg, dead_code, non_snake_case, unused_variables)]\n\
+					 fn {collector}(node: &{ty}, anchor: &::pulsars_syntax::SyntaxAnchor, entries: &mut Vec<(::pulsars_syntax::SyntaxAnchor, std::ops::Range<usize>)>, insertions: &mut Vec<(::pulsars_syntax::SyntaxInsertion, std::ops::Range<usize>)>, boundary_cursors: &mut std::collections::HashMap<::pulsars_syntax::SyntaxRoleId, usize>) {{\n\
 					 \tlet Some((start, end)) = node.editor.borrow().span(node.handle) else {{ return; }};\n\
 					 \tentries.push((anchor.clone(), start..end));\n\
 					 {statements}}}\n"
@@ -1224,13 +1280,13 @@ impl Language {
 				.map(|member| {
 					let variant = pascal_case(member);
 					let member_collector = location_collector(member);
-					format!(" {ty}::{variant}(node) => {member_collector}(node, anchor, entries),")
+					format!(" {ty}::{variant}(node) => {member_collector}(node, anchor, entries, insertions, boundary_cursors),")
 				})
 				.collect::<String>();
 			let _ = write!(
 					location_collectors,
-					"\n#[allow(dead_code, non_snake_case)]\n\
-					 fn {collector}(node: &{ty}, anchor: &::pulsars_syntax::SyntaxAnchor, entries: &mut Vec<(::pulsars_syntax::SyntaxAnchor, std::ops::Range<usize>)>) {{\n\
+					"\n#[allow(clippy::ptr_arg, dead_code, non_snake_case, unused_variables)]\n\
+					 fn {collector}(node: &{ty}, anchor: &::pulsars_syntax::SyntaxAnchor, entries: &mut Vec<(::pulsars_syntax::SyntaxAnchor, std::ops::Range<usize>)>, insertions: &mut Vec<(::pulsars_syntax::SyntaxInsertion, std::ops::Range<usize>)>, boundary_cursors: &mut std::collections::HashMap<::pulsars_syntax::SyntaxRoleId, usize>) {{\n\
 					 \tmatch node {{{arms} }}\n\
 					 }}\n"
 				);
@@ -1244,8 +1300,10 @@ impl Language {
 				 pub fn source_locations<SourceId>(root: &{root_ty}, source: SourceId) -> ::pulsars_syntax::SourceLocations<SourceId> {{\n\
 				 \tlet anchor = ::pulsars_syntax::SyntaxAnchor::root();\n\
 				 \tlet mut entries = Vec::new();\n\
-				 \t{root_collector}(root, &anchor, &mut entries);\n\
-				 \t::pulsars_syntax::SourceLocations::from_entries(SYNTAX_SCHEMA_FINGERPRINT, source, entries)\n\
+				 \tlet mut insertions = Vec::new();\n\
+				 \tlet mut boundary_cursors = std::collections::HashMap::new();\n\
+				 \t{root_collector}(root, &anchor, &mut entries, &mut insertions, &mut boundary_cursors);\n\
+				 \t::pulsars_syntax::SourceLocations::from_entries_and_insertions(SYNTAX_SCHEMA_FINGERPRINT, source, entries, insertions)\n\
 				 }}\n"
 			);
 
@@ -1255,7 +1313,7 @@ impl Language {
 			 // Do not edit.\n\
 			 use std::marker::PhantomData;\n\
 			 use std::sync::LazyLock;\n\n\
-			 use pulsars_syntax::{{parse_fragment, Handle, Node, ParseTable, SharedEditor, SyntaxEditor, SyntaxKind}};\n\n\
+			 use pulsars_syntax::{{parse_fragment_tree, Handle, Node, ParseTable, SharedEditor, SyntaxEditor, SyntaxKind, SyntaxTree}};\n\n\
 			 {syntax_role_enum}\
 			 /// Canonical fingerprint of the generated syntax and role schema.\n\
 			 pub const SYNTAX_SCHEMA_FINGERPRINT: ::pulsars_syntax::SyntaxSchemaFingerprint =\n\
@@ -1291,8 +1349,8 @@ impl Language {
 			 /// Parse `source` as `rule` into a fresh standalone node, cast to `T`.\n\
 			 #[allow(dead_code)]\n\
 			 fn parse_as<T: AstNode<Kind = Kind, Editor = Editor>>(rule: usize, source: &str) -> Option<T> {{\n\
-			 \tlet (fragment, _diagnostics) = parse_fragment::<super::{prefix}, _, _>(&TABLE, source, rule, super::token_id, super::rule_kind);\n\
-			 \tlet mut editor = SyntaxEditor::new(fragment, &TABLE, super::token_id, super::rule_kind);\n\
+			 \tlet (tree, _diagnostics) = parse_fragment_tree::<super::{prefix}, _, _>(&TABLE, source, rule, super::token_id, super::rule_kind);\n\
+			 \tlet mut editor = SyntaxEditor::from_tree(tree, &TABLE, super::token_id, super::rule_kind);\n\
 			 \tlet handle = editor.root_handle();\n\
 			 \tlet editor: Editor = SharedEditor::new(editor);\n\
 			 \tT::cast(&editor, handle)\n}}\n\n\
@@ -1302,10 +1360,16 @@ impl Language {
 			 \tlet editor: Editor = SharedEditor::new(editor);\n\
 			 \t{root_ty}::cast(&editor, root)\n\
 			 }}\n\n\
+			 fn root_from_tree(tree: SyntaxTree<super::{prefix}>) -> Option<{root_ty}> {{\n\
+			 \tlet mut editor = SyntaxEditor::from_tree(tree, &TABLE, super::token_id, super::rule_kind);\n\
+			 \tlet root = editor.root_handle();\n\
+			 \tlet editor: Editor = SharedEditor::new(editor);\n\
+			 \t{root_ty}::cast(&editor, root)\n\
+			 }}\n\n\
 			 /// Parse `source` into a typed root and retain resilient parser diagnostics.\n\
 			 pub fn parse_with_diagnostics(source: &str) -> ({root_ty}, Vec<::pulsars_syntax::Diagnostic>) {{\n\
 			 \tlet (tree, diagnostics) = pulsars_syntax::parse::<super::{prefix}, _, _>(&TABLE, source, super::token_id, super::rule_kind);\n\
-			 \tlet root = root_from_node(tree.root().clone()).expect(\"root casts to the typed root node\");\n\
+			 \tlet root = root_from_tree(tree).expect(\"root casts to the typed root node\");\n\
 			 \t(root, diagnostics)\n\
 			 }}\n\n\
 			 /// Parse `source` into the typed root node, discarding resilient parser diagnostics.\n\
@@ -1330,6 +1394,32 @@ impl Language {
 			 #[allow(dead_code)]\n\
 			 fn green_of<T: AstNode<Kind = Kind, Editor = Editor>>(value: &T) -> Option<Node<super::{prefix}>> {{\n\
 			 \tSome(value.editor().borrow().resolve(value.handle())?.green().clone())\n}}\n\n\
+			 #[allow(dead_code)]\n\
+			 fn next_role_boundary(\n\
+			 \teditor: &Editor,\n\
+			 \trole: ::pulsars_syntax::SyntaxRoleId,\n\
+			 \tcursors: &mut std::collections::HashMap<::pulsars_syntax::SyntaxRoleId, usize>,\n\
+			 ) -> Option<std::ops::Range<usize>> {{\n\
+			 \tlet occurrence = *cursors.get(&role).unwrap_or(&0);\n\
+			 \tlet range = editor.borrow().role_boundary(role, occurrence)?;\n\
+			 \tcursors.insert(role, occurrence + 1);\n\
+			 \tSome(range)\n\
+}}\n\n\
+			 #[allow(dead_code)]\n\
+			 fn next_role_boundaries(\n\
+			 \teditor: &Editor,\n\
+			 \trole: ::pulsars_syntax::SyntaxRoleId,\n\
+			 \tcount: usize,\n\
+			 \tcursors: &mut std::collections::HashMap<::pulsars_syntax::SyntaxRoleId, usize>,\n\
+			 ) -> Option<std::ops::Range<usize>> {{\n\
+			 \tif count == 0 {{ return None; }}\n\
+			 \tlet mut combined = next_role_boundary(editor, role, cursors)?;\n\
+			 \tfor _ in 1..count {{\n\
+			 \t\tlet next = next_role_boundary(editor, role, cursors)?;\n\
+			 \t\tcombined.end = next.end;\n\
+			 \t}}\n\
+			 \tSome(combined)\n\
+}}\n\n\
 			 /// Green-child indices of `parent`'s syntax children of kind `kind`, in order.\n\
 			 #[allow(dead_code)]\n\
 			 fn matching_indices<T: AstNode<Kind = Kind, Editor = Editor>>(editor: &Editor, parent: Handle) -> Vec<usize> {{\n\

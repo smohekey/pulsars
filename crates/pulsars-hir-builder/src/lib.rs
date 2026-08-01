@@ -6,7 +6,7 @@
 
 use std::{
 	any::Any,
-	cell::RefCell,
+	cell::{Cell, RefCell},
 	collections::{HashMap, HashSet},
 	fmt,
 	marker::PhantomData,
@@ -114,6 +114,50 @@ pub fn category(members: impl LoweringMembers) -> Category {
 	}
 }
 
+/// Indefinite-article policy used when generated diagnostics name a target or capture.
+///
+/// [`Auto`](Self::Auto) is resolved while the plan is built. The result is
+/// presentation metadata and deliberately does not participate in HIR schema identity.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum Article {
+	/// Infer `a` or `an` from the language-defined name.
+	#[default]
+	Auto,
+	/// Always use `a`.
+	A,
+	/// Always use `an`.
+	An,
+	/// Do not prefix the name with an indefinite article.
+	None,
+}
+
+/// Article policy after build-time inference.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ResolvedArticle {
+	/// Use `a`.
+	A,
+	/// Use `an`.
+	An,
+	/// Use no article.
+	None,
+}
+
+fn resolve_article(policy: Article, name: &str) -> ResolvedArticle {
+	match policy {
+		Article::A => ResolvedArticle::A,
+		Article::An => ResolvedArticle::An,
+		Article::None => ResolvedArticle::None,
+		Article::Auto => {
+			let normalized = name.replace(['-', '_'], " ");
+			match in_definite::is_an(&normalized) {
+				in_definite::Is::An => ResolvedArticle::An,
+				in_definite::Is::A => ResolvedArticle::A,
+				in_definite::Is::None => ResolvedArticle::None,
+			}
+		}
+	}
+}
+
 /// A non-generic handle to one named lowering target.
 #[derive(Clone)]
 pub struct Lowering(Rc<LoweringData>);
@@ -129,6 +173,33 @@ impl Lowering {
 	#[must_use]
 	pub fn input_type(&self) -> AstTypeId {
 		self.0.input_type
+	}
+
+	/// Selects the article used when generated diagnostics name this target.
+	///
+	/// Recursive definitions may encounter the same lowering handle more than
+	/// once. Repeating one explicit policy is harmless; conflicting explicit
+	/// policies are reported when the plan is completed.
+	#[must_use]
+	pub fn article(self, article: Article) -> Self {
+		let current = self.0.article.get();
+		if article != Article::Auto {
+			if current == Article::Auto || current == article {
+				self.0.article.set(article);
+			} else {
+				CURRENT_PLAN.with(|context| {
+					context
+						.errors
+						.borrow_mut()
+						.push(HirError::ConflictingArticle {
+							target: self.name().to_owned(),
+							first: current,
+							second: article,
+						});
+				});
+			}
+		}
+		self
 	}
 
 	fn reference(&self) -> LoweringRef {
@@ -153,6 +224,7 @@ struct LoweringData {
 	name: String,
 	input_type: AstTypeId,
 	input_rust_name: &'static str,
+	article: Cell<Article>,
 	body: RefCell<Option<BodyKind>>,
 }
 
@@ -379,6 +451,7 @@ pub fn exact(spelling: impl Into<String>) -> Exact {
 /// Captures one sequence node narrowed to `T`.
 pub const fn capture<T: AstNode>() -> Capture<T> {
 	Capture {
+		article: Article::Auto,
 		_marker: PhantomData,
 	}
 }
@@ -386,6 +459,7 @@ pub const fn capture<T: AstNode>() -> Capture<T> {
 /// Captures the remainder of a node sequence, narrowing every item to `T`.
 pub const fn capture_many<T: AstNode>() -> CaptureMany<T> {
 	CaptureMany {
+		article: Article::Auto,
 		_marker: PhantomData,
 	}
 }
@@ -432,10 +506,17 @@ impl Exact {
 /// A typed singular node capture.
 #[must_use]
 pub struct Capture<T: AstNode> {
+	article: Article,
 	_marker: PhantomData<fn() -> T>,
 }
 
 impl<T: AstNode> Capture<T> {
+	/// Selects the article used when a diagnostic describes this capture.
+	pub const fn article(mut self, article: Article) -> Self {
+		self.article = article;
+		self
+	}
+
 	/// Commits the target after this typed capture matches.
 	pub const fn commit(self) -> Committed<Self> {
 		Committed(self)
@@ -445,10 +526,17 @@ impl<T: AstNode> Capture<T> {
 /// A typed capture of the remaining sequence nodes.
 #[must_use]
 pub struct CaptureMany<T: AstNode> {
+	article: Article,
 	_marker: PhantomData<fn() -> T>,
 }
 
 impl<T: AstNode> CaptureMany<T> {
+	/// Selects the article used when a diagnostic describes this capture.
+	pub const fn article(mut self, article: Article) -> Self {
+		self.article = article;
+		self
+	}
+
 	/// Commits the target after this remaining-node capture matches.
 	pub const fn commit(self) -> Committed<Self> {
 		Committed(self)
@@ -563,6 +651,7 @@ where
 				source_type: Target::AST_TYPE,
 				source_rust_name: Target::RUST_NAME,
 				cardinality: Cardinality::One,
+				article: self.article,
 				commit: false,
 			},
 			CaptureCons(
@@ -603,6 +692,7 @@ where
 				source_type: Target::AST_TYPE,
 				source_rust_name: Target::RUST_NAME,
 				cardinality: Cardinality::Many,
+				article: self.article,
 				commit: false,
 			},
 			CaptureCons(
@@ -890,6 +980,7 @@ pub enum PatternElementExpression {
 		source_type: AstTypeId,
 		source_rust_name: &'static str,
 		cardinality: Cardinality,
+		article: Article,
 		commit: bool,
 	},
 }
@@ -1169,6 +1260,7 @@ impl PlanContext {
 			name: name.clone(),
 			input_type: T::AST_TYPE,
 			input_rust_name: T::RUST_NAME,
+			article: Cell::new(Article::Auto),
 			body: RefCell::new(None),
 		}));
 
@@ -1446,6 +1538,7 @@ fn resolve_target(
 
 	Ok(Target {
 		name: target.name().to_owned(),
+		article: resolve_article(target.0.article.get(), target.name()),
 		input_type: target.input_type(),
 		input_rust_name: target.0.input_rust_name.to_owned(),
 		recognition,
@@ -1479,6 +1572,7 @@ fn resolve_recognition(
 				source_type,
 				source_rust_name,
 				cardinality,
+				article,
 				commit,
 			} => {
 				if *cardinality == Cardinality::Many && index + 1 != expression.elements.len() {
@@ -1493,6 +1587,7 @@ fn resolve_recognition(
 					source_type: *source_type,
 					source_rust_name: (*source_rust_name).to_owned(),
 					cardinality: *cardinality,
+					article: resolve_article(*article, source_type.name),
 					commit: *commit,
 				}
 			}
@@ -2030,6 +2125,8 @@ pub struct TargetId(pub usize);
 pub struct Target {
 	/// Language-defined output target name.
 	pub name: String,
+	/// Resolved article used only by generated presentation vocabulary.
+	pub article: ResolvedArticle,
 	/// Stable generated input syntax type.
 	pub input_type: AstTypeId,
 	/// Exact generated Rust identifier for the input syntax type.
@@ -2098,6 +2195,8 @@ pub enum PatternElement {
 		source_rust_name: String,
 		/// One item or the complete remaining suffix.
 		cardinality: Cardinality,
+		/// Resolved article used only by generated presentation vocabulary.
+		article: ResolvedArticle,
 		/// Whether a successful capture commits the target.
 		commit: bool,
 	},
@@ -2269,6 +2368,16 @@ pub enum HirError {
 	/// A target name was empty.
 	#[error("a lowering target name cannot be empty")]
 	EmptyTargetName,
+	/// A recursive lowering handle selected two different explicit articles.
+	#[error("lowering target `{target}` selects conflicting articles {first:?} and {second:?}")]
+	ConflictingArticle {
+		/// Target whose presentation policy conflicts.
+		target: String,
+		/// First explicit policy.
+		first: Article,
+		/// Later explicit policy.
+		second: Article,
+	},
 	/// A field name was empty.
 	#[error("target `{target}` has an empty field name")]
 	EmptyFieldName {

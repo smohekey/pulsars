@@ -16,7 +16,10 @@ use std::{
 	sync::{Arc, RwLock},
 };
 
-use crate::{parse_fragment, Cursor, Language, Node, ParseTable, Token};
+use crate::{
+	parse_fragment, role_boundaries::RoleBoundaries, Cursor, Language, Node, ParseTable,
+	SyntaxRoleId, SyntaxTree, Token,
+};
 
 /// A stable handle into a [`SyntaxEditor`]'s tree. Cheap to copy; valid until the
 /// tree is edited in a way that removes the node it names.
@@ -29,6 +32,7 @@ where
 	L: Language,
 {
 	root: Node<L>,
+	role_boundaries: RoleBoundaries,
 	/// `paths[h.0]` is the green-child path from the root to handle `h`, or `None`
 	/// once that node has been removed.
 	paths: Vec<Option<Vec<usize>>>,
@@ -97,6 +101,26 @@ where
 	) -> Self {
 		Self {
 			root,
+			role_boundaries: RoleBoundaries::default(),
+			paths: Vec::new(),
+			table,
+			token_id,
+			rule_kind,
+		}
+	}
+
+	/// Wraps a complete parsed tree, retaining its out-of-band role boundaries.
+	#[must_use]
+	pub fn from_tree(
+		tree: SyntaxTree<L>,
+		table: &'t ParseTable,
+		token_id: fn(L::TokenKind) -> usize,
+		rule_kind: fn(usize) -> L::SyntaxKind,
+	) -> Self {
+		let (root, role_boundaries) = tree.into_parts();
+		Self {
+			root,
+			role_boundaries,
 			paths: Vec::new(),
 			table,
 			token_id,
@@ -159,6 +183,17 @@ where
 		Some(self.resolve(handle)?.span())
 	}
 
+	/// Resolves one parser-recorded occurrence of a grammar role.
+	#[doc(hidden)]
+	#[must_use]
+	pub fn role_boundary(
+		&self,
+		role: SyntaxRoleId,
+		occurrence: usize,
+	) -> Option<std::ops::Range<usize>> {
+		self.role_boundaries.resolve(&self.root, role, occurrence)
+	}
+
 	/// How many (green) children the node has (0 for a token).
 	pub fn child_count(&self, handle: Handle) -> Option<usize> {
 		Some(self.resolve(handle)?.children().len())
@@ -201,6 +236,7 @@ where
 			return false;
 		};
 		self.root = cursor.replace(replacement).green().clone();
+		self.role_boundaries = RoleBoundaries::default();
 		true
 	}
 
@@ -232,7 +268,12 @@ where
 			return false;
 		};
 		let replacement = Node::Token(Token::new(token.kind(), text));
-		self.replace_with_node(handle, replacement)
+		let role_boundaries = self.role_boundaries.clone();
+		let replaced = self.replace_with_node(handle, replacement);
+		if replaced {
+			self.role_boundaries = role_boundaries;
+		}
+		replaced
 	}
 
 	/// Insert `child` at index `i` under `parent`, rebasing later siblings.
@@ -242,6 +283,7 @@ where
 		let cursor = self.resolve(parent)?;
 		let i = i.min(cursor.children().len());
 		self.root = cursor.insert_child(i, child).green().clone();
+		self.role_boundaries = RoleBoundaries::default();
 		self.rebase_insert(&parent_path, i);
 
 		let mut path = parent_path;
@@ -286,6 +328,7 @@ where
 			return false;
 		}
 		self.root = cursor.remove_child(i).green().clone();
+		self.role_boundaries = RoleBoundaries::default();
 		self.rebase_remove(&parent_path, i);
 		true
 	}

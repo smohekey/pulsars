@@ -32,10 +32,10 @@ fn check(name: &str, source: &str, expected: &str) {
 
 #[test]
 fn the_generated_language_is_unchanged() {
-	check("arithmetic.rs", LANGUAGE, "940bad84d8d4c41b");
+	check("arithmetic.rs", LANGUAGE, "fda3ad9d5210efdc");
 }
 
 #[test]
 fn the_generated_ast_is_unchanged() {
-	check("arithmetic_ast.rs", AST, "2672c6fc741a6b94");
+	check("arithmetic_ast.rs", AST, "902d1477650ff621");
 }

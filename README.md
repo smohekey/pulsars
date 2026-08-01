@@ -26,6 +26,7 @@ lowering code, then compose compiler stages as pull-driven incremental queries.
 | [`pulsars-syntax-builder`](crates/pulsars-syntax-builder) | the grammar DSL and code generator (a `build.rs` dependency) |
 | [`pulsars-hir`](crates/pulsars-hir) | runtime support for generated HIR values, semantic identity, diagnostics, and provenance |
 | [`pulsars-hir-builder`](crates/pulsars-hir-builder) | typed lowering-plan builder and direct HIR/lowering code generator (a `build.rs` dependency) |
+| [`pulsars-presentation-miette`](crates/pulsars-presentation-miette) | optional owned `miette::Diagnostic` presentation for generated lowering diagnostics |
 | [`pulsars-compiler`](crates/pulsars-compiler) | language-neutral incremental queries, artifacts, revisions, services, caching, and persistence contracts |
 | [`pulsars-compiler-gitana`](crates/pulsars-compiler-gitana) | optional Gitana-backed durable compiler storage using namespaced, path-copied Git trees |
 
@@ -113,6 +114,28 @@ HIR generation follows the same `build.rs` pattern as grammar generation. A lowe
 one string-named definition per output target, while its matching and construction inputs are
 statically constrained by the generated AST types. The builder emits conventional concrete HIR
 types and direct lowering functions into `OUT_DIR`.
+
+Generated lowering diagnostics remain structured, cached artifacts containing logical syntax
+anchors rather than byte spans or rendered English. The generated zero-sized `hir::Vocabulary`
+maps their schema-scoped IDs back to the names already used by the grammar and lowering plan.
+`pulsars-presentation-miette` combines that vocabulary with current source text and generated
+source locations:
+
+```rust
+use pulsars_presentation_miette::{HirPresenter, PresentationContext};
+
+let context = PresentationContext::new("main.lang", source, locations);
+let diagnostics = HirPresenter::<hir::Vocabulary>::present_all(
+    &lowering_diagnostics,
+    &context,
+)?;
+```
+
+The adapter returns owned diagnostics and neither renders nor logs them. Applications choose their
+own miette handler. Automatic messages omit diagnostic codes; compiler authors can build custom
+presentations with `presentation()` and `label()`. Lowering target and typed-capture articles are
+inferred at build time and can be steered with `.article(Article::A)`, `.article(Article::An)`, or
+`.article(Article::None)`.
 
 The incremental layer is independent of syntax and HIR. A language registers async resolvers for
 exact typed query shapes such as `Source -> ParsedModule`, `ParsedModule -> HirModule`, and

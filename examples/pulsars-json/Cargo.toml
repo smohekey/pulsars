@@ -12,6 +12,8 @@ pulsars-syntax = { version = "0.1.0", path = "../../crates/pulsars-syntax" }
 pulsars-syntax-builder = { version = "0.1.0", path = "../../crates/pulsars-syntax-builder" }
 
 [dev-dependencies]
+miette = { version = "7.6.0", default-features = false }
 pulsars-hir = { version = "0.1.0", path = "../../crates/pulsars-hir" }
 pulsars-hir-builder = { version = "0.1.0", path = "../../crates/pulsars-hir-builder" }
+pulsars-presentation-miette = { version = "0.1.0", path = "../../crates/pulsars-presentation-miette" }
 trybuild = "1.0.118"

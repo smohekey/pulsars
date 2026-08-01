@@ -37,6 +37,7 @@ mod metadata;
 mod node;
 mod non_trivial;
 mod pratt;
+mod role_boundaries;
 mod role_source;
 mod serialize;
 mod source;
@@ -59,7 +60,7 @@ pub use self::{
 	cache::Cache,
 	content::{diagnostics_content_id, SyntaxContentId},
 	cursor::Cursor,
-	driver::{parse, parse_fragment, token_ids},
+	driver::{parse, parse_fragment, parse_fragment_tree, token_ids},
 	editor::{Handle, SharedEditor, SyntaxEditor},
 	erased::ErasedNode,
 	language::Language,
@@ -77,8 +78,8 @@ pub use self::{
 	serialize::{deserialize_tree, serialize_tree, SerializeError},
 	source::Source,
 	source_locations::{
-		SourceLocation, SourceLocations, SyntaxAnchor, SyntaxRoleId, SyntaxSchemaFingerprint,
-		SyntaxSchemaMismatch, SyntaxStep,
+		SourceLocation, SourceLocations, SyntaxAnchor, SyntaxInsertion, SyntaxRoleId,
+		SyntaxSchemaFingerprint, SyntaxSchemaMismatch, SyntaxStep,
 	},
 	strip::{strip_trivia, strip_trivia_in},
 	symbol::Symbol,

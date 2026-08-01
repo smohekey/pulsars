@@ -1,8 +1,8 @@
 use pulsars_hir_builder::{
-	capture_many, category, exact, lowering, named, syntax, unit, with_config, AstNode, AstRole,
-	AstTypeId, Cardinality, FailurePolicy, FieldValue, HirError, HirGenerateError, Input, Lowering,
-	LoweringPlan, Many, NoMatchPolicy, NodeRoleTarget, One, Optional, Outcome, PatternElement,
-	RoleSource, SequenceItem, TargetDefinition, TokenRoleTarget, Tokens,
+	capture_many, category, exact, lowering, named, syntax, unit, with_config, Article, AstNode,
+	AstRole, AstTypeId, Cardinality, FailurePolicy, FieldValue, HirError, HirGenerateError, Input,
+	Lowering, LoweringPlan, Many, NoMatchPolicy, NodeRoleTarget, One, Optional, Outcome,
+	PatternElement, RoleSource, SequenceItem, TargetDefinition, TokenRoleTarget, Tokens,
 };
 use pulsars_syntax::{Handle, Language, Syntax, SyntaxKind, TokenKind, TokenMode};
 
@@ -1085,6 +1085,9 @@ fn generates_conventional_types_with_one_recursive_root() {
 	assert!(source.contains("pub enum HirField"));
 	assert!(source.contains("pub const fn id(self) -> ::pulsars_hir::HirTargetId"));
 	assert!(source.contains("pub const fn id(self) -> ::pulsars_hir::HirFieldId"));
+	assert_eq!(source.matches("pub const fn from_id(").count(), 2);
+	assert!(source.contains("pub struct Vocabulary"));
+	assert!(source.contains("impl ::pulsars_hir::DiagnosticVocabulary for Vocabulary"));
 	assert!(source.contains("fn __pulsars_lower_program("));
 	assert!(source.contains("fn __pulsars_lower_application("));
 	assert!(source.contains("::pulsars_syntax::RoleSource<"));
@@ -1092,6 +1095,48 @@ fn generates_conventional_types_with_one_recursive_root() {
 	assert!(!source.contains("HashMap"));
 	assert!(!source.contains("dynamic target"));
 	assert!(!source.contains("interpreter"));
+}
+
+#[test]
+fn article_metadata_is_inferred_but_does_not_change_schema_identity() {
+	fn automatic() -> Lowering {
+		lowering("expression", |_input: Input<ast::Program>| unit())
+	}
+	fn overridden() -> Lowering {
+		lowering("expression", |_input: Input<ast::Program>| unit()).article(Article::A)
+	}
+
+	let automatic = LoweringPlan::build((), |hir| hir.name("fixture").root(automatic())).unwrap();
+	let overridden = LoweringPlan::build((), |hir| hir.name("fixture").root(overridden())).unwrap();
+
+	assert_eq!(
+		automatic.schema_fingerprint(),
+		overridden.schema_fingerprint()
+	);
+	assert!(automatic
+		.generate()
+		.unwrap()
+		.contains("::pulsars_hir::Article::An"));
+	assert!(overridden
+		.generate()
+		.unwrap()
+		.contains("::pulsars_hir::Article::A"));
+}
+
+#[test]
+fn recursive_handles_reject_conflicting_explicit_articles() {
+	fn expression() -> Lowering {
+		lowering("expression", |_input: Input<ast::Program>| unit()).article(Article::A)
+	}
+
+	let error = LoweringPlan::build((), |hir| {
+		let root = expression();
+		let _ = expression().article(Article::An);
+		hir.name("fixture").root(root)
+	})
+	.unwrap_err();
+
+	assert!(matches!(error, HirError::ConflictingArticle { .. }));
 }
 
 #[test]

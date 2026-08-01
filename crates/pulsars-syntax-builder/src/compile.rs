@@ -4,6 +4,7 @@ use fxhash::FxHashMap;
 
 use crate::{
 	expression::{OperatorPosition, Pratt},
+	roles::resolve_roles,
 	terminal::DEFAULT_MODE,
 	Conflict, Expression, Guard, LanguageError, LedForm, ParseTable, PrattAtom, PrattLed,
 	PrattPrefix, PrattSpec, Predicate, Rule, Symbol, Terminal, TriviaPolicy,
@@ -181,6 +182,7 @@ struct Compiler {
 	/// `terminal_predicate[terminal] = Some(predicate)` for a zero-width assertion, `None`
 	/// otherwise — the guard the driver evaluates against the lookahead.
 	terminal_predicate: Vec<Option<Predicate>>,
+	role_ids: FxHashMap<(String, String), u32>,
 }
 
 impl Compiler {
@@ -246,6 +248,21 @@ impl Compiler {
 			recovery_sets.push(recovery);
 		}
 
+		let mut canonical_roles = resolve_roles(rules)
+			.into_iter()
+			.flat_map(|(owner, roles)| {
+				roles
+					.into_iter()
+					.map(move |role| (owner.clone(), role.name))
+			})
+			.collect::<Vec<_>>();
+		canonical_roles.sort();
+		let role_ids = canonical_roles
+			.into_iter()
+			.enumerate()
+			.map(|(index, role)| (role, index as u32))
+			.collect();
+
 		Self {
 			terminal_idx,
 			terminal_names,
@@ -263,6 +280,7 @@ impl Compiler {
 			terminal_member_contextual,
 			terminal_assertion,
 			terminal_predicate,
+			role_ids,
 			mode_index,
 			rule_mode_name,
 		}
@@ -294,11 +312,17 @@ impl Compiler {
 			let terminal = self.terminal_idx[op.terminal.value()];
 			let node_rule = self.rule_idx[&op.node.key()];
 			let term = |t: &Terminal| self.terminal_idx[t.value()];
+			let roles = op
+				.roles
+				.iter()
+				.map(|role| self.role_ids[&(op.node.name().to_owned(), role.name.clone())])
+				.collect::<Vec<_>>();
 			match &op.operator_position {
 				OperatorPosition::Prefix { right_bp } => prefix.push(PrattPrefix {
 					terminal,
 					right_bp: *right_bp,
 					node_rule,
+					roles: [roles[0], roles[1]],
 				}),
 				OperatorPosition::Infix { left_bp, right_bp } => led.push(PrattLed {
 					terminal,
@@ -307,6 +331,7 @@ impl Compiler {
 					node_rule,
 					form: LedForm::Infix,
 					guard: None,
+					roles: roles.clone(),
 				}),
 				OperatorPosition::Postfix { left_bp, guard } => led.push(PrattLed {
 					terminal,
@@ -315,6 +340,7 @@ impl Compiler {
 					node_rule,
 					form: LedForm::Postfix,
 					guard: guard.as_ref().map(|g| lower_guard(g, &self.terminal_idx)),
+					roles: roles.clone(),
 				}),
 				OperatorPosition::Ternary {
 					left_bp,
@@ -331,6 +357,7 @@ impl Compiler {
 						mid: self.rule_idx[&mid.key()],
 					},
 					guard: None,
+					roles: roles.clone(),
 				}),
 				OperatorPosition::Index { left_bp, close } => led.push(PrattLed {
 					terminal,
@@ -339,6 +366,7 @@ impl Compiler {
 					node_rule,
 					form: LedForm::Index { close: term(close) },
 					guard: None,
+					roles: roles.clone(),
 				}),
 				OperatorPosition::Call {
 					left_bp,
@@ -354,6 +382,7 @@ impl Compiler {
 						close: term(close),
 					},
 					guard: None,
+					roles: roles.clone(),
 				}),
 				OperatorPosition::Member { left_bp, name } => led.push(PrattLed {
 					terminal,
@@ -362,6 +391,7 @@ impl Compiler {
 					node_rule,
 					form: LedForm::Member { name: term(name) },
 					guard: None,
+					roles: roles.clone(),
 				}),
 				OperatorPosition::OptionalIndex { left_bp, close } => led.push(PrattLed {
 					terminal,
@@ -370,6 +400,7 @@ impl Compiler {
 					node_rule,
 					form: LedForm::OptionalIndex { close: term(close) },
 					guard: None,
+					roles: roles.clone(),
 				}),
 				OperatorPosition::TailRule { left_bp, rule } => led.push(PrattLed {
 					terminal,
@@ -380,6 +411,7 @@ impl Compiler {
 						rule: self.rule_idx[&rule.key()],
 					},
 					guard: None,
+					roles: roles.clone(),
 				}),
 				OperatorPosition::InfixSeq {
 					left_bp,
@@ -394,6 +426,7 @@ impl Compiler {
 						tail: tail.iter().map(term).collect(),
 					},
 					guard: None,
+					roles: roles.clone(),
 				}),
 			}
 		}
@@ -406,7 +439,11 @@ impl Compiler {
 	/// attaches the offending rule name).
 	///
 	/// [`normalize_body`]: Self::normalize_body
-	fn normalize(&mut self, expr: &Expression) -> Result<Vec<Vec<Symbol>>, LanguageError> {
+	fn normalize(
+		&mut self,
+		expr: &Expression,
+		owner: &str,
+	) -> Result<Vec<Vec<Symbol>>, LanguageError> {
 		Ok(match expr {
 			Expression::Terminal(t) => {
 				vec![vec![Symbol::Terminal(self.terminal_idx[t.value()])]]
@@ -417,7 +454,19 @@ impl Compiler {
 			Expression::Rule(r) => {
 				vec![vec![Symbol::NonTerminal(self.rule_idx[&r.key()])]]
 			}
-			Expression::Named(_, _, inner) => self.normalize(inner)?,
+			Expression::Named(name, _, inner) => {
+				let role = self.role_ids[&(owner.to_owned(), name.clone())];
+				self
+					.normalize(inner, owner)?
+					.into_iter()
+					.map(|symbols| {
+						std::iter::once(Symbol::RoleStart(role))
+							.chain(symbols)
+							.chain(std::iter::once(Symbol::RoleEnd(role)))
+							.collect()
+					})
+					.collect()
+			}
 			Expression::Optional { inner, greedy } => {
 				// Introduce a synthetic rule:  O = inner | ε.
 				//
@@ -436,7 +485,7 @@ impl Compiler {
 				// reads it to drop the ε reading when `inner`'s first token is present.
 				self.rule_greedy.push(*greedy);
 
-				let mut prods = self.normalize(inner)?;
+				let mut prods = self.normalize(inner, owner)?;
 				prods.push(Vec::new()); // ε
 
 				self.rule_prods[s] = prods;
@@ -446,7 +495,7 @@ impl Compiler {
 			Expression::Alternate(arms) | Expression::Category(arms) => {
 				let mut alts = Vec::new();
 				for arm in arms {
-					alts.extend(self.normalize(arm)?);
+					alts.extend(self.normalize(arm, owner)?);
 				}
 				alts
 			}
@@ -455,7 +504,7 @@ impl Compiler {
 				// set of prefix sequences.
 				let mut result: Vec<Vec<Symbol>> = vec![Vec::new()];
 				for part in parts {
-					let part_alts = self.normalize(part)?;
+					let part_alts = self.normalize(part, owner)?;
 					let mut next = Vec::with_capacity(result.len() * part_alts.len());
 					for prefix in &result {
 						for alt in &part_alts {
@@ -478,7 +527,7 @@ impl Compiler {
 				self.rule_transparent.push(true);
 				self.rule_greedy.push(false);
 
-				let inner_alts = self.normalize(inner)?;
+				let inner_alts = self.normalize(inner, owner)?;
 				let mut prods: Vec<Vec<Symbol>> = inner_alts
 					.into_iter()
 					.map(|mut syms| {
@@ -510,7 +559,7 @@ impl Compiler {
 		expr: &Expression,
 		rule_name: &str,
 	) -> Result<Vec<Vec<Symbol>>, LanguageError> {
-		self.normalize(expr).map_err(|e| match e {
+		self.normalize(expr, rule_name).map_err(|e| match e {
 			LanguageError::NestedPratt(_) => LanguageError::NestedPratt(rule_name.to_owned()),
 			other => other,
 		})
@@ -904,6 +953,7 @@ fn first_of_prod(
 					return (false, tokens);
 				}
 			}
+			Symbol::RoleStart(_) | Symbol::RoleEnd(_) => {}
 		}
 	}
 	(true, tokens)

@@ -1,4 +1,4 @@
-use crate::{Cursor, Language, Node};
+use crate::{role_boundaries::RoleBoundaries, Cursor, Language, Node};
 
 /// A parsed lossless syntax tree: the green root plus the means to walk it.
 pub struct SyntaxTree<L>
@@ -6,6 +6,7 @@ where
 	L: Language + ?Sized,
 {
 	root: Node<L>,
+	pub(crate) role_boundaries: RoleBoundaries,
 }
 
 impl<L> SyntaxTree<L>
@@ -13,7 +14,21 @@ where
 	L: Language + ?Sized,
 {
 	pub fn new(root: Node<L>) -> Self {
-		Self { root }
+		Self {
+			root,
+			role_boundaries: RoleBoundaries::default(),
+		}
+	}
+
+	pub(crate) fn with_role_boundaries(root: Node<L>, role_boundaries: RoleBoundaries) -> Self {
+		Self {
+			root,
+			role_boundaries,
+		}
+	}
+
+	pub(crate) fn into_parts(self) -> (Node<L>, RoleBoundaries) {
+		(self.root, self.role_boundaries)
 	}
 
 	pub fn root(&self) -> &Node<L> {

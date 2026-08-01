@@ -2408,11 +2408,11 @@ The compiler core consumes identity defined by the typed artifact. Whether a der
 persisted directly or reconstructed from its exact CST dependency remains a storage-contract
 decision.
 
-Generated AST values share their editor through the Pulsars-owned `SharedEditor`, backed initially
-by `Arc<Mutex<SyntaxEditor>>`. They are therefore `Send + Sync` artifact values rather than
-imposing a single-threaded boundary on the compiler layer. The wrapper uses exclusive access
-because even role traversal currently mints stable handles; its opaque guard permits a later
-reader/writer split without exposing the lock implementation in every generated language.
+Generated AST values share their editor through the Pulsars-owned `SharedEditor`, backed by
+`Arc<RwLock<SyntaxEditor>>`. They are therefore `Send + Sync` artifact values rather than imposing
+a single-threaded boundary on the compiler layer. Generated operations use `borrow()` for reads
+and `borrow_mut()` only when minting handles or editing, without exposing the lock implementation
+in every generated language.
 
 Semantic artifacts, provenance, source locations, and rendered diagnostics must be independently
 addressable. In particular, a trivia-only edit may leave canonical syntax and semantic HIR
@@ -2420,11 +2420,25 @@ unchanged while updating the source-location map. Semantic dependents can then r
 diagnostic presentation can resolve existing origin references against current spans. A cache
 entry that stores only semantic HIR must not claim to preserve source locations.
 
-Pulsars should provide built-in `miette` integration as a separate optional adapter crate, not as a
-compiler-core dependency or feature. The adapter combines a compiler-owned diagnostic, current
+Pulsars provides built-in `miette` integration in the separate optional
+`pulsars-presentation-miette` crate, not as a compiler-core dependency or feature. The adapter
+combines generated structured lowering diagnostics, their generated `Vocabulary`, current
 `SourceLocations`, and current source text to produce owned `miette::Diagnostic` values with
 resolved labels and presentation metadata. Cached diagnostics continue to contain stable anchors,
-not `miette::SourceSpan` values.
+not `miette::SourceSpan` values. Parser diagnostic presentation remains a later language-facing
+layer.
+
+Grammar-named roles compile to zero-width parser actions. Replay retains their boundaries as
+significant-token coordinates in a `SyntaxTree`/`SyntaxEditor` sidecar, outside green-node content
+identity. Generated location traversal turns those boundaries into `SyntaxInsertion` entries, so a
+missing role can point between tokens and trivia-only changes recompute the current byte offset.
+Bare green syntax and structurally edited trees without a trustworthy sidecar simply omit the
+insertion label rather than guessing.
+
+The lowering builder also resolves presentation articles at build time. `Article::Auto` normalizes
+hyphens and underscores before selecting `a` or `an`; explicit `A`, `An`, and `None` policies can
+override it on targets and typed captures. Generated vocabulary contains the resolved display
+metadata, but article policy is excluded from semantic HIR schema identity.
 
 The adapter neither logs nor renders automatically and does not enable `miette`'s `fancy` feature.
 The top-level application selects graphical, narratable, JSON, or custom report handling. Keeping
@@ -2684,7 +2698,8 @@ Add, in that order:
 3. typed source-backed targets and removal of token-to-scalar construction; **implemented as
    Stage 5.2**
 4. generated named-action traits, only after a concrete structural case requires them;
-5. named language diagnostics, labels, and presentation metadata;
+5. generated structural lowering vocabulary and optional miette presentation; **implemented as
+   Stage 5.3** (language-authored diagnostic declarations remain deferred);
 6. explicit provenance overrides for actions and HIR transformations; and
 7. any recovery combinators motivated by real structural-matching cases beyond the Stage 4b
    category policies.

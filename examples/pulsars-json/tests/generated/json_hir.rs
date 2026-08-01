@@ -27,6 +27,26 @@ pub enum HirTarget {
     Value = 10u32,
 }
 impl HirTarget {
+    /// Decodes a schema-scoped runtime identity.
+    #[must_use]
+    pub const fn from_id(
+        id: ::pulsars_hir::HirTargetId,
+    ) -> ::core::option::Option<Self> {
+        match id.get() {
+            0u32 => ::core::option::Option::Some(Self::CapturedValues),
+            1u32 => ::core::option::Option::Some(Self::Document),
+            2u32 => ::core::option::Option::Some(Self::ErrorDocument),
+            3u32 => ::core::option::Option::Some(Self::Key),
+            4u32 => ::core::option::Option::Some(Self::Member),
+            5u32 => ::core::option::Option::Some(Self::Object),
+            6u32 => ::core::option::Option::Some(Self::RecoveredValue),
+            7u32 => ::core::option::Option::Some(Self::ReservedArray),
+            8u32 => ::core::option::Option::Some(Self::UnknownDocument),
+            9u32 => ::core::option::Option::Some(Self::UnknownValue),
+            10u32 => ::core::option::Option::Some(Self::Value),
+            _ => ::core::option::Option::None,
+        }
+    }
     /// Erases this generated target for language-agnostic runtime artifacts.
     #[must_use]
     pub const fn id(self) -> ::pulsars_hir::HirTargetId {
@@ -61,6 +81,18 @@ pub enum HirField {
     ReservedArrayObject = 4u32,
 }
 impl HirField {
+    /// Decodes a schema-scoped runtime identity.
+    #[must_use]
+    pub const fn from_id(id: ::pulsars_hir::HirFieldId) -> ::core::option::Option<Self> {
+        match id.get() {
+            0u32 => ::core::option::Option::Some(Self::CapturedValuesValues),
+            1u32 => ::core::option::Option::Some(Self::MemberKey),
+            2u32 => ::core::option::Option::Some(Self::MemberValue),
+            3u32 => ::core::option::Option::Some(Self::ObjectMembers),
+            4u32 => ::core::option::Option::Some(Self::ReservedArrayObject),
+            _ => ::core::option::Option::None,
+        }
+    }
     /// Erases this generated field for language-agnostic runtime artifacts.
     #[must_use]
     pub const fn id(self) -> ::pulsars_hir::HirFieldId {
@@ -657,6 +689,142 @@ impl ::pulsars_hir::SemanticValue for Value {
                 encoder.u32(HirTarget::RecoveredValue as u32);
                 ::pulsars_hir::SemanticValue::encode_semantic(value, encoder);
             }
+        }
+    }
+}
+/// Generated language vocabulary used by diagnostic presentation adapters.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Vocabulary;
+impl ::pulsars_hir::DiagnosticVocabulary for Vocabulary {
+    fn hir_schema() -> ::pulsars_hir::SchemaFingerprint {
+        HIR_SCHEMA
+    }
+    fn syntax_schema() -> ::pulsars_syntax::SyntaxSchemaFingerprint {
+        syntax::SYNTAX_SCHEMA_FINGERPRINT
+    }
+    fn target(
+        target: ::pulsars_hir::HirTargetId,
+    ) -> ::core::option::Option<::pulsars_hir::Noun> {
+        Some(
+            match HirTarget::from_id(target)? {
+                HirTarget::CapturedValues => {
+                    ::pulsars_hir::Noun::new(
+                        "captured-values",
+                        ::pulsars_hir::Article::A,
+                    )
+                }
+                HirTarget::Document => {
+                    ::pulsars_hir::Noun::new("document", ::pulsars_hir::Article::A)
+                }
+                HirTarget::ErrorDocument => {
+                    ::pulsars_hir::Noun::new(
+                        "error-document",
+                        ::pulsars_hir::Article::An,
+                    )
+                }
+                HirTarget::Key => {
+                    ::pulsars_hir::Noun::new("key", ::pulsars_hir::Article::A)
+                }
+                HirTarget::Member => {
+                    ::pulsars_hir::Noun::new("member", ::pulsars_hir::Article::A)
+                }
+                HirTarget::Object => {
+                    ::pulsars_hir::Noun::new("object", ::pulsars_hir::Article::An)
+                }
+                HirTarget::RecoveredValue => {
+                    ::pulsars_hir::Noun::new(
+                        "recovered-value",
+                        ::pulsars_hir::Article::A,
+                    )
+                }
+                HirTarget::ReservedArray => {
+                    ::pulsars_hir::Noun::new("reserved-array", ::pulsars_hir::Article::A)
+                }
+                HirTarget::UnknownDocument => {
+                    ::pulsars_hir::Noun::new(
+                        "unknown-document",
+                        ::pulsars_hir::Article::An,
+                    )
+                }
+                HirTarget::UnknownValue => {
+                    ::pulsars_hir::Noun::new("unknown-value", ::pulsars_hir::Article::An)
+                }
+                HirTarget::Value => {
+                    ::pulsars_hir::Noun::new("value", ::pulsars_hir::Article::A)
+                }
+            },
+        )
+    }
+    fn field_target(
+        field: ::pulsars_hir::HirFieldId,
+    ) -> ::core::option::Option<::pulsars_hir::Noun> {
+        let target = match HirField::from_id(field)? {
+            HirField::CapturedValuesValues => HirTarget::Value,
+            HirField::MemberKey => HirTarget::Key,
+            HirField::MemberValue => HirTarget::Value,
+            HirField::ObjectMembers => HirTarget::Member,
+            HirField::ReservedArrayObject => HirTarget::Object,
+        };
+        <Self as ::pulsars_hir::DiagnosticVocabulary>::target(target.id())
+    }
+    fn syntax_role(
+        role: ::pulsars_syntax::SyntaxRoleId,
+    ) -> ::core::option::Option<&'static str> {
+        syntax::SyntaxRole::from_id(role).map(syntax::SyntaxRole::name)
+    }
+    fn pattern_expectation(
+        target: ::pulsars_hir::HirTargetId,
+        pattern_index: u32,
+    ) -> ::core::option::Option<::pulsars_hir::PatternExpectation> {
+        match HirTarget::from_id(target)? {
+            HirTarget::CapturedValues => {
+                match pattern_index {
+                    0u32 => {
+                        ::core::option::Option::Some(
+                            ::pulsars_hir::PatternExpectation::Exact("true"),
+                        )
+                    }
+                    1u32 => {
+                        ::core::option::Option::Some(
+                            ::pulsars_hir::PatternExpectation::Capture(
+                                ::pulsars_hir::Noun::new("value", ::pulsars_hir::Article::A),
+                            ),
+                        )
+                    }
+                    2u32 => {
+                        ::core::option::Option::Some(
+                            ::pulsars_hir::PatternExpectation::End,
+                        )
+                    }
+                    _ => ::core::option::Option::None,
+                }
+            }
+            HirTarget::ReservedArray => {
+                match pattern_index {
+                    0u32 => {
+                        ::core::option::Option::Some(
+                            ::pulsars_hir::PatternExpectation::Exact("null"),
+                        )
+                    }
+                    1u32 => {
+                        ::core::option::Option::Some(
+                            ::pulsars_hir::PatternExpectation::Capture(
+                                ::pulsars_hir::Noun::new(
+                                    "object",
+                                    ::pulsars_hir::Article::An,
+                                ),
+                            ),
+                        )
+                    }
+                    2u32 => {
+                        ::core::option::Option::Some(
+                            ::pulsars_hir::PatternExpectation::End,
+                        )
+                    }
+                    _ => ::core::option::Option::None,
+                }
+            }
+            _ => ::core::option::Option::None,
         }
     }
 }
@@ -1280,12 +1448,7 @@ fn __pulsars_lower_reserved_array(
         return LoweringAttempt::Failed(
             LoweringFailure::pattern_mismatch(
                 HirTarget::ReservedArray.id(),
-                anchor
-                    .child(
-                        <syntax::roles::ArrayElements as ::pulsars_syntax::AstRole>::ID,
-                        u32::try_from(__pulsars_source_index)
-                            .expect("syntax role index exceeds u32"),
-                    ),
+                anchor.clone(),
                 <syntax::roles::ArrayElements as ::pulsars_syntax::AstRole>::ID,
                 1u32,
                 u32::try_from(__pulsars_source_index)
@@ -1302,12 +1465,7 @@ fn __pulsars_lower_reserved_array(
         return LoweringAttempt::Failed(
             LoweringFailure::pattern_mismatch(
                 HirTarget::ReservedArray.id(),
-                anchor
-                    .child(
-                        <syntax::roles::ArrayElements as ::pulsars_syntax::AstRole>::ID,
-                        u32::try_from(__pulsars_source_index)
-                            .expect("syntax role index exceeds u32"),
-                    ),
+                anchor.clone(),
                 <syntax::roles::ArrayElements as ::pulsars_syntax::AstRole>::ID,
                 2u32,
                 u32::try_from(__pulsars_source_index)

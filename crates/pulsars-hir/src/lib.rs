@@ -10,6 +10,7 @@ use sha2::{Digest, Sha256};
 
 mod diagnostics;
 mod provenance;
+mod vocabulary;
 
 pub use self::{
 	diagnostics::{Diagnostic, DiagnosticKind, Diagnostics},
@@ -17,6 +18,7 @@ pub use self::{
 		HirFieldId, HirStep, HirTargetId, Lowered, Origin, OriginError, Origins, OriginsError,
 		SyntheticReason,
 	},
+	vocabulary::{Article, DiagnosticVocabulary, Noun, PatternExpectation},
 };
 
 const CONTENT_DOMAIN: &[u8] = b"pulsars-hir/semantic-content/v1";

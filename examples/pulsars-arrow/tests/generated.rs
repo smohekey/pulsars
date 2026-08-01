@@ -32,10 +32,10 @@ fn check(name: &str, source: &str, expected: &str) {
 
 #[test]
 fn the_generated_language_is_unchanged() {
-	check("arrow.rs", LANGUAGE, "1ee8bc43573200dc");
+	check("arrow.rs", LANGUAGE, "3c873e07e72ea7ad");
 }
 
 #[test]
 fn the_generated_ast_is_unchanged() {
-	check("arrow_ast.rs", AST, "8eff0d48749b3268");
+	check("arrow_ast.rs", AST, "27a10a99094cbbce");
 }

@@ -14,6 +14,7 @@ use pulsars_json::{
 	ast::{self, SyntaxRole},
 	SYNTAX_SCHEMA_FINGERPRINT,
 };
+use pulsars_presentation_miette::{HirPresenter, PresentationContext};
 use pulsars_syntax::{Cursor, SyntaxAnchor};
 
 fn object_with_key(key: &str) -> Object {
@@ -219,6 +220,49 @@ fn generated_lowering_recovers_committed_structural_failure() {
 		DiagnosticKind::MissingRole { role }
 			if *role == SyntaxRole::MemberValue.id()
 	));
+}
+
+#[test]
+fn generated_vocabulary_presents_missing_roles_for_end_users() {
+	let source = r#"{"answer":}"#;
+	let root = ast::parse(source);
+	let locations = ast::source_locations(&root, "fixture.json");
+	let (_lowered, diagnostics) = hir::lower(&root);
+	let context = PresentationContext::new("fixture.json", source, locations);
+	let presented = HirPresenter::<hir::Vocabulary>::present_all(&diagnostics, &context)
+		.unwrap()
+		.pop()
+		.unwrap();
+
+	assert_eq!(presented.to_string(), "expected a value");
+	let labels = miette::Diagnostic::labels(&presented)
+		.unwrap()
+		.collect::<Vec<_>>();
+	assert_eq!(labels.len(), 1);
+	assert_eq!(labels[0].offset(), 10);
+	assert_eq!(labels[0].len(), 0);
+	assert!(labels[0].primary());
+}
+
+#[test]
+fn generated_vocabulary_uses_capture_articles_at_pattern_insertions() {
+	let source = "[null]";
+	let root = ast::parse(source);
+	let locations = ast::source_locations(&root, "fixture.json");
+	let (_lowered, diagnostics) = hir::lower(&root);
+	let context = PresentationContext::new("fixture.json", source, locations);
+	let presented = HirPresenter::<hir::Vocabulary>::present_all(&diagnostics, &context)
+		.unwrap()
+		.pop()
+		.unwrap();
+
+	assert_eq!(presented.to_string(), "expected an object");
+	let labels = miette::Diagnostic::labels(&presented)
+		.unwrap()
+		.collect::<Vec<_>>();
+	assert_eq!(labels.len(), 1);
+	assert_eq!(labels[0].offset(), 5);
+	assert_eq!(labels[0].len(), 0);
 }
 
 #[test]

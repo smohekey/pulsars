@@ -21,4 +21,8 @@ pub enum Symbol {
 	/// global acceptance of a contextual keyword. Generalizes what was hardwired to the Pratt
 	/// member led (`obj.class`).
 	NameSlot(usize),
+	/// Begin a grammar-named role at the current significant-token boundary.
+	RoleStart(u32),
+	/// End a grammar-named role at the current significant-token boundary.
+	RoleEnd(u32),
 }

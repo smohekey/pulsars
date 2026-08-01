@@ -41,6 +41,10 @@ pub enum Event {
 	MarkerEnd,
 	/// Begin a structural error node wrapping skipped / unexpected tokens.
 	OpenError,
+	/// Begin a grammar-named role at the current significant-token boundary.
+	RoleStart(u32),
+	/// End a grammar-named role at the current significant-token boundary.
+	RoleEnd(u32),
 	/// End the most recently opened node (rule or error).
 	Close,
 	/// Consume the current input terminal into the current node. `mode` is the lexer mode
@@ -571,9 +575,9 @@ const MAGIC: &[u8; 4] = b"LL1T";
 /// (trivia is a property of the token kind now, not the table) and re-encoded the
 /// trivia-policy tag as direction + splitting modifier. A v13 blob has a different layout
 /// from this byte on, so it must be rejected rather than misread.
-// 18 added the `rule_greedy` array (grammar-declared greedy optionals; the driver's fork prune is
-// no longer a runtime heuristic). A v17 blob lacks it, so its layout diverges from that array on.
-const VERSION: u8 = 18;
+// 19 adds grammar-role boundary action symbols and role IDs on Pratt operators. Older blobs
+// cannot decode those tags or the extended Pratt records.
+const VERSION: u8 = 19;
 
 struct Writer {
 	buf: Vec<u8>,
@@ -641,6 +645,14 @@ impl Writer {
 			Symbol::NameSlot(i) => {
 				self.u8(2);
 				self.usize(*i);
+			}
+			Symbol::RoleStart(role) => {
+				self.u8(3);
+				self.usize(*role as usize);
+			}
+			Symbol::RoleEnd(role) => {
+				self.u8(4);
+				self.usize(*role as usize);
 			}
 		}
 	}
@@ -797,6 +809,8 @@ impl ParseTable {
 				w.usize(op.terminal);
 				w.u8(op.right_bp);
 				w.usize(op.node_rule);
+				w.usize(op.roles[0] as usize);
+				w.usize(op.roles[1] as usize);
 			}
 			w.usize(spec.led.len());
 			for op in &spec.led {
@@ -811,6 +825,10 @@ impl ParseTable {
 						guard.write(&mut w);
 					}
 					None => w.u8(0),
+				}
+				w.usize(op.roles.len());
+				for role in &op.roles {
+					w.usize(*role as usize);
 				}
 			}
 		}
@@ -924,10 +942,22 @@ impl ParseTable {
 				let terminal = r.usize()?;
 				let right_bp = r.u8()?;
 				let node_rule = r.usize()?;
+				let first_role = r.usize()?;
+				let second_role = r.usize()?;
 				prefix.push(crate::PrattPrefix {
 					terminal,
 					right_bp,
 					node_rule,
+					roles: [
+						u32::try_from(first_role).map_err(|_| DeserializeError::UnknownId {
+							field: "syntax role",
+							value: first_role,
+						})?,
+						u32::try_from(second_role).map_err(|_| DeserializeError::UnknownId {
+							field: "syntax role",
+							value: second_role,
+						})?,
+					],
 				});
 			}
 			let led_len = r.usize()?;
@@ -943,6 +973,17 @@ impl ParseTable {
 				} else {
 					None
 				};
+				let role_len = r.usize()?;
+				let mut roles = Vec::with_capacity(role_len);
+				for _ in 0..role_len {
+					let role = r.usize()?;
+					roles.push(
+						u32::try_from(role).map_err(|_| DeserializeError::UnknownId {
+							field: "syntax role",
+							value: role,
+						})?,
+					);
+				}
 				led.push(crate::PrattLed {
 					terminal,
 					left_bp,
@@ -950,6 +991,7 @@ impl ParseTable {
 					node_rule,
 					form,
 					guard,
+					roles,
 				});
 			}
 			if let Some(slot) = pratt_specs.get_mut(rule) {
@@ -1067,6 +1109,18 @@ impl<'a> Reader<'a> {
 			0 => Ok(Symbol::Terminal(idx)),
 			1 => Ok(Symbol::NonTerminal(idx)),
 			2 => Ok(Symbol::NameSlot(idx)),
+			3 => Ok(Symbol::RoleStart(u32::try_from(idx).map_err(|_| {
+				DeserializeError::UnknownId {
+					field: "syntax role",
+					value: idx,
+				}
+			})?)),
+			4 => Ok(Symbol::RoleEnd(u32::try_from(idx).map_err(|_| {
+				DeserializeError::UnknownId {
+					field: "syntax role",
+					value: idx,
+				}
+			})?)),
 			v => Err(DeserializeError::InvalidTag {
 				field: "Symbol",
 				value: v,

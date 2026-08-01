@@ -2,7 +2,7 @@ use pulsars_arithmetic::{
 	ast::{self, SyntaxRole},
 	SYNTAX_SCHEMA_FINGERPRINT,
 };
-use pulsars_syntax::SyntaxAnchor;
+use pulsars_syntax::{SyntaxAnchor, SyntaxInsertion};
 
 #[test]
 fn recursive_category_roles_and_operator_tokens_have_logical_locations() {
@@ -45,5 +45,21 @@ fn recursive_category_roles_and_operator_tokens_have_logical_locations() {
 			.unwrap()
 			.range(),
 		6..7
+	);
+}
+
+#[test]
+fn incomplete_pratt_operands_keep_a_precise_insertion_boundary() {
+	let root = ast::parse("1 +");
+	let locations = ast::source_locations(&root, "expression");
+	let insertion = SyntaxInsertion::new(SyntaxAnchor::root(), SyntaxRole::BinaryRhs.id(), 0);
+
+	assert_eq!(
+		locations
+			.resolve_insertion(SYNTAX_SCHEMA_FINGERPRINT, &insertion)
+			.unwrap()
+			.unwrap()
+			.range(),
+		3..3
 	);
 }

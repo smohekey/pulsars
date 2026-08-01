@@ -32,6 +32,8 @@ pub struct PrattPrefix {
 	pub right_bp: u8,
 	/// Rule id supplying the produced node's kind (e.g. `unary`).
 	pub node_rule: usize,
+	/// Canonical generated role IDs in operator slot order.
+	pub roles: [u32; 2],
 }
 
 /// A **led** operator (one with a left operand already in hand): infix, postfix, or a
@@ -54,6 +56,8 @@ pub struct PrattLed {
 	/// `Not(Break)`; adjacency-gated or break-*required* leds are other predicates. `None`
 	/// means the led always applies.
 	pub guard: Option<Predicate>,
+	/// Canonical generated role IDs in operator slot order.
+	pub roles: Vec<u32>,
 }
 
 /// The tail shape of a led operator — what (if anything) follows the trigger token.

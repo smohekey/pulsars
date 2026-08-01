@@ -1,8 +1,9 @@
 use std::rc::Rc;
 
 use crate::{
-	Cache, Event, Language, Node, Source, Syntax, SyntaxKind, SyntaxTree, Token, TokenKind,
-	TokenReader, TriviaPolicy,
+	role_boundaries::{RoleBoundaries, RoleBoundary},
+	Cache, Event, Language, Node, Source, Syntax, SyntaxKind, SyntaxRoleId, SyntaxTree, Token,
+	TokenKind, TokenReader, TriviaPolicy,
 };
 
 /// Lookahead id meaning "end of input" (matches the table's EOF sentinel).
@@ -138,6 +139,9 @@ where
 	/// ancestors closing at the same point leave the remainder alone. Cleared once a
 	/// significant token moves past the boundary.
 	boundary_divided: bool,
+	significant_count: u32,
+	open_roles: Vec<(SyntaxRoleId, usize)>,
+	role_boundaries: Vec<RoleBoundary>,
 }
 
 impl<'src, L, FromKind, ToKind> LexDriver<'src, L, FromKind, ToKind>
@@ -169,6 +173,9 @@ where
 			pending_mode: 0,
 			diagnostic_offset: 0,
 			boundary_divided: false,
+			significant_count: 0,
+			open_roles: Vec::new(),
+			role_boundaries: Vec::new(),
 		}
 	}
 
@@ -260,7 +267,10 @@ where
 			syntax.into()
 		};
 
-		(SyntaxTree::new(root), self.diagnostics)
+		(
+			SyntaxTree::with_role_boundaries(root, RoleBoundaries::new(self.role_boundaries)),
+			self.diagnostics,
+		)
 	}
 }
 
@@ -305,8 +315,30 @@ where
 		// current. Place it; the next token is lexed lazily on the following
 		// peek, in whatever mode the parser has moved into by then.
 		self.place_pending();
+		self.significant_count = self
+			.significant_count
+			.checked_add(1)
+			.expect("syntax input exceeds u32 significant tokens");
 		self.lexed = false;
 		self.boundary_divided = false;
+	}
+
+	fn role_start(&mut self, role: u32) {
+		let role = SyntaxRoleId::new(role);
+		let index = self.role_boundaries.len();
+		self.role_boundaries.push(RoleBoundary {
+			role,
+			start: self.significant_count,
+			end: self.significant_count,
+		});
+		self.open_roles.push((role, index));
+	}
+
+	fn role_end(&mut self, role: u32) {
+		let role = SyntaxRoleId::new(role);
+		let (opened, index) = self.open_roles.pop().expect("RoleEnd without RoleStart");
+		debug_assert_eq!(opened, role, "grammar role events must nest");
+		self.role_boundaries[index].end = self.significant_count;
 	}
 
 	fn advance_as(&mut self, terminal: usize) {
@@ -469,6 +501,8 @@ where
 				markers.pop().expect("MarkerEnd without an open Marker");
 			}
 			Event::OpenError => driver.open_error(),
+			Event::RoleStart(role) => driver.role_start(*role),
+			Event::RoleEnd(role) => driver.role_end(*role),
 			Event::Close => driver.close(next_modes[index]),
 			Event::Advance { mode, rekind } => {
 				driver.peek(*mode);
