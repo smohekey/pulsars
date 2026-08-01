@@ -1179,7 +1179,7 @@ impl Language {
 								let _ = write!(
 									statements,
 									"\tlet __pulsars_len = matching_indices::<{target_ty}>(&node.editor, node.handle).len().saturating_sub({offset});\n\
-									 \tlet {boundary} = next_role_boundaries(&node.editor, {id}, __pulsars_len, boundary_cursors);\n\
+									 \tlet {boundary} = next_role_boundary(&node.editor, {id}, boundary_cursors);\n\
 									 \tif let Some(range) = &{boundary} {{\n\
 									 \t\tinsertions.push((::pulsars_syntax::SyntaxInsertion::new(anchor.clone(), {id}, 0), range.start..range.start));\n\
 									 \t}}\n"
@@ -1194,7 +1194,7 @@ impl Language {
 									);
 								let _ = write!(
 									statements,
-									"\tif let Some(range) = &{boundary} {{\n\
+									"\tif __pulsars_len > 0 && let Some(range) = &{boundary} {{\n\
 									 \tlet len = u32::try_from(__pulsars_len).expect(\"syntax role length exceeds u32\");\n\
 									 \tinsertions.push((::pulsars_syntax::SyntaxInsertion::new(anchor.clone(), {id}, len), range.end..range.end));\n\
 									 \t}}\n"
@@ -1217,7 +1217,7 @@ impl Language {
 								let _ = write!(
 									statements,
 									"\tlet __pulsars_len = token_spans(&node.editor, node.handle, {kind:?}).len();\n\
-									 \tlet {boundary} = next_role_boundaries(&node.editor, {id}, __pulsars_len, boundary_cursors);\n\
+									 \tlet {boundary} = next_role_boundary(&node.editor, {id}, boundary_cursors);\n\
 									 \tif let Some(range) = &{boundary} {{\n\
 									 \t\tinsertions.push((::pulsars_syntax::SyntaxInsertion::new(anchor.clone(), {id}, 0), range.start..range.start));\n\
 									 \t}}\n"
@@ -1231,7 +1231,7 @@ impl Language {
 									);
 								let _ = write!(
 									statements,
-									"\tif let Some(range) = &{boundary} {{\n\
+									"\tif __pulsars_len > 0 && let Some(range) = &{boundary} {{\n\
 									 \tlet len = u32::try_from(__pulsars_len).expect(\"syntax role length exceeds u32\");\n\
 									 \tinsertions.push((::pulsars_syntax::SyntaxInsertion::new(anchor.clone(), {id}, len), range.end..range.end));\n\
 									 \t}}\n"
@@ -1404,21 +1404,6 @@ impl Language {
 			 \tlet range = editor.borrow().role_boundary(role, occurrence)?;\n\
 			 \tcursors.insert(role, occurrence + 1);\n\
 			 \tSome(range)\n\
-}}\n\n\
-			 #[allow(dead_code)]\n\
-			 fn next_role_boundaries(\n\
-			 \teditor: &Editor,\n\
-			 \trole: ::pulsars_syntax::SyntaxRoleId,\n\
-			 \tcount: usize,\n\
-			 \tcursors: &mut std::collections::HashMap<::pulsars_syntax::SyntaxRoleId, usize>,\n\
-			 ) -> Option<std::ops::Range<usize>> {{\n\
-			 \tif count == 0 {{ return None; }}\n\
-			 \tlet mut combined = next_role_boundary(editor, role, cursors)?;\n\
-			 \tfor _ in 1..count {{\n\
-			 \t\tlet next = next_role_boundary(editor, role, cursors)?;\n\
-			 \t\tcombined.end = next.end;\n\
-			 \t}}\n\
-			 \tSome(combined)\n\
 }}\n\n\
 			 /// Green-child indices of `parent`'s syntax children of kind `kind`, in order.\n\
 			 #[allow(dead_code)]\n\

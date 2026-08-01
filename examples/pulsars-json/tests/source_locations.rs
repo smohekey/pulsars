@@ -98,6 +98,40 @@ fn repeated_roles_expose_the_append_boundary_after_the_last_item() {
 }
 
 #[test]
+fn empty_collections_expose_the_boundary_after_the_opening_delimiter() {
+	for (source, role) in [
+		("{}", SyntaxRole::ObjectMembers),
+		("{  \n}", SyntaxRole::ObjectMembers),
+		("[]", SyntaxRole::ArrayElements),
+		("[\n  ]", SyntaxRole::ArrayElements),
+	] {
+		let root = ast::parse(source);
+		let locations = ast::source_locations(&root, "document");
+		let insertion = SyntaxInsertion::new(SyntaxAnchor::root(), role.id(), 0);
+
+		assert_eq!(
+			locations
+				.resolve_insertion(SYNTAX_SCHEMA_FINGERPRINT, &insertion)
+				.unwrap()
+				.unwrap()
+				.range(),
+			1..1,
+			"empty collection insertion should immediately follow its opener in {source:?}"
+		);
+		assert!(
+			locations
+				.resolve_insertion(
+					SYNTAX_SCHEMA_FINGERPRINT,
+					&SyntaxInsertion::new(SyntaxAnchor::root(), role.id(), 1),
+				)
+				.unwrap()
+				.is_none(),
+			"an empty collection has no distinct append index"
+		);
+	}
+}
+
+#[test]
 fn rebuilding_after_an_edit_does_not_mutate_the_older_snapshot() {
 	let root = ast::parse(r#"{"a":1}"#);
 	let before = ast::source_locations(&root, "document");

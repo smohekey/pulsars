@@ -442,9 +442,9 @@ impl Compiler {
 	fn normalize(
 		&mut self,
 		expr: &Expression,
-		owner: &str,
+		role_regions: &FxHashMap<usize, Vec<u32>>,
 	) -> Result<Vec<Vec<Symbol>>, LanguageError> {
-		Ok(match expr {
+		let productions = match expr {
 			Expression::Terminal(t) => {
 				vec![vec![Symbol::Terminal(self.terminal_idx[t.value()])]]
 			}
@@ -454,19 +454,10 @@ impl Compiler {
 			Expression::Rule(r) => {
 				vec![vec![Symbol::NonTerminal(self.rule_idx[&r.key()])]]
 			}
-			Expression::Named(name, _, inner) => {
-				let role = self.role_ids[&(owner.to_owned(), name.clone())];
-				self
-					.normalize(inner, owner)?
-					.into_iter()
-					.map(|symbols| {
-						std::iter::once(Symbol::RoleStart(role))
-							.chain(symbols)
-							.chain(std::iter::once(Symbol::RoleEnd(role)))
-							.collect()
-					})
-					.collect()
-			}
+			// Only a `named` expression whose direct child is a terminal or rule is a
+			// generated role. Compound wrappers are transparent grouping annotations;
+			// their nested direct captures are normalized normally.
+			Expression::Named(_, _, inner) => self.normalize(inner, role_regions)?,
 			Expression::Optional { inner, greedy } => {
 				// Introduce a synthetic rule:  O = inner | ε.
 				//
@@ -485,7 +476,7 @@ impl Compiler {
 				// reads it to drop the ε reading when `inner`'s first token is present.
 				self.rule_greedy.push(*greedy);
 
-				let mut prods = self.normalize(inner, owner)?;
+				let mut prods = self.normalize(inner, role_regions)?;
 				prods.push(Vec::new()); // ε
 
 				self.rule_prods[s] = prods;
@@ -495,7 +486,7 @@ impl Compiler {
 			Expression::Alternate(arms) | Expression::Category(arms) => {
 				let mut alts = Vec::new();
 				for arm in arms {
-					alts.extend(self.normalize(arm, owner)?);
+					alts.extend(self.normalize(arm, role_regions)?);
 				}
 				alts
 			}
@@ -504,7 +495,7 @@ impl Compiler {
 				// set of prefix sequences.
 				let mut result: Vec<Vec<Symbol>> = vec![Vec::new()];
 				for part in parts {
-					let part_alts = self.normalize(part, owner)?;
+					let part_alts = self.normalize(part, role_regions)?;
 					let mut next = Vec::with_capacity(result.len() * part_alts.len());
 					for prefix in &result {
 						for alt in &part_alts {
@@ -527,7 +518,7 @@ impl Compiler {
 				self.rule_transparent.push(true);
 				self.rule_greedy.push(false);
 
-				let inner_alts = self.normalize(inner, owner)?;
+				let inner_alts = self.normalize(inner, role_regions)?;
 				let mut prods: Vec<Vec<Symbol>> = inner_alts
 					.into_iter()
 					.map(|mut syms| {
@@ -548,7 +539,9 @@ impl Compiler {
 				// rule name is filled in by `normalize_body`.
 				return Err(LanguageError::NestedPratt(String::new()));
 			}
-		})
+		};
+
+		Ok(wrap_role_region(expr, productions, role_regions))
 	}
 
 	/// [`normalize`](Self::normalize) a rule's body, tagging a nested-`pratt` error with the
@@ -559,10 +552,57 @@ impl Compiler {
 		expr: &Expression,
 		rule_name: &str,
 	) -> Result<Vec<Vec<Symbol>>, LanguageError> {
-		self.normalize(expr, rule_name).map_err(|e| match e {
+		let role_regions = self.role_regions(expr, rule_name);
+		self.normalize(expr, &role_regions).map_err(|e| match e {
 			LanguageError::NestedPratt(_) => LanguageError::NestedPratt(rule_name.to_owned()),
 			other => other,
 		})
+	}
+
+	/// Select one parser-action region for each ordinary generated role in `owner`.
+	///
+	/// A role can have several direct captures (the usual `first (sep rest)*` list
+	/// shape). Its base region is their lowest common expression. Any enclosing
+	/// nullable, repeated, or alternative expression is then promoted to the region
+	/// so the actions execute once even when the capture is absent or repeats zero
+	/// times.
+	fn role_regions(&self, expr: &Expression, owner: &str) -> FxHashMap<usize, Vec<u32>> {
+		let mut nodes = FxHashMap::<Vec<usize>, &Expression>::default();
+		let mut captures = FxHashMap::<String, Vec<Vec<usize>>>::default();
+		collect_role_region_inputs(expr, &mut Vec::new(), &mut nodes, &mut captures);
+
+		let mut regions = FxHashMap::<usize, Vec<u32>>::default();
+		for (name, paths) in captures {
+			let Some(role) = self.role_ids.get(&(owner.to_owned(), name)) else {
+				continue;
+			};
+			let mut region = lowest_common_region(&paths);
+			for depth in 0..=region.len() {
+				let ancestor = &region[..depth];
+				if nodes.get(ancestor).is_some_and(|expression| {
+					matches!(
+						expression,
+						Expression::Optional { .. }
+							| Expression::Repeat(_)
+							| Expression::Alternate(_)
+							| Expression::Category(_)
+					)
+				}) {
+					region.truncate(depth);
+					break;
+				}
+			}
+
+			let expression = nodes[&region];
+			regions
+				.entry(expression as *const Expression as usize)
+				.or_default()
+				.push(*role);
+		}
+		for roles in regions.values_mut() {
+			roles.sort_unstable();
+		}
+		regions
 	}
 
 	fn build(self, allow_conflicts: bool) -> Result<ParseTable, LanguageError> {
@@ -913,6 +953,80 @@ impl Compiler {
 			.cloned()
 			.unwrap_or_else(|| "<eof>".to_owned())
 	}
+}
+
+fn collect_role_region_inputs<'a>(
+	expression: &'a Expression,
+	path: &mut Vec<usize>,
+	nodes: &mut FxHashMap<Vec<usize>, &'a Expression>,
+	captures: &mut FxHashMap<String, Vec<Vec<usize>>>,
+) {
+	nodes.insert(path.clone(), expression);
+	match expression {
+		Expression::Named(name, _, inner) => {
+			if matches!(
+				inner.as_ref(),
+				Expression::Terminal(_) | Expression::Rule(_) | Expression::NameSlot(_)
+			) {
+				captures.entry(name.clone()).or_default().push(path.clone());
+			}
+			path.push(0);
+			collect_role_region_inputs(inner, path, nodes, captures);
+			path.pop();
+		}
+		Expression::Optional { inner, .. } | Expression::Repeat(inner) => {
+			path.push(0);
+			collect_role_region_inputs(inner, path, nodes, captures);
+			path.pop();
+		}
+		Expression::Sequence(items) | Expression::Alternate(items) => {
+			for (index, item) in items.iter().enumerate() {
+				path.push(index);
+				collect_role_region_inputs(item, path, nodes, captures);
+				path.pop();
+			}
+		}
+		// Category and Pratt members do not declare ordinary roles for their
+		// transparent owner. Pratt product roles are handled by the runtime climb.
+		Expression::Pratt(_)
+		| Expression::Category(_)
+		| Expression::Terminal(_)
+		| Expression::Rule(_)
+		| Expression::NameSlot(_) => {}
+	}
+}
+
+fn lowest_common_region(paths: &[Vec<usize>]) -> Vec<usize> {
+	let mut region = paths.first().cloned().unwrap_or_default();
+	for path in &paths[1..] {
+		let shared = region
+			.iter()
+			.zip(path)
+			.take_while(|(left, right)| left == right)
+			.count();
+		region.truncate(shared);
+	}
+	region
+}
+
+fn wrap_role_region(
+	expression: &Expression,
+	productions: Vec<Vec<Symbol>>,
+	role_regions: &FxHashMap<usize, Vec<u32>>,
+) -> Vec<Vec<Symbol>> {
+	let Some(roles) = role_regions.get(&(expression as *const Expression as usize)) else {
+		return productions;
+	};
+	productions
+		.into_iter()
+		.map(|symbols| {
+			let mut wrapped = Vec::with_capacity(symbols.len() + roles.len() * 2);
+			wrapped.extend(roles.iter().copied().map(Symbol::RoleStart));
+			wrapped.extend(symbols);
+			wrapped.extend(roles.iter().rev().copied().map(Symbol::RoleEnd));
+			wrapped
+		})
+		.collect()
 }
 
 /// Compute FIRST(prod) from a flat production slice.

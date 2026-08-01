@@ -63,3 +63,21 @@ fn incomplete_pratt_operands_keep_a_precise_insertion_boundary() {
 		3..3
 	);
 }
+
+#[test]
+fn empty_call_arguments_resolve_between_the_delimiters() {
+	let insertion = SyntaxInsertion::new(SyntaxAnchor::root(), SyntaxRole::CallArgument.id(), 0);
+	for source in ["f()", "f(   )"] {
+		let root = ast::parse(source);
+		let locations = ast::source_locations(&root, "expression");
+		assert_eq!(
+			locations
+				.resolve_insertion(SYNTAX_SCHEMA_FINGERPRINT, &insertion)
+				.unwrap()
+				.unwrap()
+				.range(),
+			2..2,
+			"argument insertion should stay immediately after `(` in {source:?}"
+		);
+	}
+}

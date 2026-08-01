@@ -3,7 +3,7 @@
 //! singular of the role name by default, or an explicit item name via `named_as`.
 
 use pulsars_syntax_builder::{
-	named, named_as, named_regex, repeat, rule, seq, terminal, Grammar, Rule, Terminal,
+	named, named_as, named_regex, named_token, repeat, rule, seq, terminal, Grammar, Rule, Terminal,
 };
 
 fn word() -> Terminal {
@@ -28,6 +28,43 @@ fn generated_ast_uses_the_thread_safe_shared_editor() {
 	assert!(ast.contains("pub type Editor = SharedEditor<'static, super::D>;"));
 	assert!(ast.contains("let editor: Editor = SharedEditor::new(editor);"));
 	assert!(!ast.contains("Rc<RefCell"));
+}
+
+#[test]
+fn compound_named_wrappers_are_transparent_to_generated_roles() {
+	fn left() -> Terminal {
+		terminal("left", || named_token("left", "a"))
+	}
+	fn right() -> Terminal {
+		terminal("right", || named_token("right", "b"))
+	}
+	fn document() -> Rule {
+		rule("document", |_me| {
+			named(
+				"group",
+				seq((named("first", &left()), named("second", &right()))),
+			)
+		})
+	}
+
+	let language = Grammar::build((), |language| language.name("d").root(document()))
+		.expect("compound named wrappers are a valid grammar shape");
+	let roles = language.roles();
+	assert_eq!(roles.len(), 1);
+	assert_eq!(roles[0].0, "document");
+	assert_eq!(
+		roles[0]
+			.1
+			.iter()
+			.map(|role| role.name.as_str())
+			.collect::<Vec<_>>(),
+		vec!["first", "second"]
+	);
+	language
+		.compile()
+		.expect("compound named wrapper must not require a generated role id");
+	let ast = language.generate_ast();
+	assert!(!ast.contains("DocumentGroup"));
 }
 
 #[test]

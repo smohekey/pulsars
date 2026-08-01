@@ -1469,7 +1469,10 @@ where
 					fork.stack = pop_frame(gss, fork.stack);
 					fork.stack = push_frame(gss, fork.stack, Frame::Sym(Symbol::Terminal(close)));
 					if tok != close {
-						push_role_frame(fork, gss, role, Frame::PrattExpr { rule, min_bp: 0 });
+						fork.stack = push_frame(gss, fork.stack, Frame::Sym(Symbol::RoleEnd(role)));
+						fork.stack = push_frame(gss, fork.stack, Frame::PrattExpr { rule, min_bp: 0 });
+					} else {
+						fork.events.push(Event::RoleEnd(role));
 					}
 				}
 				Some(Frame::PrattArgs {
@@ -1483,6 +1486,7 @@ where
 					let (tok, _, _) = look!(mode);
 					fork.stack = pop_frame(gss, fork.stack);
 					if tok == close {
+						finish_role_frame(fork, gss, role);
 						fork.stack = push_frame(gss, fork.stack, Frame::Sym(Symbol::Terminal(close)));
 					} else if expect_arg {
 						let next = Frame::PrattArgs {
@@ -1493,7 +1497,7 @@ where
 							expect_arg: false,
 						};
 						fork.stack = push_frame(gss, fork.stack, next);
-						push_role_frame(fork, gss, role, Frame::PrattExpr { rule, min_bp: 0 });
+						fork.stack = push_frame(gss, fork.stack, Frame::PrattExpr { rule, min_bp: 0 });
 					} else if tok == separator {
 						let next = Frame::PrattArgs {
 							rule,
@@ -1505,6 +1509,7 @@ where
 						fork.stack = push_frame(gss, fork.stack, next);
 						fork.stack = push_frame(gss, fork.stack, Frame::Sym(Symbol::Terminal(separator)));
 					} else if tok == EOF {
+						finish_role_frame(fork, gss, role);
 						// The argument list never closed (`f(1`). Diagnose *here* rather than
 						// dying: this arm has already popped its own frame, so a casualty would
 						// reach recovery with only the enclosing `PrattWrap` on top and nothing
@@ -1577,24 +1582,31 @@ where
 				push!(t(*close));
 				push_role_frame(fork, gss, op.roles[1], Frame::PrattExpr { rule, min_bp: 0 });
 			}
-			LedForm::OptionalIndex { close } => push!(Frame::OptionalIndexTail {
-				rule,
-				close: *close,
-				role: op.roles[1],
-			}),
+			LedForm::OptionalIndex { close } => {
+				push!(Frame::OptionalIndexTail {
+					rule,
+					close: *close,
+					role: op.roles[1],
+				});
+				push!(Frame::Sym(Symbol::RoleStart(op.roles[1])));
+			}
 			LedForm::Tail { rule: tail } => push_role_frame(
 				fork,
 				gss,
 				op.roles[1],
 				Frame::Sym(Symbol::NonTerminal(*tail)),
 			),
-			LedForm::Call { separator, close } => push!(Frame::PrattArgs {
-				rule,
-				separator: *separator,
-				close: *close,
-				role: op.roles[1],
-				expect_arg: true,
-			}),
+			LedForm::Call { separator, close } => {
+				push!(Frame::Sym(Symbol::RoleEnd(op.roles[1])));
+				push!(Frame::PrattArgs {
+					rule,
+					separator: *separator,
+					close: *close,
+					role: op.roles[1],
+					expect_arg: true,
+				});
+				push!(Frame::Sym(Symbol::RoleStart(op.roles[1])));
+			}
 			LedForm::Member { name } => {
 				push_role_frame(fork, gss, op.roles[1], Frame::MemberName { name: *name });
 			}
@@ -1621,6 +1633,15 @@ where
 		fork.stack = push_frame(gss, fork.stack, Frame::Sym(Symbol::RoleEnd(role)));
 		fork.stack = push_frame(gss, fork.stack, frame);
 		fork.stack = push_frame(gss, fork.stack, Frame::Sym(Symbol::RoleStart(role)));
+	}
+
+	fn finish_role_frame<L: Language>(fork: &mut Fork<L>, gss: &StackGss, role: u32) {
+		debug_assert!(
+			matches!(top_frame(gss, fork.stack), Some(Frame::Sym(Symbol::RoleEnd(opened))) if opened == role),
+			"Pratt collection region must end before its closing delimiter"
+		);
+		fork.stack = pop_frame(gss, fork.stack);
+		fork.events.push(Event::RoleEnd(role));
 	}
 
 	/// Push the atom symbol of a Pratt rule.
