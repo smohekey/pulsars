@@ -1031,6 +1031,65 @@ fn byte_ahead(guarded: bool) -> Language {
 	.expect("the byte-ahead grammar is well-formed")
 }
 
+/// Ordinary roles nested under alternate, optional, and repeated regions with
+/// leading tokens. The generated AST fixture pins capture-relative insertion
+/// points while still requiring one fallback boundary on absent paths.
+fn role_regions() -> Language {
+	Grammar::build((), |language| {
+		fn a() -> Terminal {
+			terminal("A", || named_token("A", "a"))
+		}
+		fn b() -> Terminal {
+			terminal("B", || named_token("B", "b"))
+		}
+		fn c() -> Terminal {
+			terminal("C", || named_token("C", "c"))
+		}
+		fn q() -> Terminal {
+			terminal("Q", || named_token("Q", "q"))
+		}
+		fn o() -> Terminal {
+			terminal("O", || named_token("O", "o"))
+		}
+		fn s() -> Terminal {
+			terminal("S", || named_token("S", "s"))
+		}
+		fn r() -> Terminal {
+			terminal("R", || named_token("R", "r"))
+		}
+		fn alternate_case() -> Rule {
+			rule("alternate-case", |_me| {
+				alt((seq((&a(), named("value", &b()))), seq((&c(),))))
+			})
+		}
+		fn optional_case() -> Rule {
+			rule("optional-case", |_me| {
+				seq((&q(), opt(seq((&o(), named("value", &b()))))))
+			})
+		}
+		fn repeated_case() -> Rule {
+			rule("repeated-case", |_me| {
+				seq((&s(), repeat(seq((&r(), named("values", &b()))))))
+			})
+		}
+		fn document() -> Rule {
+			rule("document", |_me| {
+				alt((
+					named("alternate", &alternate_case()),
+					named("optional", &optional_case()),
+					named("repeated", &repeated_case()),
+				))
+			})
+		}
+
+		language
+			.name("role_regions")
+			.root(document())
+			.trivia(vec![whitespace()])
+	})
+	.expect("the role-region grammar is well-formed")
+}
+
 fn main() {
 	let out_dir = env::var("OUT_DIR").expect("OUT_DIR is set by cargo");
 	let out = Path::new(&out_dir);
@@ -1058,6 +1117,17 @@ fn main() {
 
 	let ast = arrow_language().generate_ast();
 	fs::write(out.join("arrow_ast.rs"), ast).expect("write generated AST");
+
+	let role_regions = role_regions();
+	fs::write(
+		out.join("role_regions.rs"),
+		role_regions
+			.generate()
+			.expect("the role-region grammar is LL(1)"),
+	)
+	.expect("write generated role-region language");
+	fs::write(out.join("role_regions_ast.rs"), role_regions.generate_ast())
+		.expect("write generated role-region AST");
 
 	for (language, stem) in [
 		(adjacency(true), "adjacency_guarded"),

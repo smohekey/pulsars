@@ -32,7 +32,7 @@ fn check(name: &str, source: &str, expected: &str) {
 
 #[test]
 fn the_generated_language_is_unchanged() {
-	check("arrow.rs", LANGUAGE, "3c873e07e72ea7ad");
+	check("arrow.rs", LANGUAGE, "2fe2a624bd04ec99");
 }
 
 #[test]

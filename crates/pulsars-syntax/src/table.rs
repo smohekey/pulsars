@@ -270,6 +270,10 @@ pub struct ParseTable {
 	/// and every non-optional rule — the engine applies the preference only where the grammar
 	/// declared it, with no language-specific heuristic of its own.
 	rule_greedy: Vec<bool>,
+	/// `role_capture[rule_id]` – an internal transparent epsilon rule that marks the
+	/// first actually reached capture for the given grammar role. Ordinary rules
+	/// and other synthetics contain `None`.
+	role_capture: Vec<Option<u32>>,
 	/// `lex_mode[rule_id]` – the lexer mode in which the rule's lookahead is
 	/// lexed (0 is the default mode). The PDA pushes it on entering the rule and
 	/// pops on leaving, so the active mode shadows the parse stack.
@@ -329,6 +333,7 @@ impl ParseTable {
 			terminal_predicate,
 			rule_transparent,
 			rule_greedy,
+			role_capture: vec![None; rule_count],
 			pratt_specs: vec![None; rule_count],
 			lex_mode,
 			mode_count,
@@ -379,6 +384,15 @@ impl ParseTable {
 	/// The Pratt spec for `rule`, if it is a precedence-climbing expression rule.
 	pub(crate) fn pratt_spec(&self, rule: usize) -> Option<&PrattSpec> {
 		self.pratt_specs.get(rule).and_then(Option::as_ref)
+	}
+
+	#[doc(hidden)]
+	pub fn set_role_captures(&mut self, captures: Vec<Option<u32>>) {
+		self.role_capture = captures;
+	}
+
+	pub(crate) fn role_capture(&self, rule: usize) -> Option<u32> {
+		self.role_capture.get(rule).copied().flatten()
 	}
 
 	/// The [`Predicate`] a zero-width assertion `terminal` must satisfy for its reading to
@@ -576,8 +590,9 @@ const MAGIC: &[u8; 4] = b"LL1T";
 /// trivia-policy tag as direction + splitting modifier. A v13 blob has a different layout
 /// from this byte on, so it must be rejected rather than misread.
 // 19 adds grammar-role boundary action symbols and role IDs on Pratt operators. Older blobs
-// cannot decode those tags or the extended Pratt records.
-const VERSION: u8 = 19;
+// cannot decode those tags or the extended Pratt records. 20 adds per-rule capture-action
+// metadata used to refine promoted role regions without adding a public action-symbol variant.
+const VERSION: u8 = 20;
 
 struct Writer {
 	buf: Vec<u8>,
@@ -763,6 +778,11 @@ impl ParseTable {
 			w.u8(greedy as u8);
 		}
 
+		w.usize(self.role_capture.len());
+		for &role in &self.role_capture {
+			w.option_usize(role.map(|role| role as usize));
+		}
+
 		w.usize(self.lex_mode.len());
 		for &mode in &self.lex_mode {
 			w.usize(mode);
@@ -893,6 +913,21 @@ impl ParseTable {
 			rule_greedy.push(r.u8()? != 0);
 		}
 
+		let capture_len = r.usize()?;
+		let mut role_capture = Vec::with_capacity(capture_len);
+		for _ in 0..capture_len {
+			role_capture.push(
+				r.option_usize()?
+					.map(|role| {
+						u32::try_from(role).map_err(|_| DeserializeError::UnknownId {
+							field: "syntax role",
+							value: role,
+						})
+					})
+					.transpose()?,
+			);
+		}
+
 		let lex_mode_len = r.usize()?;
 		let mut lex_mode = Vec::with_capacity(lex_mode_len);
 		for _ in 0..lex_mode_len {
@@ -1014,6 +1049,7 @@ impl ParseTable {
 			terminal_predicate,
 			rule_transparent,
 			rule_greedy,
+			role_capture,
 			lex_mode,
 			mode_count,
 			trivia_policy,

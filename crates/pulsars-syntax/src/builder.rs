@@ -29,13 +29,33 @@ pub(crate) struct EventLog {
 	len: usize,
 }
 
+#[derive(Clone)]
+pub(crate) enum ReplayEvent {
+	Public(Event),
+	RoleCapture(u32),
+}
+
+impl From<Event> for ReplayEvent {
+	fn from(event: Event) -> Self {
+		Self::Public(event)
+	}
+}
+
 struct EventNode {
-	event: Event,
+	event: ReplayEvent,
 	parent: Option<Rc<EventNode>>,
 }
 
 impl EventLog {
-	pub(crate) fn push(&mut self, event: Event) {
+	pub(crate) fn push(&mut self, event: impl Into<ReplayEvent>) {
+		self.push_replay(event.into());
+	}
+
+	pub(crate) fn push_role_capture(&mut self, role: u32) {
+		self.push_replay(ReplayEvent::RoleCapture(role));
+	}
+
+	fn push_replay(&mut self, event: ReplayEvent) {
 		self.tail = Some(Rc::new(EventNode {
 			event,
 			parent: self.tail.take(),
@@ -44,7 +64,7 @@ impl EventLog {
 	}
 
 	/// Materialize the log in forward (emission) order. Called once, on the winning thread.
-	pub(crate) fn collect(&self) -> Vec<Event> {
+	pub(crate) fn collect(&self) -> Vec<ReplayEvent> {
 		let mut events = Vec::with_capacity(self.len);
 		let mut node = &self.tail;
 		while let Some(n) = node {
@@ -62,7 +82,7 @@ impl EventLog {
 	/// the callee body's contribution past the caller's prefix — so it must not re-walk the whole
 	/// log per pop. Falls back to the full log if `base` is not found (invariant violated), so a
 	/// bug degrades to slow, never wrong.
-	pub(crate) fn delta_since(&self, base: &EventLog) -> Vec<Event> {
+	pub(crate) fn delta_since(&self, base: &EventLog) -> Vec<ReplayEvent> {
 		let mut out = Vec::with_capacity(self.len.saturating_sub(base.len));
 		let mut node = &self.tail;
 		while let Some(n) = node {
@@ -140,8 +160,14 @@ where
 	/// significant token moves past the boundary.
 	boundary_divided: bool,
 	significant_count: u32,
-	open_roles: Vec<(SyntaxRoleId, usize)>,
+	open_roles: Vec<OpenRole>,
 	role_boundaries: Vec<RoleBoundary>,
+}
+
+struct OpenRole {
+	role: SyntaxRoleId,
+	index: usize,
+	captured: bool,
 }
 
 impl<'src, L, FromKind, ToKind> LexDriver<'src, L, FromKind, ToKind>
@@ -331,14 +357,36 @@ where
 			start: self.significant_count,
 			end: self.significant_count,
 		});
-		self.open_roles.push((role, index));
+		self.open_roles.push(OpenRole {
+			role,
+			index,
+			captured: false,
+		});
+	}
+
+	fn role_capture(&mut self, role: u32) {
+		let role = SyntaxRoleId::new(role);
+		let open = self
+			.open_roles
+			.iter_mut()
+			.rev()
+			.find(|open| open.role == role)
+			.expect("RoleCapture without RoleStart");
+		if !open.captured {
+			let boundary = &mut self.role_boundaries[open.index];
+			boundary.start = self.significant_count;
+			boundary.end = self.significant_count;
+			open.captured = true;
+		}
 	}
 
 	fn role_end(&mut self, role: u32) {
 		let role = SyntaxRoleId::new(role);
-		let (opened, index) = self.open_roles.pop().expect("RoleEnd without RoleStart");
-		debug_assert_eq!(opened, role, "grammar role events must nest");
-		self.role_boundaries[index].end = self.significant_count;
+		let open = self.open_roles.pop().expect("RoleEnd without RoleStart");
+		debug_assert_eq!(open.role, role, "grammar role events must nest");
+		if open.captured {
+			self.role_boundaries[open.index].end = self.significant_count;
+		}
 	}
 
 	fn advance_as(&mut self, terminal: usize) {
@@ -457,7 +505,7 @@ where
 pub(crate) fn replay<L, FromKind, ToKind>(
 	source: &Source,
 	trivia_policy: TriviaPolicy,
-	events: &[Event],
+	events: &[ReplayEvent],
 	token_id: FromKind,
 	rule_kind: ToKind,
 ) -> (SyntaxTree<L>, Vec<Diagnostic>)
@@ -481,7 +529,7 @@ where
 		let mut modes = vec![0usize; events.len()];
 		let mut current = 0usize;
 		for (index, event) in events.iter().enumerate().rev() {
-			if let Event::Advance { mode, .. } = event {
+			if let ReplayEvent::Public(Event::Advance { mode, .. }) = event {
 				current = *mode;
 			}
 			modes[index] = current;
@@ -491,27 +539,28 @@ where
 
 	for (index, event) in events.iter().enumerate() {
 		match event {
-			Event::Open(rule) => driver.open(*rule),
-			Event::Marker => markers.push(driver.checkpoint()),
-			Event::OpenAtMarker(rule) => {
+			ReplayEvent::Public(Event::Open(rule)) => driver.open(*rule),
+			ReplayEvent::Public(Event::Marker) => markers.push(driver.checkpoint()),
+			ReplayEvent::Public(Event::OpenAtMarker(rule)) => {
 				let at = *markers.last().expect("OpenAtMarker without an open Marker");
 				driver.open_at(at, *rule);
 			}
-			Event::MarkerEnd => {
+			ReplayEvent::Public(Event::MarkerEnd) => {
 				markers.pop().expect("MarkerEnd without an open Marker");
 			}
-			Event::OpenError => driver.open_error(),
-			Event::RoleStart(role) => driver.role_start(*role),
-			Event::RoleEnd(role) => driver.role_end(*role),
-			Event::Close => driver.close(next_modes[index]),
-			Event::Advance { mode, rekind } => {
+			ReplayEvent::Public(Event::OpenError) => driver.open_error(),
+			ReplayEvent::Public(Event::RoleStart(role)) => driver.role_start(*role),
+			ReplayEvent::RoleCapture(role) => driver.role_capture(*role),
+			ReplayEvent::Public(Event::RoleEnd(role)) => driver.role_end(*role),
+			ReplayEvent::Public(Event::Close) => driver.close(next_modes[index]),
+			ReplayEvent::Public(Event::Advance { mode, rekind }) => {
 				driver.peek(*mode);
 				match rekind {
 					Some(terminal) => driver.advance_as(*terminal),
 					None => driver.advance(),
 				}
 			}
-			Event::Diagnostic(message) => driver.error(message),
+			ReplayEvent::Public(Event::Diagnostic(message)) => driver.error(message),
 		}
 	}
 	driver.finish()

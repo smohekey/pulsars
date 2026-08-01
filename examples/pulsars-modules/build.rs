@@ -30,6 +30,10 @@ fn error_module() -> Lowering {
 	lowering("error-module", |_module: Input<ast::Module>| unit())
 }
 
+fn fieldless() -> Lowering {
+	lowering("fieldless", |_module: Input<ast::Module>| unit())
+}
+
 fn import() -> Lowering {
 	lowering("import", |import: Input<ast::Import>| {
 		named("path", import.path().lower_with(name())).propagate_failure()
@@ -126,6 +130,16 @@ fn main() {
 			.expect("generate the modules HIR and lowerer"),
 	)
 	.expect("write generated HIR");
+
+	let fieldless = LoweringPlan::build((), |hir| hir.name("fieldless").root(fieldless()))
+		.expect("the fieldless lowering plan is well-formed");
+	fs::write(
+		out.join("fieldless_hir.rs"),
+		fieldless
+			.generate()
+			.expect("generate the fieldless HIR and lowerer"),
+	)
+	.expect("write generated fieldless HIR");
 
 	println!("cargo::rerun-if-changed=build.rs");
 }

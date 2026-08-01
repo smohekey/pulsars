@@ -13,6 +13,15 @@ pub mod ast {
 	include!(concat!(env!("OUT_DIR"), "/arrow_ast.rs"));
 }
 
+/// Promoted ordinary-role regions with leading branch tokens.
+pub mod role_regions {
+	include!(concat!(env!("OUT_DIR"), "/role_regions.rs"));
+
+	pub mod ast {
+		include!(concat!(env!("OUT_DIR"), "/role_regions_ast.rs"));
+	}
+}
+
 /// One tiny `item*` language per [`TriviaPolicy`](pulsars_syntax::TriviaPolicy), so a test
 /// can compare where a line break lands under each. Only the policy differs.
 pub mod trivia {

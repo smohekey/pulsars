@@ -67,6 +67,23 @@ impl Hir {
 			let index = index as u32;
 			quote! { #index => ::core::option::Option::Some(Self::#variant) }
 		});
+		let field_from_id = if names.field_order.is_empty() {
+			quote! {
+				pub const fn from_id(_id: ::pulsars_hir::HirFieldId) -> ::core::option::Option<Self> {
+					::core::option::Option::None
+				}
+			}
+		} else {
+			quote! {
+				pub const fn from_id(id: ::pulsars_hir::HirFieldId) -> ::core::option::Option<Self> {
+					match id.get() {
+						#(#field_from_id_arms,)*
+						_ => ::core::option::Option::None,
+					}
+				}
+			}
+		};
+		let field_repr = (!names.field_order.is_empty()).then(|| quote! { #[repr(u32)] });
 		let vocabulary = generate_vocabulary(self, &names);
 
 		let generated_types = names
@@ -133,7 +150,7 @@ impl Hir {
 			}
 
 			/// Canonical schema-scoped identity of a generated product field.
-			#[repr(u32)]
+			#field_repr
 			#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 			pub enum HirField {
 				#(#field_variants,)*
@@ -142,12 +159,7 @@ impl Hir {
 			impl HirField {
 				/// Decodes a schema-scoped runtime identity.
 				#[must_use]
-				pub const fn from_id(id: ::pulsars_hir::HirFieldId) -> ::core::option::Option<Self> {
-					match id.get() {
-						#(#field_from_id_arms,)*
-						_ => ::core::option::Option::None,
-					}
-				}
+				#field_from_id
 
 				/// Erases this generated field for language-agnostic runtime artifacts.
 				#[must_use]
@@ -198,6 +210,15 @@ fn article_tokens(article: ResolvedArticle) -> TokenStream {
 }
 
 fn generate_vocabulary(hir: &Hir, names: &GeneratedNames) -> TokenStream {
+	let has_patterns = hir
+		.targets()
+		.iter()
+		.any(|target| target.recognition.is_some());
+	let pattern_index = if has_patterns {
+		format_ident!("pattern_index")
+	} else {
+		format_ident!("_pattern_index")
+	};
 	let target_arms = names.target_order.iter().map(|id| {
 		let variant = &names.targets[id].type_ident;
 		let target = &hir.targets()[id.0];
@@ -219,6 +240,22 @@ fn generate_vocabulary(hir: &Hir, names: &GeneratedNames) -> TokenStream {
 		let target_variant = &names.targets[&target_id].type_ident;
 		quote! { HirField::#field_variant => HirTarget::#target_variant }
 	});
+	let field_target = if names.field_order.is_empty() {
+		quote! {
+			fn field_target(_field: ::pulsars_hir::HirFieldId) -> ::core::option::Option<::pulsars_hir::Noun> {
+				::core::option::Option::None
+			}
+		}
+	} else {
+		quote! {
+			fn field_target(field: ::pulsars_hir::HirFieldId) -> ::core::option::Option<::pulsars_hir::Noun> {
+				let target = match HirField::from_id(field)? {
+					#(#field_target_arms,)*
+				};
+				<Self as ::pulsars_hir::DiagnosticVocabulary>::target(target.id())
+			}
+		}
+	};
 
 	let pattern_arms = names.target_order.iter().filter_map(|id| {
 		let recognition = hir.targets()[id.0].recognition.as_ref()?;
@@ -251,13 +288,35 @@ fn generate_vocabulary(hir: &Hir, names: &GeneratedNames) -> TokenStream {
 			});
 		let end = recognition.elements.len() as u32;
 		Some(quote! {
-			HirTarget::#target_variant => match pattern_index {
+			HirTarget::#target_variant => match #pattern_index {
 				#(#elements,)*
 				#end => ::core::option::Option::Some(::pulsars_hir::PatternExpectation::End),
 				_ => ::core::option::Option::None,
 			}
 		})
 	});
+	let pattern_expectation = if has_patterns {
+		quote! {
+			fn pattern_expectation(
+				target: ::pulsars_hir::HirTargetId,
+				#pattern_index: u32,
+			) -> ::core::option::Option<::pulsars_hir::PatternExpectation> {
+				match HirTarget::from_id(target)? {
+					#(#pattern_arms,)*
+					_ => ::core::option::Option::None,
+				}
+			}
+		}
+	} else {
+		quote! {
+			fn pattern_expectation(
+				_target: ::pulsars_hir::HirTargetId,
+				#pattern_index: u32,
+			) -> ::core::option::Option<::pulsars_hir::PatternExpectation> {
+				::core::option::Option::None
+			}
+		}
+	};
 
 	quote! {
 		/// Generated language vocabulary used by diagnostic presentation adapters.
@@ -279,26 +338,13 @@ fn generate_vocabulary(hir: &Hir, names: &GeneratedNames) -> TokenStream {
 				})
 			}
 
-			fn field_target(field: ::pulsars_hir::HirFieldId) -> ::core::option::Option<::pulsars_hir::Noun> {
-				let target = match HirField::from_id(field)? {
-					#(#field_target_arms,)*
-				};
-				<Self as ::pulsars_hir::DiagnosticVocabulary>::target(target.id())
-			}
+			#field_target
 
 			fn syntax_role(role: ::pulsars_syntax::SyntaxRoleId) -> ::core::option::Option<&'static str> {
 				syntax::SyntaxRole::from_id(role).map(syntax::SyntaxRole::name)
 			}
 
-			fn pattern_expectation(
-				target: ::pulsars_hir::HirTargetId,
-				pattern_index: u32,
-			) -> ::core::option::Option<::pulsars_hir::PatternExpectation> {
-				match HirTarget::from_id(target)? {
-					#(#pattern_arms,)*
-					_ => ::core::option::Option::None,
-				}
-			}
+			#pattern_expectation
 		}
 	}
 }

@@ -11,3 +11,21 @@ pub mod hir {
 
 	include!(concat!(env!("OUT_DIR"), "/modules_hir.rs"));
 }
+
+#[cfg(test)]
+#[allow(dead_code)]
+mod fieldless_hir {
+	use pulsars_modules_syntax::ast as syntax;
+
+	include!(concat!(env!("OUT_DIR"), "/fieldless_hir.rs"));
+
+	#[test]
+	fn vocabulary_has_no_field_targets() {
+		assert!(
+			<Vocabulary as pulsars_hir::DiagnosticVocabulary>::field_target(
+				pulsars_hir::HirFieldId::new(0),
+			)
+			.is_none()
+		);
+	}
+}

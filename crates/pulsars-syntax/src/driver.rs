@@ -22,7 +22,7 @@ use std::rc::Rc;
 use regex_automata::{dfa::Automaton, Anchored, Input};
 
 use crate::{
-	builder::EventLog,
+	builder::{EventLog, ReplayEvent},
 	gss::{Gss, NodeId, ROOT},
 	Event, Language, LedForm, Node, ParseTable, PrattAtom, PrattLed, Predicate, Source, Symbol,
 	SyntaxTree, TokenKind,
@@ -278,6 +278,9 @@ where
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Frame {
 	Sym(Symbol),
+	/// Refine the innermost open boundary for `role` to this actually reached
+	/// capture point. Emits no public parser event or syntax node.
+	RoleCapture(u32),
 	/// End-of-rule marker: emit `Close` unless `rule` is transparent; pop the mode stack.
 	Close(usize),
 	/// Parse an expression for pratt `rule` at minimum binding power `min_bp`.
@@ -639,7 +642,7 @@ struct Completion {
 
 impl Completion {
 	/// Materialize the body delta (events/rank past the first caller's base) for a late caller.
-	fn deltas(&self) -> (Vec<Event>, Vec<u32>) {
+	fn deltas(&self) -> (Vec<ReplayEvent>, Vec<u32>) {
 		(
 			self.events.delta_since(&self.ev_base),
 			self.rank.suffix_from(self.rk_base),
@@ -930,7 +933,7 @@ fn pop_fanout<L: Language>(
 	let parents: Vec<NodeId> = gss.parents(node).to_vec();
 	let mut resumes = Vec::with_capacity(parents.len());
 	// The body delta, materialized at most once and only for non-primary callers (see the doc).
-	let mut graft: Option<(Vec<Event>, Vec<u32>)> = None;
+	let mut graft: Option<(Vec<ReplayEvent>, Vec<u32>)> = None;
 	for cont in parents {
 		let cs = &edge_state[&(node, cont)];
 		// Resume each caller's continuation: events/modes/markers/rank grafted onto that caller's
@@ -999,7 +1002,7 @@ fn run<L, FromKind>(
 	bytes: &[u8],
 	token_id: &FromKind,
 	start: usize,
-) -> Option<Vec<Event>>
+) -> Option<Vec<ReplayEvent>>
 where
 	L: Language,
 	FromKind: Fn(L::TokenKind) -> usize,
@@ -1103,6 +1106,10 @@ where
 					fork.stack = pop_frame(gss, fork.stack);
 					fork.events.push(Event::RoleEnd(role));
 				}
+				Some(Frame::RoleCapture(role)) => {
+					fork.stack = pop_frame(gss, fork.stack);
+					fork.events.push_role_capture(role);
+				}
 				Some(Frame::Sym(Symbol::Terminal(t))) => {
 					let mode = fork.mode();
 					// A zero-width assertion consumes no token and emits no event: its reading
@@ -1140,6 +1147,11 @@ where
 					}
 				}
 				Some(Frame::Sym(Symbol::NonTerminal(a))) => {
+					if let Some(role) = table.role_capture(a) {
+						fork.stack = pop_frame(gss, fork.stack);
+						fork.events.push_role_capture(role);
+						continue;
+					}
 					// A Pratt rule: enter the precedence climb on the stack.
 					if table.pratt_spec(a).is_some() {
 						let entered = table.lex_mode_or(a, fork.mode());
@@ -1588,6 +1600,7 @@ where
 					close: *close,
 					role: op.roles[1],
 				});
+				push!(Frame::RoleCapture(op.roles[1]));
 				push!(Frame::Sym(Symbol::RoleStart(op.roles[1])));
 			}
 			LedForm::Tail { rule: tail } => push_role_frame(
@@ -1605,6 +1618,7 @@ where
 					role: op.roles[1],
 					expect_arg: true,
 				});
+				push!(Frame::RoleCapture(op.roles[1]));
 				push!(Frame::Sym(Symbol::RoleStart(op.roles[1])));
 			}
 			LedForm::Member { name } => {
@@ -1632,6 +1646,7 @@ where
 	fn push_role_frame<L: Language>(fork: &mut Fork<L>, gss: &mut StackGss, role: u32, frame: Frame) {
 		fork.stack = push_frame(gss, fork.stack, Frame::Sym(Symbol::RoleEnd(role)));
 		fork.stack = push_frame(gss, fork.stack, frame);
+		fork.stack = push_frame(gss, fork.stack, Frame::RoleCapture(role));
 		fork.stack = push_frame(gss, fork.stack, Frame::Sym(Symbol::RoleStart(role)));
 	}
 

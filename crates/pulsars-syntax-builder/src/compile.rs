@@ -157,6 +157,11 @@ struct Compiler {
 	/// the driver commits to the non-empty production wherever its first token is present, dropping
 	/// the empty reading. Set only on `__opt_*` rules; every other rule is non-greedy.
 	rule_greedy: Vec<bool>,
+	/// `rule_role_capture[rule] = Some(role)` for the transparent epsilon action rule
+	/// that marks an actually reached direct capture.
+	rule_role_capture: Vec<Option<u32>>,
+	/// One shared capture-action rule per generated role.
+	role_capture_rules: FxHashMap<u32, usize>,
 	/// `pratt_specs[rule] = Some` for a Pratt expression rule (by original rule id).
 	pratt_specs: Vec<Option<PrattSpec>>,
 	/// `terminal_modes[terminal] = the lexer-mode indices the terminal lives in`.
@@ -273,6 +278,8 @@ impl Compiler {
 			recovery_sets,
 			rule_transparent: vec![false; rules.len()],
 			rule_greedy: vec![false; rules.len()],
+			rule_role_capture: vec![None; rules.len()],
+			role_capture_rules: FxHashMap::default(),
 			pratt_specs: vec![None; rules.len()],
 			terminal_modes,
 			mode_count,
@@ -442,7 +449,7 @@ impl Compiler {
 	fn normalize(
 		&mut self,
 		expr: &Expression,
-		role_regions: &FxHashMap<usize, Vec<u32>>,
+		role_plan: &RolePlan,
 	) -> Result<Vec<Vec<Symbol>>, LanguageError> {
 		let productions = match expr {
 			Expression::Terminal(t) => {
@@ -457,7 +464,7 @@ impl Compiler {
 			// Only a `named` expression whose direct child is a terminal or rule is a
 			// generated role. Compound wrappers are transparent grouping annotations;
 			// their nested direct captures are normalized normally.
-			Expression::Named(_, _, inner) => self.normalize(inner, role_regions)?,
+			Expression::Named(_, _, inner) => self.normalize(inner, role_plan)?,
 			Expression::Optional { inner, greedy } => {
 				// Introduce a synthetic rule:  O = inner | ε.
 				//
@@ -475,8 +482,9 @@ impl Compiler {
 				// A greedy optional carries its declared preference on the synthetic rule; the driver
 				// reads it to drop the ε reading when `inner`'s first token is present.
 				self.rule_greedy.push(*greedy);
+				self.rule_role_capture.push(None);
 
-				let mut prods = self.normalize(inner, role_regions)?;
+				let mut prods = self.normalize(inner, role_plan)?;
 				prods.push(Vec::new()); // ε
 
 				self.rule_prods[s] = prods;
@@ -486,7 +494,7 @@ impl Compiler {
 			Expression::Alternate(arms) | Expression::Category(arms) => {
 				let mut alts = Vec::new();
 				for arm in arms {
-					alts.extend(self.normalize(arm, role_regions)?);
+					alts.extend(self.normalize(arm, role_plan)?);
 				}
 				alts
 			}
@@ -495,7 +503,7 @@ impl Compiler {
 				// set of prefix sequences.
 				let mut result: Vec<Vec<Symbol>> = vec![Vec::new()];
 				for part in parts {
-					let part_alts = self.normalize(part, role_regions)?;
+					let part_alts = self.normalize(part, role_plan)?;
 					let mut next = Vec::with_capacity(result.len() * part_alts.len());
 					for prefix in &result {
 						for alt in &part_alts {
@@ -517,8 +525,9 @@ impl Compiler {
 				self.recovery_sets.push(Vec::new());
 				self.rule_transparent.push(true);
 				self.rule_greedy.push(false);
+				self.rule_role_capture.push(None);
 
-				let inner_alts = self.normalize(inner, role_regions)?;
+				let inner_alts = self.normalize(inner, role_plan)?;
 				let mut prods: Vec<Vec<Symbol>> = inner_alts
 					.into_iter()
 					.map(|mut syms| {
@@ -541,7 +550,8 @@ impl Compiler {
 			}
 		};
 
-		Ok(wrap_role_region(expr, productions, role_regions))
+		let productions = self.mark_role_capture(expr, productions, role_plan);
+		Ok(wrap_role_region(expr, productions, &role_plan.regions))
 	}
 
 	/// [`normalize`](Self::normalize) a rule's body, tagging a nested-`pratt` error with the
@@ -552,8 +562,8 @@ impl Compiler {
 		expr: &Expression,
 		rule_name: &str,
 	) -> Result<Vec<Vec<Symbol>>, LanguageError> {
-		let role_regions = self.role_regions(expr, rule_name);
-		self.normalize(expr, &role_regions).map_err(|e| match e {
+		let role_plan = self.role_plan(expr, rule_name);
+		self.normalize(expr, &role_plan).map_err(|e| match e {
 			LanguageError::NestedPratt(_) => LanguageError::NestedPratt(rule_name.to_owned()),
 			other => other,
 		})
@@ -566,16 +576,24 @@ impl Compiler {
 	/// nullable, repeated, or alternative expression is then promoted to the region
 	/// so the actions execute once even when the capture is absent or repeats zero
 	/// times.
-	fn role_regions(&self, expr: &Expression, owner: &str) -> FxHashMap<usize, Vec<u32>> {
+	fn role_plan(&self, expr: &Expression, owner: &str) -> RolePlan {
 		let mut nodes = FxHashMap::<Vec<usize>, &Expression>::default();
 		let mut captures = FxHashMap::<String, Vec<Vec<usize>>>::default();
 		collect_role_region_inputs(expr, &mut Vec::new(), &mut nodes, &mut captures);
 
-		let mut regions = FxHashMap::<usize, Vec<u32>>::default();
+		let mut plan = RolePlan::default();
 		for (name, paths) in captures {
 			let Some(role) = self.role_ids.get(&(owner.to_owned(), name)) else {
 				continue;
 			};
+			for path in &paths {
+				let expression = nodes[path];
+				plan
+					.captures
+					.entry(expression as *const Expression as usize)
+					.or_default()
+					.push(*role);
+			}
 			let mut region = lowest_common_region(&paths);
 			for depth in 0..=region.len() {
 				let ancestor = &region[..depth];
@@ -594,15 +612,56 @@ impl Compiler {
 			}
 
 			let expression = nodes[&region];
-			regions
+			plan
+				.regions
 				.entry(expression as *const Expression as usize)
 				.or_default()
 				.push(*role);
 		}
-		for roles in regions.values_mut() {
+		for roles in plan.regions.values_mut() {
 			roles.sort_unstable();
 		}
-		regions
+		for roles in plan.captures.values_mut() {
+			roles.sort_unstable();
+		}
+		plan
+	}
+
+	fn mark_role_capture(
+		&mut self,
+		expression: &Expression,
+		productions: Vec<Vec<Symbol>>,
+		role_plan: &RolePlan,
+	) -> Vec<Vec<Symbol>> {
+		let Some(roles) = role_plan
+			.captures
+			.get(&(expression as *const Expression as usize))
+		else {
+			return productions;
+		};
+		let capture_rules = roles
+			.iter()
+			.map(|&role| Symbol::NonTerminal(self.role_capture_rule(role)))
+			.collect::<Vec<_>>();
+		productions
+			.into_iter()
+			.map(|symbols| capture_rules.iter().copied().chain(symbols).collect())
+			.collect()
+	}
+
+	fn role_capture_rule(&mut self, role: u32) -> usize {
+		if let Some(&rule) = self.role_capture_rules.get(&role) {
+			return rule;
+		}
+		let rule = self.rule_prods.len();
+		self.rule_names.push(format!("__role_capture_{role}"));
+		self.rule_prods.push(vec![Vec::new()]);
+		self.recovery_sets.push(Vec::new());
+		self.rule_transparent.push(true);
+		self.rule_greedy.push(false);
+		self.rule_role_capture.push(Some(role));
+		self.role_capture_rules.insert(role, rule);
+		rule
 	}
 
 	fn build(self, allow_conflicts: bool) -> Result<ParseTable, LanguageError> {
@@ -938,6 +997,7 @@ impl Compiler {
 			self.terminal_member_contextual,
 			self.terminal_predicate,
 		);
+		table.set_role_captures(self.rule_role_capture);
 		// Pratt specs are by original rule id; pad to the final rule count (synthetic
 		// `Repeat`/`Optional` rules, appended during normalize, are never Pratt rules).
 		let mut pratt_specs = self.pratt_specs;
@@ -953,6 +1013,12 @@ impl Compiler {
 			.cloned()
 			.unwrap_or_else(|| "<eof>".to_owned())
 	}
+}
+
+#[derive(Default)]
+struct RolePlan {
+	regions: FxHashMap<usize, Vec<u32>>,
+	captures: FxHashMap<usize, Vec<u32>>,
 }
 
 fn collect_role_region_inputs<'a>(
