@@ -1973,7 +1973,7 @@ where
 	let bytes = source.as_bytes();
 	let start = table.start();
 	let events = run::<L, _>(table, bytes, &token_id, start).unwrap_or_default();
-	crate::builder::replay(&src, table, &events, token_id, rule_kind)
+	crate::builder::replay(&src, table, &events, token_id, rule_kind, true)
 }
 
 /// Lex and parse `source` *as the rule `rule`*, returning its green node — the engine behind a
@@ -1992,7 +1992,7 @@ where
 	FromKind: Fn(L::TokenKind) -> usize + Copy,
 	ToKind: Fn(usize) -> L::SyntaxKind,
 {
-	let (tree, diagnostics) = parse_fragment_tree(table, source, rule, token_id, rule_kind);
+	let (tree, diagnostics) = parse_fragment_impl(table, source, rule, token_id, rule_kind, false);
 	(tree.root().clone(), diagnostics)
 }
 
@@ -2013,7 +2013,30 @@ where
 	FromKind: Fn(L::TokenKind) -> usize + Copy,
 	ToKind: Fn(usize) -> L::SyntaxKind,
 {
+	parse_fragment_impl(table, source, rule, token_id, rule_kind, true)
+}
+
+fn parse_fragment_impl<L, FromKind, ToKind>(
+	table: &ParseTable,
+	source: &str,
+	rule: usize,
+	token_id: FromKind,
+	rule_kind: ToKind,
+	retain_role_boundaries: bool,
+) -> (SyntaxTree<L>, Vec<crate::builder::Diagnostic>)
+where
+	L: Language,
+	FromKind: Fn(L::TokenKind) -> usize + Copy,
+	ToKind: Fn(usize) -> L::SyntaxKind,
+{
 	let src = Source::from(source);
 	let events = run::<L, _>(table, source.as_bytes(), &token_id, rule).unwrap_or_default();
-	crate::builder::replay(&src, table, &events, token_id, rule_kind)
+	crate::builder::replay(
+		&src,
+		table,
+		&events,
+		token_id,
+		rule_kind,
+		retain_role_boundaries,
+	)
 }

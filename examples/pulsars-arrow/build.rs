@@ -1057,6 +1057,12 @@ fn role_regions() -> Language {
 		fn r() -> Terminal {
 			terminal("R", || named_token("R", "r"))
 		}
+		fn n() -> Terminal {
+			terminal("N", || named_token("N", "n"))
+		}
+		fn x() -> Terminal {
+			terminal("X", || named_token("X", "x"))
+		}
 		fn alternate_case() -> Rule {
 			rule("alternate-case", |_me| {
 				alt((seq((&a(), named("value", &b()))), seq((&c(),))))
@@ -1082,11 +1088,17 @@ fn role_regions() -> Language {
 				))
 			})
 		}
+		fn nested_nullable_case() -> Rule {
+			rule("nested-nullable-case", |_me| {
+				alt((seq((&n(), opt(named("value", &b())))), seq((&x(),))))
+			})
+		}
 		fn document() -> Rule {
 			rule("document", |_me| {
 				alt((
 					named("alternate", &alternate_case()),
 					named("bounded-repeat", &bounded_repeat_case()),
+					named("nested-nullable", &nested_nullable_case()),
 					named("optional", &optional_case()),
 					named("repeated", &repeated_case()),
 				))

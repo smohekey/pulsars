@@ -248,15 +248,6 @@ impl Diagnostic for PresentedDiagnostic {
 	}
 }
 
-/// Presents one structured compiler diagnostic.
-pub trait Presenter<D> {
-	/// Converts `diagnostic` using current source state.
-	fn present<SourceId>(
-		diagnostic: &D,
-		context: &PresentationContext<SourceId>,
-	) -> Result<PresentedDiagnostic, PresentationError>;
-}
-
 /// Presenter for generated HIR lowering diagnostics using vocabulary `V`.
 pub struct HirPresenter<V>(PhantomData<fn() -> V>);
 
@@ -365,19 +356,6 @@ where
 			}
 		};
 		presentation.finish(context)
-	}
-}
-
-impl<V> Presenter<pulsars_hir::Diagnostic> for HirPresenter<V>
-where
-	V: DiagnosticVocabulary,
-{
-	fn present<SourceId>(
-		diagnostic: &pulsars_hir::Diagnostic,
-		context: &PresentationContext<SourceId>,
-	) -> Result<PresentedDiagnostic, PresentationError> {
-		Self::validate_context(context)?;
-		Self::present_validated(diagnostic, context)
 	}
 }
 
@@ -539,7 +517,7 @@ mod tests {
 	}
 
 	#[test]
-	fn direct_hir_presentation_rejects_a_mismatched_context_schema() {
+	fn hir_presentation_requires_matching_artifact_and_context_schemas() {
 		let diagnostic = pulsars_hir::Diagnostic::new(
 			HirTargetId::new(0),
 			Vec::<HirStep>::new(),
@@ -548,13 +526,40 @@ mod tests {
 				target: HirTargetId::new(0),
 			},
 		);
+		let matching = pulsars_hir::Diagnostics::from_entries(
+			FixtureVocabulary::hir_schema(),
+			FixtureVocabulary::syntax_schema(),
+			[diagnostic.clone()],
+		);
 		let context = fixture_context(SyntaxSchemaFingerprint::new([9; 32]));
 
 		assert!(matches!(
-			<HirPresenter<FixtureVocabulary> as Presenter<pulsars_hir::Diagnostic>>::present(
-				&diagnostic,
-				&context,
-			),
+			HirPresenter::<FixtureVocabulary>::present_all(&matching, &context),
+			Err(PresentationError::SyntaxSchema(SyntaxSchemaMismatch { expected, actual }))
+				if expected == FixtureVocabulary::syntax_schema()
+					&& actual == SyntaxSchemaFingerprint::new([9; 32])
+		));
+
+		let wrong_hir = pulsars_hir::Diagnostics::from_entries(
+			SchemaFingerprint::new([9; 32]),
+			FixtureVocabulary::syntax_schema(),
+			[diagnostic.clone()],
+		);
+		let context = fixture_context(FixtureVocabulary::syntax_schema());
+		assert!(matches!(
+			HirPresenter::<FixtureVocabulary>::present_all(&wrong_hir, &context),
+			Err(PresentationError::HirSchemaMismatch { expected, actual })
+				if expected == FixtureVocabulary::hir_schema()
+					&& actual == SchemaFingerprint::new([9; 32])
+		));
+
+		let wrong_syntax = pulsars_hir::Diagnostics::from_entries(
+			FixtureVocabulary::hir_schema(),
+			SyntaxSchemaFingerprint::new([9; 32]),
+			[diagnostic],
+		);
+		assert!(matches!(
+			HirPresenter::<FixtureVocabulary>::present_all(&wrong_syntax, &context),
 			Err(PresentationError::SyntaxSchema(SyntaxSchemaMismatch { expected, actual }))
 				if expected == FixtureVocabulary::syntax_schema()
 					&& actual == SyntaxSchemaFingerprint::new([9; 32])
@@ -579,11 +584,13 @@ mod tests {
 				SyntaxAnchor::root(),
 				kind,
 			);
+			let diagnostics = pulsars_hir::Diagnostics::from_entries(
+				FixtureVocabulary::hir_schema(),
+				FixtureVocabulary::syntax_schema(),
+				[diagnostic],
+			);
 			assert!(matches!(
-				<HirPresenter<FixtureVocabulary> as Presenter<pulsars_hir::Diagnostic>>::present(
-					&diagnostic,
-					&context,
-				),
+				HirPresenter::<FixtureVocabulary>::present_all(&diagnostics, &context),
 				Err(PresentationError::UnknownSyntaxRole(role)) if role == unknown
 			));
 		}
@@ -600,13 +607,15 @@ mod tests {
 				target: HirTargetId::new(0),
 			},
 		);
+		let diagnostics = pulsars_hir::Diagnostics::from_entries(
+			FixtureVocabulary::hir_schema(),
+			FixtureVocabulary::syntax_schema(),
+			[diagnostic],
+		);
 		let context = fixture_context(FixtureVocabulary::syntax_schema());
 
 		assert!(matches!(
-			<HirPresenter<FixtureVocabulary> as Presenter<pulsars_hir::Diagnostic>>::present(
-				&diagnostic,
-				&context,
-			),
+			HirPresenter::<FixtureVocabulary>::present_all(&diagnostics, &context),
 			Err(PresentationError::UnknownSyntaxRole(role)) if role == unknown
 		));
 	}

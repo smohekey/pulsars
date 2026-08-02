@@ -144,6 +144,7 @@ where
 	trivia_policy: TriviaPolicy,
 	token_id: FromKind,
 	rule_kind: ToKind,
+	track_roles: bool,
 	children: Vec<Node<L>>,
 	owner_children: Vec<RoleOwner>,
 	/// Open nodes: where their children start, and their kind.
@@ -206,6 +207,7 @@ where
 		trivia_policy: TriviaPolicy,
 		token_id: FromKind,
 		rule_kind: ToKind,
+		track_roles: bool,
 	) -> Self {
 		Self {
 			reader: TokenReader::new(source),
@@ -213,6 +215,7 @@ where
 			trivia_policy,
 			token_id,
 			rule_kind,
+			track_roles,
 			children: Vec::new(),
 			owner_children: Vec::new(),
 			nodes: Vec::new(),
@@ -272,7 +275,9 @@ where
 		self.offset += token.len();
 		self.diagnostic_offset = self.offset;
 		self.children.push(token.into());
-		self.owner_children.push(RoleOwner::Token);
+		if self.track_roles {
+			self.owner_children.push(RoleOwner::Token);
+		}
 	}
 
 	/// Place the pending leading trivia and the significant token (if any).
@@ -300,7 +305,9 @@ where
 		let (root, owner_root) = if self.children.len() == 1 {
 			(
 				self.children.pop().expect("len == 1"),
-				self.owner_children.pop().expect("owner len == 1"),
+				self
+					.track_roles
+					.then(|| self.owner_children.pop().expect("owner len == 1")),
 			)
 		} else if trailing_trivia_only {
 			// The top rule produced a single node followed only by trivia that had
@@ -317,22 +324,24 @@ where
 				.cloned()
 				.chain(self.children[1..].iter().cloned())
 				.collect();
-			let mut owners = std::mem::take(&mut self.owner_children);
-			let RoleOwner::Syntax {
-				owner,
-				children: mut owner_children,
-			} = owners.remove(0)
-			else {
-				unreachable!("syntax root has syntax ownership")
-			};
-			owner_children.extend(owners);
-			(
-				Syntax::new(kind, children.into_iter()).into(),
-				RoleOwner::Syntax {
+			let owner_root = if self.track_roles {
+				let mut owners = std::mem::take(&mut self.owner_children);
+				let RoleOwner::Syntax {
+					owner,
+					children: mut owner_children,
+				} = owners.remove(0)
+				else {
+					unreachable!("syntax root has syntax ownership")
+				};
+				owner_children.extend(owners);
+				Some(RoleOwner::Syntax {
 					owner,
 					children: owner_children,
-				},
-			)
+				})
+			} else {
+				None
+			};
+			(Syntax::new(kind, children.into_iter()).into(), owner_root)
 		} else {
 			// Content the top rule didn't enclose: wrap it so nothing is lost.
 			let kind = <L::SyntaxKind as SyntaxKind>::error();
@@ -340,15 +349,18 @@ where
 			let syntax = self.cache.syntax(kind, &mut self.children, 0..len);
 			(
 				syntax.into(),
-				RoleOwner::Syntax {
+				self.track_roles.then(|| RoleOwner::Syntax {
 					owner: None,
 					children: std::mem::take(&mut self.owner_children),
-				},
+				}),
 			)
 		};
+		let role_boundaries = owner_root.map_or_else(RoleBoundaries::default, |owner_root| {
+			RoleBoundaries::new(self.role_boundaries, owner_root)
+		});
 
 		(
-			SyntaxTree::with_role_boundaries(root, RoleBoundaries::new(self.role_boundaries, owner_root)),
+			SyntaxTree::with_role_boundaries(root, role_boundaries),
 			self.diagnostics,
 		)
 	}
@@ -368,7 +380,10 @@ where
 		}
 	}
 
-	fn start_owner(&mut self, roles: &[u32]) -> usize {
+	fn start_owner(&mut self, roles: &[u32]) -> Option<usize> {
+		if !self.track_roles {
+			return None;
+		}
 		let owner = self.owner_count;
 		self.owner_count += 1;
 		self.owner_stack.push(owner);
@@ -384,7 +399,7 @@ where
 			let previous = self.role_boundary_index.insert((owner, role), index);
 			debug_assert!(previous.is_none(), "duplicate role in one rule layout");
 		}
-		owner
+		Some(owner)
 	}
 
 	fn end_owner(&mut self, owner: usize) {
@@ -408,8 +423,8 @@ where
 		self.nodes.push(OpenNode {
 			start: self.children.len(),
 			kind,
-			owner: Some(owner),
-			closes_owner: true,
+			owner,
+			closes_owner: owner.is_some(),
 		});
 	}
 
@@ -425,7 +440,10 @@ where
 		self.nodes.push(OpenNode {
 			start: at,
 			kind,
-			owner: self.owner_stack.last().copied(),
+			owner: self
+				.track_roles
+				.then(|| self.owner_stack.last().copied())
+				.flatten(),
 			closes_owner: false,
 		});
 	}
@@ -441,10 +459,13 @@ where
 	}
 
 	fn pratt_owner_start(&mut self, roles: &[u32]) {
-		self.start_owner(roles);
+		let _ = self.start_owner(roles);
 	}
 
 	fn pratt_owner_end(&mut self) {
+		if !self.track_roles {
+			return;
+		}
 		let owner = *self
 			.owner_stack
 			.last()
@@ -457,15 +478,20 @@ where
 		// current. Place it; the next token is lexed lazily on the following
 		// peek, in whatever mode the parser has moved into by then.
 		self.place_pending();
-		self.significant_count = self
-			.significant_count
-			.checked_add(1)
-			.expect("syntax input exceeds u32 significant tokens");
+		if self.track_roles {
+			self.significant_count = self
+				.significant_count
+				.checked_add(1)
+				.expect("syntax input exceeds u32 significant tokens");
+		}
 		self.lexed = false;
 		self.boundary_divided = false;
 	}
 
 	fn role_start(&mut self, role: u32) {
+		if !self.track_roles {
+			return;
+		}
 		let owner = *self
 			.owner_stack
 			.last()
@@ -497,6 +523,9 @@ where
 	}
 
 	fn role_capture(&mut self, role: u32) {
+		if !self.track_roles {
+			return;
+		}
 		let role = SyntaxRoleId::new(role);
 		let open = self
 			.open_roles
@@ -516,6 +545,9 @@ where
 	}
 
 	fn role_end(&mut self, role: u32) {
+		if !self.track_roles {
+			return;
+		}
 		let role = SyntaxRoleId::new(role);
 		let open = self.open_roles.pop().expect("RoleEnd without RoleStart");
 		debug_assert_eq!(open.role, role, "grammar role events must nest");
@@ -576,13 +608,16 @@ where
 			closes_owner,
 		} = self.nodes.pop().expect("close without a matching open");
 		let len = self.children.len();
-		let owner_children = self.owner_children.drain(start..len).collect();
+		let owner_children = self
+			.track_roles
+			.then(|| self.owner_children.drain(start..len).collect());
 		let syntax = self.cache.syntax(kind, &mut self.children, start..len);
 		self.children.push(syntax.into());
-		self.owner_children.push(RoleOwner::Syntax {
-			owner,
-			children: owner_children,
-		});
+		if let Some(children) = owner_children {
+			self
+				.owner_children
+				.push(RoleOwner::Syntax { owner, children });
+		}
 		if closes_owner {
 			self.end_owner(owner.expect("ordinary syntax node owns its boundary region"));
 		}
@@ -662,13 +697,20 @@ pub(crate) fn replay<L, FromKind, ToKind>(
 	events: &[ReplayEvent],
 	token_id: FromKind,
 	rule_kind: ToKind,
+	retain_role_boundaries: bool,
 ) -> (SyntaxTree<L>, Vec<Diagnostic>)
 where
 	L: Language,
 	FromKind: Fn(L::TokenKind) -> usize,
 	ToKind: Fn(usize) -> L::SyntaxKind,
 {
-	let mut driver = LexDriver::new(source, table.trivia_policy(), token_id, rule_kind);
+	let mut driver = LexDriver::new(
+		source,
+		table.trivia_policy(),
+		token_id,
+		rule_kind,
+		retain_role_boundaries && table.has_role_boundaries(),
+	);
 	// The precedence-climb marker stack: `Marker` pushes the current children checkpoint, an
 	// `OpenAtMarker` wraps from the top one (without popping — a level wraps repeatedly as it
 	// climbs left-associatively), and `MarkerEnd` pops.
@@ -724,4 +766,126 @@ where
 		}
 	}
 	driver.finish()
+}
+
+#[cfg(test)]
+mod tests {
+	use regex_automata::dfa::dense;
+
+	use super::*;
+	use crate::{SyntaxKind, TokenMode};
+
+	struct TestLanguage;
+
+	#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+	enum TestToken {
+		Word,
+		Error,
+		Eof,
+	}
+
+	struct TestMode;
+
+	impl TokenMode for TestMode {
+		type Language = TestLanguage;
+
+		fn dfa() -> &'static dense::DFA<&'static [u32]> {
+			panic!("owner bookkeeping test does not lex")
+		}
+
+		fn to_kind(_: u32) -> TestToken {
+			panic!("owner bookkeeping test does not lex")
+		}
+	}
+
+	impl TokenKind for TestToken {
+		type Language = TestLanguage;
+		type DefaultMode = TestMode;
+
+		fn eof() -> Self {
+			Self::Eof
+		}
+
+		fn error() -> Self {
+			Self::Error
+		}
+
+		fn name(&self) -> &'static str {
+			match self {
+				Self::Word => "word",
+				Self::Error => "error",
+				Self::Eof => "eof",
+			}
+		}
+	}
+
+	#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+	enum TestSyntax {
+		Root,
+		Error,
+	}
+
+	impl SyntaxKind for TestSyntax {
+		type Language = TestLanguage;
+
+		fn error() -> Self {
+			Self::Error
+		}
+
+		fn name(&self) -> &'static str {
+			match self {
+				Self::Root => "root",
+				Self::Error => "error",
+			}
+		}
+	}
+
+	impl Language for TestLanguage {
+		type TokenKind = TestToken;
+		type SyntaxKind = TestSyntax;
+	}
+
+	#[test]
+	fn disabled_role_tracking_skips_parallel_owner_bookkeeping() {
+		let source = Source::from("");
+		let mut disabled = LexDriver::<TestLanguage, _, _>::new(
+			&source,
+			TriviaPolicy::Leading,
+			|_: TestToken| 0,
+			|_| TestSyntax::Root,
+			false,
+		);
+		disabled.open(0, &[7]);
+		disabled.role_start(7);
+		disabled.place(Token::new(TestToken::Word, "a"));
+
+		assert!(disabled.owner_children.is_empty());
+		assert!(disabled.owner_stack.is_empty());
+		assert!(disabled.open_roles.is_empty());
+		assert!(disabled.role_boundaries.is_empty());
+		assert!(disabled.role_boundary_index.is_empty());
+		assert!(disabled
+			.nodes
+			.last()
+			.is_some_and(|node| { node.owner.is_none() && !node.closes_owner }));
+
+		let mut enabled = LexDriver::<TestLanguage, _, _>::new(
+			&source,
+			TriviaPolicy::Leading,
+			|_: TestToken| 0,
+			|_| TestSyntax::Root,
+			true,
+		);
+		enabled.open(0, &[7]);
+		enabled.place(Token::new(TestToken::Word, "a"));
+
+		assert_eq!(enabled.owner_children.len(), 1);
+		assert_eq!(enabled.owner_stack.len(), 1);
+		assert_eq!(enabled.role_boundaries.len(), 1);
+		assert_eq!(enabled.role_boundary_index.len(), 1);
+		assert!(enabled
+			.nodes
+			.last()
+			.is_some_and(|node| node.owner.is_some() && node.closes_owner));
+	}
 }

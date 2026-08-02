@@ -58,3 +58,14 @@ fn repeated_capture_append_stays_before_trailing_syntax() {
 	assert_eq!(range("obrbq", &insertion), 4..4);
 	assert_eq!(range("obrb  \nq", &insertion), 4..4);
 }
+
+#[test]
+fn nested_nullable_capture_uses_the_innermost_region() {
+	let insertion = insertion(
+		SyntaxRole::DocumentNestedNullable,
+		SyntaxRole::NestedNullableCaseValue,
+	);
+	assert_eq!(range("n", &insertion), 1..1);
+	assert_eq!(range("n  \n", &insertion), 1..1);
+	assert_eq!(range("x", &insertion), 0..0);
+}

@@ -728,9 +728,11 @@ impl Compiler {
 	///
 	/// A role can have several direct captures (the usual `first (sep rest)*` list
 	/// shape). Its base region is their lowest common expression. Any enclosing
-	/// nullable, repeated, or alternative expression is then promoted to the region
-	/// so the actions execute once even when the capture is absent or repeats zero
-	/// times.
+	/// nearest enclosing nullable, repeated, or alternative expression is then
+	/// promoted to the region so the actions execute at the capture's grammatical
+	/// slot even when it is absent or repeats zero times. The owning node's preseeded
+	/// boundary remains the fallback when an outer alternative never reaches that
+	/// region at all.
 	fn role_plan(&self, expr: &Expression, owner: &str) -> RolePlan {
 		let mut nodes = FxHashMap::<Vec<usize>, &Expression>::default();
 		let mut captures = FxHashMap::<String, Vec<Vec<usize>>>::default();
@@ -750,7 +752,7 @@ impl Compiler {
 					.push(*role);
 			}
 			let mut region = lowest_common_region(&paths);
-			for depth in 0..=region.len() {
+			for depth in (0..=region.len()).rev() {
 				let ancestor = &region[..depth];
 				if nodes.get(ancestor).is_some_and(|expression| {
 					matches!(

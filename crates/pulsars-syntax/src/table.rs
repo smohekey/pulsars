@@ -278,6 +278,10 @@ pub struct ParseTable {
 	/// seed exactly one boundary per role and syntax-node occurrence before more
 	/// precise grammar or Pratt capture events refine it.
 	rule_roles: Vec<Vec<u32>>,
+	/// Derived once from `rule_roles`; not serialized because the layouts are the
+	/// source of truth. Replay uses it to avoid owner-sidecar bookkeeping for
+	/// grammars that cannot produce role boundaries.
+	has_role_boundaries: bool,
 	/// `lex_mode[rule_id]` – the lexer mode in which the rule's lookahead is
 	/// lexed (0 is the default mode). The PDA pushes it on entering the rule and
 	/// pops on leaving, so the active mode shadows the parse stack.
@@ -339,6 +343,7 @@ impl ParseTable {
 			rule_greedy,
 			role_capture: vec![None; rule_count],
 			rule_roles: vec![Vec::new(); rule_count],
+			has_role_boundaries: false,
 			pratt_specs: vec![None; rule_count],
 			lex_mode,
 			mode_count,
@@ -402,7 +407,12 @@ impl ParseTable {
 
 	#[doc(hidden)]
 	pub fn set_rule_roles(&mut self, roles: Vec<Vec<u32>>) {
+		self.has_role_boundaries = roles.iter().any(|roles| !roles.is_empty());
 		self.rule_roles = roles;
+	}
+
+	pub(crate) const fn has_role_boundaries(&self) -> bool {
+		self.has_role_boundaries
 	}
 
 	pub(crate) fn roles_for_rule(&self, rule: usize) -> &[u32] {
@@ -1074,6 +1084,8 @@ impl ParseTable {
 			}
 		}
 
+		let has_role_boundaries = rule_roles.iter().any(|roles| !roles.is_empty());
+
 		Ok(ParseTable {
 			terminal_count,
 			rule_count,
@@ -1091,6 +1103,7 @@ impl ParseTable {
 			rule_greedy,
 			role_capture,
 			rule_roles,
+			has_role_boundaries,
 			lex_mode,
 			mode_count,
 			trivia_policy,
