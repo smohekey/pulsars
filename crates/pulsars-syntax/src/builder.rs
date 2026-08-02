@@ -29,7 +29,7 @@ pub(crate) struct EventLog {
 	len: usize,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ReplayEvent {
 	Public(Event),
 	RoleCapture(u32),

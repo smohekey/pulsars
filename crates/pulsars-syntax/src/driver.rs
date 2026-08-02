@@ -1950,6 +1950,67 @@ where
 	}
 }
 
+/// Keep an ordinary requested rule as the sole structural root of its winning event stream.
+///
+/// Recovery can make progress before the requested rule expands, leaving error nodes before its
+/// `Open`, or after that rule has closed. Replay correctly preserves those nodes, but then has to
+/// wrap the multiple top-level nodes in an `Error` root. Move only the requested rule's own
+/// boundaries outward so the recovered content instead becomes its children. If the rule never
+/// expanded, recovery has no boundaries to move, so synthesize a balanced pair around the stream.
+///
+/// Transparent rules deliberately emit a concrete category member or Pratt product as their root;
+/// they have no entry-rule node to preserve and therefore bypass this normalization.
+fn normalize_entry_events(
+	mut events: Vec<ReplayEvent>,
+	rule: usize,
+	transparent: bool,
+) -> Vec<ReplayEvent> {
+	if transparent {
+		return events;
+	}
+
+	let Some(open) = events
+		.iter()
+		.position(|event| matches!(event, ReplayEvent::Public(Event::Open(found)) if *found == rule))
+	else {
+		events.insert(0, Event::Open(rule).into());
+		events.push(Event::Close.into());
+		return events;
+	};
+
+	let mut depth = 1usize;
+	let close = events[open + 1..]
+		.iter()
+		.position(|event| match event {
+			ReplayEvent::Public(Event::Open(_) | Event::OpenError | Event::OpenAtMarker(_)) => {
+				depth += 1;
+				false
+			}
+			ReplayEvent::Public(Event::Close) => {
+				depth -= 1;
+				depth == 0
+			}
+			_ => false,
+		})
+		.map(|relative| open + 1 + relative)
+		.expect("entry rule Open without a matching Close");
+
+	if open == 0 && close == events.len() - 1 {
+		return events;
+	}
+
+	let mut normalized = Vec::with_capacity(events.len());
+	normalized.push(Event::Open(rule).into());
+	normalized.extend(
+		events
+			.into_iter()
+			.enumerate()
+			.filter_map(|(index, event)| (index != open && index != close).then_some(event)),
+	);
+	normalized.push(Event::Close.into());
+	normalized
+}
+
 /// Lex and parse `source` into a lossless green tree. This is **the** parser: the byte-level
 /// lockstep machine forks only at the grammar's genuine conflicts and runs straight-line
 /// elsewhere, so it serves conflict-free and conflict-bearing grammars alike. It always produces a
@@ -1973,6 +2034,7 @@ where
 	let bytes = source.as_bytes();
 	let start = table.start();
 	let events = run::<L, _>(table, bytes, &token_id, start).unwrap_or_default();
+	let events = normalize_entry_events(events, start, table.is_transparent(start));
 	crate::builder::replay(&src, table, &events, token_id, rule_kind, true)
 }
 
@@ -2031,6 +2093,7 @@ where
 {
 	let src = Source::from(source);
 	let events = run::<L, _>(table, source.as_bytes(), &token_id, rule).unwrap_or_default();
+	let events = normalize_entry_events(events, rule, table.is_transparent(rule));
 	crate::builder::replay(
 		&src,
 		table,
@@ -2039,4 +2102,125 @@ where
 		rule_kind,
 		retain_role_boundaries,
 	)
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	fn events(items: impl IntoIterator<Item = Event>) -> Vec<ReplayEvent> {
+		items.into_iter().map(ReplayEvent::Public).collect()
+	}
+
+	#[test]
+	fn enclosed_entry_events_are_unchanged() {
+		let valid = events([
+			Event::Open(7),
+			Event::Open(8),
+			Event::Advance {
+				mode: 2,
+				rekind: Some(3),
+			},
+			Event::Close,
+			Event::Close,
+		]);
+		assert_eq!(normalize_entry_events(valid.clone(), 7, false), valid);
+
+		let empty = events([Event::Open(7), Event::Close]);
+		assert_eq!(normalize_entry_events(empty.clone(), 7, false), empty);
+	}
+
+	#[test]
+	fn entry_boundaries_move_around_leading_and_trailing_recovery() {
+		let original = events([
+			Event::OpenError,
+			Event::Advance {
+				mode: 0,
+				rekind: None,
+			},
+			Event::Close,
+			Event::Diagnostic("leading".to_owned()),
+			Event::Open(7),
+			Event::Open(8),
+			Event::Close,
+			Event::Marker,
+			Event::OpenAtMarker(9),
+			Event::Close,
+			Event::MarkerEnd,
+			Event::Close,
+			Event::OpenError,
+			Event::Advance {
+				mode: 0,
+				rekind: None,
+			},
+			Event::Close,
+			Event::Diagnostic("trailing".to_owned()),
+		]);
+		let expected = events([
+			Event::Open(7),
+			Event::OpenError,
+			Event::Advance {
+				mode: 0,
+				rekind: None,
+			},
+			Event::Close,
+			Event::Diagnostic("leading".to_owned()),
+			Event::Open(8),
+			Event::Close,
+			Event::Marker,
+			Event::OpenAtMarker(9),
+			Event::Close,
+			Event::MarkerEnd,
+			Event::OpenError,
+			Event::Advance {
+				mode: 0,
+				rekind: None,
+			},
+			Event::Close,
+			Event::Diagnostic("trailing".to_owned()),
+			Event::Close,
+		]);
+
+		assert_eq!(normalize_entry_events(original, 7, false), expected);
+	}
+
+	#[test]
+	fn unexpanded_entry_receives_balanced_boundaries() {
+		let recovery = events([
+			Event::OpenError,
+			Event::Advance {
+				mode: 0,
+				rekind: None,
+			},
+			Event::Close,
+			Event::Diagnostic("unexpected token".to_owned()),
+		]);
+		let expected = events([
+			Event::Open(7),
+			Event::OpenError,
+			Event::Advance {
+				mode: 0,
+				rekind: None,
+			},
+			Event::Close,
+			Event::Diagnostic("unexpected token".to_owned()),
+			Event::Close,
+		]);
+
+		assert_eq!(normalize_entry_events(recovery, 7, false), expected);
+	}
+
+	#[test]
+	fn transparent_entry_events_are_unchanged() {
+		let recovery = events([
+			Event::OpenError,
+			Event::Advance {
+				mode: 0,
+				rekind: None,
+			},
+			Event::Close,
+		]);
+
+		assert_eq!(normalize_entry_events(recovery.clone(), 7, true), recovery);
+	}
 }

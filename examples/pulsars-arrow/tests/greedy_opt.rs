@@ -14,7 +14,7 @@
 //! this. Slice 6 (make greediness grammar-declared) must keep the winner these tests pin.
 
 use pulsars_arrow::greedy_opt::{self, GreedyOptSyntax};
-use pulsars_syntax::{Cursor, SyntaxTree};
+use pulsars_syntax::{Cursor, Node, SyntaxTree};
 
 fn parse(source: &str) -> (SyntaxTree<greedy_opt::GreedyOpt>, usize) {
 	let table = greedy_opt::table();
@@ -36,6 +36,102 @@ fn count(cursor: &Cursor<greedy_opt::GreedyOpt>, kind: GreedyOptSyntax) -> usize
 			.iter()
 			.map(|c| count(c, kind))
 			.sum::<usize>()
+}
+
+fn direct_syntax_kinds(cursor: &Cursor<greedy_opt::GreedyOpt>) -> Vec<Option<GreedyOptSyntax>> {
+	cursor.children().iter().map(Cursor::syntax_kind).collect()
+}
+
+fn content_id(tree: &SyntaxTree<greedy_opt::GreedyOpt>) -> String {
+	let Node::Syntax(root) = tree.root() else {
+		panic!("a parsed document root must be a syntax node")
+	};
+	root.content_id().to_string()
+}
+
+#[test]
+fn recovery_keeps_the_doc_root_and_all_input() {
+	let (tree, errors) = parse(")");
+	assert_eq!(tree.text(), ")", "lossless");
+	assert_eq!(errors, 1);
+	assert_eq!(tree.cursor().syntax_kind(), Some(GreedyOptSyntax::Doc));
+	assert_eq!(
+		direct_syntax_kinds(&tree.cursor()),
+		vec![Some(GreedyOptSyntax::Error)]
+	);
+
+	let (tree, errors) = parse(")w;");
+	assert_eq!(tree.text(), ")w;", "lossless");
+	assert_eq!(errors, 1);
+	assert_eq!(tree.cursor().syntax_kind(), Some(GreedyOptSyntax::Doc));
+	assert_eq!(
+		direct_syntax_kinds(&tree.cursor()),
+		vec![Some(GreedyOptSyntax::Error), Some(GreedyOptSyntax::Stmt),]
+	);
+
+	let (tree, errors) = parse("w;)");
+	assert_eq!(tree.text(), "w;)", "lossless");
+	assert_eq!(errors, 1);
+	assert_eq!(tree.cursor().syntax_kind(), Some(GreedyOptSyntax::Doc));
+	assert_eq!(
+		direct_syntax_kinds(&tree.cursor()),
+		vec![Some(GreedyOptSyntax::Stmt), Some(GreedyOptSyntax::Error),]
+	);
+}
+
+#[test]
+fn deep_leading_recovery_stays_inside_the_doc_root() {
+	let (tree, errors) = parse("))*w;");
+	assert_eq!(tree.text(), "))*w;", "lossless");
+	assert_eq!(errors, 3);
+	assert_eq!(tree.cursor().syntax_kind(), Some(GreedyOptSyntax::Doc));
+	assert_eq!(
+		direct_syntax_kinds(&tree.cursor()),
+		vec![
+			Some(GreedyOptSyntax::Error),
+			Some(GreedyOptSyntax::Error),
+			Some(GreedyOptSyntax::Error),
+			Some(GreedyOptSyntax::Stmt),
+		]
+	);
+}
+
+#[test]
+fn fragment_recovery_keeps_the_requested_rule_root() {
+	let table = greedy_opt::table();
+	let (fragment, diagnostics) = pulsars_syntax::parse_fragment::<greedy_opt::GreedyOpt, _, _>(
+		&table,
+		")w;",
+		table.start(),
+		greedy_opt::token_id,
+		greedy_opt::rule_kind,
+	);
+	let cursor = Cursor::root(fragment);
+
+	assert_eq!(cursor.text(), ")w;", "lossless");
+	assert_eq!(diagnostics.len(), 1);
+	assert_eq!(cursor.syntax_kind(), Some(GreedyOptSyntax::Doc));
+	assert_eq!(
+		direct_syntax_kinds(&cursor),
+		vec![Some(GreedyOptSyntax::Error), Some(GreedyOptSyntax::Stmt),]
+	);
+}
+
+#[test]
+fn valid_and_empty_content_identities_are_unchanged() {
+	let (empty, errors) = parse("");
+	assert_eq!(errors, 0);
+	assert_eq!(
+		content_id(&empty),
+		"38feec593a3f7471d57f910794b22d235579ea69f9673d8d9436932889239a2b"
+	);
+
+	let (valid, errors) = parse("w;");
+	assert_eq!(errors, 0);
+	assert_eq!(
+		content_id(&valid),
+		"fac59768dd37047d061ea8ae5931085377e75c5297ce0805013813ad3bb9292a"
+	);
 }
 
 #[test]

@@ -10,6 +10,7 @@
 //!
 //! On two words `w w`, both policies parse cleanly (optional = first `w`, trailing = second).
 
+use pulsars_arrow::commit_lazy::CommitSyntax;
 use pulsars_syntax::SyntaxTree;
 
 fn parse_greedy(source: &str) -> (SyntaxTree<pulsars_arrow::commit_greedy::Commit>, usize) {
@@ -73,4 +74,22 @@ fn two_words_parse_under_both_policies() {
 	let (tree, errors) = parse_lazy("w w");
 	assert_eq!(tree.text(), "w w", "lossless");
 	assert_eq!(errors, 0, "lazy: same winner");
+}
+
+#[test]
+fn an_unexpanded_lazy_entry_rule_is_synthesized_around_recovery() {
+	let (tree, errors) = parse_lazy("");
+	assert_eq!(tree.text(), "", "lossless");
+	assert_eq!(errors, 1);
+	assert_eq!(tree.cursor().syntax_kind(), Some(CommitSyntax::Doc));
+	assert!(tree.cursor().children().is_empty());
+
+	let (tree, errors) = parse_lazy(")");
+	assert_eq!(tree.text(), ")", "lossless");
+	assert_eq!(errors, 2);
+	assert_eq!(tree.cursor().syntax_kind(), Some(CommitSyntax::Doc));
+	assert_eq!(
+		tree.cursor().children()[0].syntax_kind(),
+		Some(CommitSyntax::Error)
+	);
 }
