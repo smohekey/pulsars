@@ -293,6 +293,26 @@ impl Origins {
 		nearest
 	}
 
+	/// Returns the origin recorded exactly at `path`, or `None` if none was.
+	///
+	/// Unlike [`Self::origin`], this does not fall back to an ancestor. Every
+	/// step in `path` must be present, and the occurrence it names must have its
+	/// own recorded origin. A wrong field, out-of-range index, absent optional
+	/// occurrence, or path continuing past a leaf returns `None`. An empty path
+	/// returns the required root origin.
+	#[must_use]
+	pub fn origin_exact(&self, path: &[HirStep]) -> Option<&Origin> {
+		let mut node = self.root.as_ref();
+		for step in path {
+			let index = node
+				.children
+				.binary_search_by_key(step, |edge| edge.step)
+				.ok()?;
+			node = node.children[index].child.as_ref();
+		}
+		node.origin.as_ref()
+	}
+
 	/// Returns the allocation-independent content identity of this origin tree.
 	///
 	/// Both generated schemas, every logical HIR path, and every contributing
@@ -520,6 +540,39 @@ mod tests {
 			origins.origin(&[HirStep::new(field, 3)]),
 			&Origin::direct(SyntaxAnchor::root())
 		);
+	}
+
+	#[test]
+	fn exact_lookup_requires_a_fully_recorded_path() {
+		let (hir_schema, syntax_schema) = schemas();
+		let field = HirFieldId::new(4);
+		let root_origin = Origin::direct(SyntaxAnchor::root());
+		let child_origin = Origin::direct(anchor(8, 0));
+		let child = Origins::new(hir_schema, syntax_schema, child_origin.clone()).unwrap();
+		let origins = Origins::branch(
+			hir_schema,
+			syntax_schema,
+			root_origin.clone(),
+			[(HirStep::new(field, 2), child)],
+		)
+		.unwrap();
+
+		let child_path = [HirStep::new(field, 2)];
+		assert_eq!(origins.origin_exact(&child_path), Some(&child_origin));
+		assert_eq!(
+			origins.origin_exact(&child_path),
+			Some(origins.origin(&child_path))
+		);
+
+		let sibling_path = [HirStep::new(field, 3)];
+		assert_eq!(origins.origin_exact(&sibling_path), None);
+		assert_eq!(origins.origin(&sibling_path), &root_origin);
+
+		let path_past_child = [HirStep::new(field, 2), HirStep::new(field, 7)];
+		assert_eq!(origins.origin_exact(&path_past_child), None);
+		assert_eq!(origins.origin(&path_past_child), &child_origin);
+
+		assert_eq!(origins.origin_exact(&[]), Some(&root_origin));
 	}
 
 	#[test]
