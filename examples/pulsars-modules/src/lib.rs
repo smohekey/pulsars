@@ -15,7 +15,7 @@ pub mod hir {
 #[cfg(test)]
 #[allow(dead_code)]
 mod fieldless_hir {
-	use pulsars_modules_syntax::ast as syntax;
+	use pulsars_modules_syntax::role_free::ast as syntax;
 
 	include!(concat!(env!("OUT_DIR"), "/fieldless_hir.rs"));
 

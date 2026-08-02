@@ -2543,12 +2543,12 @@ pub enum HirGenerateError {
 		/// Invalid language-defined name.
 		name: String,
 	},
-	/// Two language-defined names normalize to the same Rust identifier.
+	/// Two generated declarations normalize to the same Rust identifier.
 	#[error("`{first}` and `{second}` both generate the Rust identifier `{identifier}`")]
 	RustIdentifierConflict {
-		/// First language-defined name.
+		/// First generated declaration.
 		first: String,
-		/// Conflicting language-defined name.
+		/// Conflicting generated declaration.
 		second: String,
 		/// Colliding generated identifier.
 		identifier: String,

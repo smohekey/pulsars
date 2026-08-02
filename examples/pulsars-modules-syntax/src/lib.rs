@@ -6,3 +6,13 @@ include!(concat!(env!("OUT_DIR"), "/modules.rs"));
 pub mod ast {
 	include!(concat!(env!("OUT_DIR"), "/modules_ast.rs"));
 }
+
+/// Role-free fixture whose root intentionally shares the runtime `SyntaxTree` name.
+#[doc(hidden)]
+pub mod role_free {
+	include!(concat!(env!("OUT_DIR"), "/role_free.rs"));
+
+	pub mod ast {
+		include!(concat!(env!("OUT_DIR"), "/role_free_ast.rs"));
+	}
+}

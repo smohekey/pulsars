@@ -9,6 +9,7 @@ use pulsars_modules_syntax::ast::{
 	self, AdditionRoles, CallExpressionRoles, DefinitionRoles, ImportRoles, ModuleRoles,
 	ParenthesizedRoles,
 };
+use pulsars_modules_syntax::role_free::ast as role_free_ast;
 
 fn module() -> Lowering {
 	lowering("module", |_module: Input<ast::Module>| {
@@ -31,7 +32,10 @@ fn error_module() -> Lowering {
 }
 
 fn fieldless() -> Lowering {
-	lowering("fieldless", |_module: Input<ast::Module>| unit())
+	lowering(
+		"fieldless",
+		|_syntax_tree: Input<role_free_ast::SyntaxTree>| unit(),
+	)
 }
 
 fn import() -> Lowering {

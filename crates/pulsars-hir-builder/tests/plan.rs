@@ -1284,3 +1284,20 @@ fn reports_names_that_cannot_generate_rust_identifiers() {
 		}
 	);
 }
+
+#[test]
+fn reserves_the_generated_vocabulary_type_name() {
+	fn vocabulary() -> Lowering {
+		lowering("vocabulary", |_word: Input<ast::Word>| unit())
+	}
+
+	let hir = LoweringPlan::build((), |hir| hir.name("fixture").root(vocabulary())).unwrap();
+	assert_eq!(
+		hir.generate().unwrap_err(),
+		HirGenerateError::RustIdentifierConflict {
+			first: "generated diagnostic vocabulary".into(),
+			second: "vocabulary".into(),
+			identifier: "Vocabulary".into(),
+		}
+	);
+}

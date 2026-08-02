@@ -374,7 +374,11 @@ impl GeneratedNames {
 			.sort_by(|left, right| hir.targets()[left.0].name.cmp(&hir.targets()[right.0].name));
 
 		let mut targets = HashMap::new();
-		let mut type_names = HashMap::<String, String>::new();
+		// `Vocabulary` is a public generator-owned helper emitted beside target types.
+		let mut type_names = HashMap::from([(
+			"Vocabulary".to_owned(),
+			"generated diagnostic vocabulary".to_owned(),
+		)]);
 		for id in &target_order {
 			let name = &hir.targets()[id.0].name;
 			let rust_name = pascal_case(name);

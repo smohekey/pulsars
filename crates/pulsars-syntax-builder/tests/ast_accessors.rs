@@ -31,6 +31,24 @@ fn generated_ast_uses_the_thread_safe_shared_editor() {
 }
 
 #[test]
+fn role_free_syntax_tree_rules_keep_the_generated_support_api_compilable() {
+	fn syntax_tree() -> Rule {
+		rule("syntax-tree", |_me| (&word()).into())
+	}
+
+	let ast = generated_ast(syntax_tree);
+	syn::parse_file(&ast).expect("generated AST should remain syntactically valid Rust");
+	assert!(ast.contains("pub struct SyntaxTree"));
+	assert!(ast.contains("pub const fn name(self) -> &'static str"));
+	assert!(ast.contains("pub const fn owner(self) -> &'static str"));
+	assert!(ast.contains("fn is_trivia_kind(_kind: &str) -> bool"));
+	assert!(!ast.contains("SyntaxKind, SyntaxTree"));
+	assert!(ast.contains(
+		"fn root_from_tree(tree: ::pulsars_syntax::SyntaxTree<super::D>) -> Option<SyntaxTree>"
+	));
+}
+
+#[test]
 fn compound_named_wrappers_are_transparent_to_generated_roles() {
 	fn left() -> Terminal {
 		terminal("left", || named_token("left", "a"))

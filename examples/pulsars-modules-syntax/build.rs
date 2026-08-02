@@ -143,6 +143,17 @@ fn modules() -> Language {
 	.expect("the modules grammar is well-formed")
 }
 
+fn role_free_syntax_tree() -> Language {
+	fn syntax_tree() -> Rule {
+		rule("syntax-tree", |_me| (&identifier()).into())
+	}
+
+	Grammar::build((), |language| {
+		language.name("role-free").root(syntax_tree())
+	})
+	.expect("the role-free grammar is well-formed")
+}
+
 fn main() {
 	let out_dir = env::var("OUT_DIR").expect("OUT_DIR is set by cargo");
 	let out = Path::new(&out_dir);
@@ -154,6 +165,17 @@ fn main() {
 	)
 	.expect("write generated language");
 	fs::write(out.join("modules_ast.rs"), language.generate_ast()).expect("write generated AST");
+
+	let role_free = role_free_syntax_tree();
+	fs::write(
+		out.join("role_free.rs"),
+		role_free
+			.generate()
+			.expect("the role-free grammar is LL(1)"),
+	)
+	.expect("write generated role-free language");
+	fs::write(out.join("role_free_ast.rs"), role_free.generate_ast())
+		.expect("write generated role-free AST");
 
 	println!("cargo::rerun-if-changed=build.rs");
 }

@@ -718,7 +718,7 @@ impl Language {
 		let language = self.name();
 		// Trivia kind names — so the operator-token accessor skips whitespace/comments
 		// interleaved as token children and lands on the real operator.
-		let trivia_match = {
+		let (trivia_parameter, trivia_match) = {
 			let arms = self
 				.terminals()
 				.iter()
@@ -726,9 +726,9 @@ impl Language {
 				.map(|t| format!("{:?}", t.name()))
 				.collect::<Vec<_>>();
 			if arms.is_empty() {
-				"false".to_owned()
+				("_kind", "false".to_owned())
 			} else {
-				format!("matches!(kind, {})", arms.join(" | "))
+				("kind", format!("matches!(kind, {})", arms.join(" | ")))
 			}
 		};
 		let roles = self.roles();
@@ -747,10 +747,18 @@ impl Language {
 			 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]\n\
 			 pub enum SyntaxRole {}\n\
 			 impl SyntaxRole {\n\
+			 \t/// Returns this role's erased runtime identity.\n\
 			 \t#[must_use]\n\
 			 \tpub const fn id(self) -> ::pulsars_syntax::SyntaxRoleId { match self {} }\n\
+			 \t/// Decodes a schema-scoped runtime identity.\n\
 			 \t#[must_use]\n\
 			 \tpub const fn from_id(_id: ::pulsars_syntax::SyntaxRoleId) -> Option<Self> { None }\n\
+			 \t/// Returns the grammar-defined role name.\n\
+			 \t#[must_use]\n\
+			 \tpub const fn name(self) -> &'static str { match self {} }\n\
+			 \t/// Returns the grammar-defined owner name.\n\
+			 \t#[must_use]\n\
+			 \tpub const fn owner(self) -> &'static str { match self {} }\n\
 			 }\n\n"
 				.to_owned()
 		} else {
@@ -1314,7 +1322,7 @@ impl Language {
 			 // Do not edit.\n\
 			 use std::marker::PhantomData;\n\
 			 use std::sync::LazyLock;\n\n\
-			 use pulsars_syntax::{{parse_fragment_tree, Handle, Node, ParseTable, SharedEditor, SyntaxEditor, SyntaxKind, SyntaxTree}};\n\n\
+			 use pulsars_syntax::{{parse_fragment_tree, Handle, Node, ParseTable, SharedEditor, SyntaxEditor, SyntaxKind}};\n\n\
 			 {syntax_role_enum}\
 			 /// Canonical fingerprint of the generated syntax and role schema.\n\
 			 pub const SYNTAX_SCHEMA_FINGERPRINT: ::pulsars_syntax::SyntaxSchemaFingerprint =\n\
@@ -1361,7 +1369,7 @@ impl Language {
 			 \tlet editor: Editor = SharedEditor::new(editor);\n\
 			 \t{root_ty}::cast(&editor, root)\n\
 			 }}\n\n\
-			 fn root_from_tree(tree: SyntaxTree<super::{prefix}>) -> Option<{root_ty}> {{\n\
+			 fn root_from_tree(tree: ::pulsars_syntax::SyntaxTree<super::{prefix}>) -> Option<{root_ty}> {{\n\
 			 \tlet mut editor = SyntaxEditor::from_tree(tree, &TABLE, super::token_id, super::rule_kind);\n\
 			 \tlet root = editor.root_handle();\n\
 			 \tlet editor: Editor = SharedEditor::new(editor);\n\
@@ -1469,7 +1477,7 @@ impl Language {
 			 /// Whether `kind` is a trivia terminal (whitespace / comments), interleaved\n\
 			 /// as token children but skipped by the operator-token accessor.\n\
 				 #[allow(dead_code)]\n\
-				 fn is_trivia_kind(kind: &str) -> bool {{ {trivia_match} }}\n\n\
+				 fn is_trivia_kind({trivia_parameter}: &str) -> bool {{ {trivia_match} }}\n\n\
 				 /// Whether `node` contains exactly one significant token with `spelling`.\n\
 				 #[doc(hidden)]\n\
 				 pub fn __pulsars_matches_exact<T: AstNode<Kind = Kind, Editor = Editor>>(node: &T, spelling: &str) -> bool {{\n\
