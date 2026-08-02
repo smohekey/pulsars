@@ -42,6 +42,15 @@ pub enum LanguageError {
 	#[error("colliding AST method names: {}", format_role_collisions(.0))]
 	RoleNameCollision(Vec<RoleCollision>),
 
+	/// A rule or category normalizes to a Rust type name owned by generated AST support.
+	#[error("rule `{rule}` generates the reserved AST type name `{identifier}`")]
+	ReservedAstTypeName {
+		/// Language-defined rule or category name.
+		rule: String,
+		/// Conflicting generator-owned Rust identifier.
+		identifier: String,
+	},
+
 	/// Two differently typed roles in one rule can select the same generated AST
 	/// node or token. Type-filtered accessors cannot distinguish which authored
 	/// role owns that value, so generation would silently return the wrong child.

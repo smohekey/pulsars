@@ -21,6 +21,22 @@ fn range(source: &str, insertion: &SyntaxInsertion) -> std::ops::Range<usize> {
 		.range()
 }
 
+fn role_range(
+	source: &str,
+	branch: SyntaxRole,
+	role: SyntaxRole,
+	index: u32,
+) -> Option<std::ops::Range<usize>> {
+	let root = ast::parse(source);
+	let anchor = SyntaxAnchor::root()
+		.child(branch.id(), 0)
+		.child(role.id(), index);
+	ast::source_locations(&root, "fixture")
+		.resolve(SYNTAX_SCHEMA_FINGERPRINT, &anchor)
+		.unwrap()
+		.map(|location| location.range())
+}
+
 #[test]
 fn alternate_capture_starts_after_its_branch_prefix() {
 	let insertion = insertion(
@@ -68,4 +84,44 @@ fn nested_nullable_capture_uses_the_innermost_region() {
 	assert_eq!(range("n", &insertion), 1..1);
 	assert_eq!(range("n  \n", &insertion), 1..1);
 	assert_eq!(range("x", &insertion), 0..0);
+}
+
+#[test]
+fn repeated_capture_spans_an_enclosing_repeat() {
+	let first = insertion(
+		SyntaxRole::DocumentNestedRepeat,
+		SyntaxRole::NestedRepeatCaseValues,
+	);
+	let append = insertion_at(
+		SyntaxRole::DocumentNestedRepeat,
+		SyntaxRole::NestedRepeatCaseValues,
+		2,
+	);
+	assert_eq!(range("t", &first), 1..1);
+	assert_eq!(range("t  \n", &first), 1..1);
+	assert_eq!(range("taxa", &first), 1..1);
+	assert_eq!(range("taxa", &append), 4..4);
+}
+
+#[test]
+fn repeated_terminal_locations_skip_preceding_same_kind_roles() {
+	let branch = SyntaxRole::DocumentTerminalOffsets;
+	assert_eq!(
+		role_range("uaaa", branch, SyntaxRole::TerminalOffsetsCaseHead, 0),
+		Some(1..2)
+	);
+	assert_eq!(
+		role_range("uaaa", branch, SyntaxRole::TerminalOffsetsCaseTails, 0),
+		Some(2..3)
+	);
+	assert_eq!(
+		role_range("uaaa", branch, SyntaxRole::TerminalOffsetsCaseTails, 1),
+		Some(3..4)
+	);
+	assert_eq!(
+		role_range("uaaa", branch, SyntaxRole::TerminalOffsetsCaseTails, 2),
+		None
+	);
+	let append = insertion_at(branch, SyntaxRole::TerminalOffsetsCaseTails, 2);
+	assert_eq!(range("uaaa", &append), 4..4);
 }

@@ -1222,21 +1222,28 @@ impl Language {
 						}
 						RoleTarget::Terminal(kind) => {
 							if role.cardinality == Cardinality::Many {
+								let offset = *ordinal.get(&format!("tok:{kind}")).unwrap_or(&0);
+								let spans = if offset == 0 {
+									"__pulsars_spans.into_iter()".to_owned()
+								} else {
+									format!("__pulsars_spans.into_iter().skip({offset})")
+								};
 								let _ = write!(
 									statements,
-									 "\tlet __pulsars_len = token_spans(&node.editor, node.handle, {kind:?}).len();\n\
+									 "\tlet __pulsars_spans = token_spans(&node.editor, node.handle, {kind:?});\n\
+									 \tlet __pulsars_len = __pulsars_spans.len().saturating_sub({offset});\n\
 									 \tlet {boundary} = role_boundary(&node.editor, node.handle, {id});\n\
 									 \tif let Some(range) = &{boundary} {{\n\
 									 \t\tinsertions.push((::pulsars_syntax::SyntaxInsertion::new(anchor.clone(), {id}, 0), range.start..range.start));\n\
 									 \t}}\n"
 								);
 								let _ = write!(
-										statements,
-										"\tfor (index, range) in token_spans(&node.editor, node.handle, {kind:?}).into_iter().enumerate() {{\n\
+									statements,
+									"\tfor (index, range) in {spans}.enumerate() {{\n\
 										 \t\tlet index = u32::try_from(index).expect(\"syntax role index exceeds u32\");\n\
 										 \t\tentries.push((anchor.child({id}, index), range));\n\
 										 \t}}\n"
-									);
+								);
 								let _ = write!(
 									statements,
 									"\tif __pulsars_len > 0 && let Some(range) = &{boundary} {{\n\
@@ -1689,7 +1696,7 @@ pub(crate) fn role_method_names(role: &Role) -> Vec<String> {
 }
 
 /// `expr` → `Expr`, `lparen` / `l-paren` → `LParen`, `Number` → `Number`.
-fn pascal_case(name: &str) -> String {
+pub(crate) fn pascal_case(name: &str) -> String {
 	name
 		.split(['_', '-', ' '])
 		.filter(|word| !word.is_empty())

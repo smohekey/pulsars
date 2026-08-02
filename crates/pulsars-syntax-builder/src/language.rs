@@ -47,6 +47,15 @@ impl Language {
 			return Err(LanguageError::UndefinedRules(undefined));
 		}
 		crate::roles::validate_categories(&rules)?;
+		if let Some(rule) = rules
+			.iter()
+			.find(|rule| crate::codegen::pascal_case(rule.name()) == "SyntaxRole")
+		{
+			return Err(LanguageError::ReservedAstTypeName {
+				rule: rule.name().to_owned(),
+				identifier: "SyntaxRole".to_owned(),
+			});
+		}
 
 		// Append trivia terminals after the production terminals (deduped by
 		// pattern), so they get table columns without being parser inputs.

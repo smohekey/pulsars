@@ -1063,6 +1063,12 @@ fn role_regions() -> Language {
 		fn x() -> Terminal {
 			terminal("X", || named_token("X", "x"))
 		}
+		fn t() -> Terminal {
+			terminal("T", || named_token("T", "t"))
+		}
+		fn u() -> Terminal {
+			terminal("U", || named_token("U", "u"))
+		}
 		fn alternate_case() -> Rule {
 			rule("alternate-case", |_me| {
 				alt((seq((&a(), named("value", &b()))), seq((&c(),))))
@@ -1093,14 +1099,26 @@ fn role_regions() -> Language {
 				alt((seq((&n(), opt(named("value", &b())))), seq((&x(),))))
 			})
 		}
+		fn nested_repeat_case() -> Rule {
+			rule("nested-repeat-case", |_me| {
+				seq((&t(), repeat(alt((named("values", &a()), seq((&x(),)))))))
+			})
+		}
+		fn terminal_offsets_case() -> Rule {
+			rule("terminal-offsets-case", |_me| {
+				seq((&u(), named("head", &a()), repeat(named("tails", &a()))))
+			})
+		}
 		fn document() -> Rule {
 			rule("document", |_me| {
 				alt((
 					named("alternate", &alternate_case()),
 					named("bounded-repeat", &bounded_repeat_case()),
 					named("nested-nullable", &nested_nullable_case()),
+					named("nested-repeat", &nested_repeat_case()),
 					named("optional", &optional_case()),
 					named("repeated", &repeated_case()),
+					named("terminal-offsets", &terminal_offsets_case()),
 				))
 			})
 		}

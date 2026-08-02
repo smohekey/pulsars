@@ -6,8 +6,9 @@ use crate::{
 	expression::{OperatorPosition, Pratt, PrattOperator, PrattRole, RoleSlot},
 	roles::resolve_roles,
 	terminal::DEFAULT_MODE,
-	Conflict, Expression, Guard, LanguageError, LedForm, ParseTable, PrattAtom, PrattLed,
-	PrattPrefix, PrattRoleLayoutError, PrattSpec, Predicate, Rule, Symbol, Terminal, TriviaPolicy,
+	Cardinality, Conflict, Expression, Guard, LanguageError, LedForm, ParseTable, PrattAtom,
+	PrattLed, PrattPrefix, PrattRoleLayoutError, PrattSpec, Predicate, Rule, Symbol, Terminal,
+	TriviaPolicy,
 };
 
 /// Compile a validated set of terminals + rules into an LL(1) [`ParseTable`].
@@ -286,6 +287,7 @@ struct Compiler {
 	/// otherwise — the guard the driver evaluates against the lookahead.
 	terminal_predicate: Vec<Option<Predicate>>,
 	role_ids: FxHashMap<(String, String), u32>,
+	role_cardinality: FxHashMap<u32, Cardinality>,
 }
 
 impl Compiler {
@@ -353,21 +355,21 @@ impl Compiler {
 
 		let mut canonical_roles = resolve_roles(rules)
 			.into_iter()
-			.flat_map(|(owner, roles)| {
-				roles
-					.into_iter()
-					.map(move |role| (owner.clone(), role.name))
-			})
+			.flat_map(|(owner, roles)| roles.into_iter().map(move |role| (owner.clone(), role)))
 			.collect::<Vec<_>>();
-		canonical_roles.sort();
+		canonical_roles.sort_by(|(left_owner, left), (right_owner, right)| {
+			(left_owner.as_str(), left.name.as_str()).cmp(&(right_owner.as_str(), right.name.as_str()))
+		});
 		let mut rule_roles = vec![Vec::new(); rules.len()];
 		let mut role_ids = FxHashMap::default();
-		for (index, role) in canonical_roles.into_iter().enumerate() {
+		let mut role_cardinality = FxHashMap::default();
+		for (index, (owner, role)) in canonical_roles.into_iter().enumerate() {
 			let role_id = index as u32;
-			if let Some(rule) = rules.iter().position(|rule| rule.name() == role.0) {
+			if let Some(rule) = rules.iter().position(|rule| rule.name() == owner) {
 				rule_roles[rule].push(role_id);
 			}
-			role_ids.insert(role, role_id);
+			role_cardinality.insert(role_id, role.cardinality);
+			role_ids.insert((owner, role.name), role_id);
 		}
 
 		Self {
@@ -391,6 +393,7 @@ impl Compiler {
 			terminal_assertion,
 			terminal_predicate,
 			role_ids,
+			role_cardinality,
 			mode_index,
 			rule_mode_name,
 		}
@@ -728,11 +731,12 @@ impl Compiler {
 	///
 	/// A role can have several direct captures (the usual `first (sep rest)*` list
 	/// shape). Its base region is their lowest common expression. Any enclosing
-	/// nearest enclosing nullable, repeated, or alternative expression is then
-	/// promoted to the region so the actions execute at the capture's grammatical
-	/// slot even when it is absent or repeats zero times. The owning node's preseeded
-	/// boundary remains the fallback when an outer alternative never reaches that
-	/// region at all.
+	/// `Many` role first promotes through the outermost repeat shared by all of its
+	/// captures, ensuring one boundary spans every iteration. The nearest enclosing
+	/// nullable, repeated, or alternative expression is then selected so actions
+	/// execute at the capture's grammatical slot even when it is absent or repeats
+	/// zero times. The owning node's preseeded boundary remains the fallback when an
+	/// outer alternative never reaches that region at all.
 	fn role_plan(&self, expr: &Expression, owner: &str) -> RolePlan {
 		let mut nodes = FxHashMap::<Vec<usize>, &Expression>::default();
 		let mut captures = FxHashMap::<String, Vec<Vec<usize>>>::default();
@@ -752,6 +756,18 @@ impl Compiler {
 					.push(*role);
 			}
 			let mut region = lowest_common_region(&paths);
+			if self.role_cardinality.get(role) == Some(&Cardinality::Many) {
+				for depth in 0..=region.len() {
+					let ancestor = &region[..depth];
+					if nodes
+						.get(ancestor)
+						.is_some_and(|expression| matches!(expression, Expression::Repeat(_)))
+					{
+						region.truncate(depth);
+						break;
+					}
+				}
+			}
 			for depth in (0..=region.len()).rev() {
 				let ancestor = &region[..depth];
 				if nodes.get(ancestor).is_some_and(|expression| {

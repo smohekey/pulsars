@@ -3,7 +3,8 @@
 //! singular of the role name by default, or an explicit item name via `named_as`.
 
 use pulsars_syntax_builder::{
-	named, named_as, named_regex, named_token, repeat, rule, seq, terminal, Grammar, Rule, Terminal,
+	category, named, named_as, named_regex, named_token, repeat, rule, seq, terminal, Grammar,
+	LanguageError, Rule, Terminal,
 };
 
 fn word() -> Terminal {
@@ -46,6 +47,32 @@ fn role_free_syntax_tree_rules_keep_the_generated_support_api_compilable() {
 	assert!(ast.contains(
 		"fn root_from_tree(tree: ::pulsars_syntax::SyntaxTree<super::D>) -> Option<SyntaxTree>"
 	));
+}
+
+#[test]
+fn syntax_role_is_reserved_for_generated_ast_support() {
+	fn plain() -> Rule {
+		rule("syntax-role", |_me| (&word()).into())
+	}
+	fn member() -> Rule {
+		rule("member", |_me| (&word()).into())
+	}
+	fn category_root() -> Rule {
+		rule("syntax_role", |_me| category((&member(),)))
+	}
+	fn assert_reserved(make_root: fn() -> Rule, authored: &str) {
+		match Grammar::build((), |language| language.name("d").root(make_root())) {
+			Err(LanguageError::ReservedAstTypeName { rule, identifier }) => {
+				assert_eq!(rule, authored);
+				assert_eq!(identifier, "SyntaxRole");
+			}
+			Err(other) => panic!("expected a reserved AST type error, got {other:?}"),
+			Ok(_) => panic!("{authored:?} should collide with generated AST support"),
+		}
+	}
+
+	assert_reserved(plain, "syntax-role");
+	assert_reserved(category_root, "syntax_role");
 }
 
 #[test]
