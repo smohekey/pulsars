@@ -32,7 +32,7 @@ fn check(name: &str, source: &str, expected: &str) {
 
 #[test]
 fn the_generated_language_is_unchanged() {
-	check("json.rs", LANGUAGE, "f139ecfc5851a4fb");
+	check("json.rs", LANGUAGE, "1114432a28174d5e");
 }
 
 #[test]

@@ -264,6 +264,18 @@ impl<V> HirPresenter<V>
 where
 	V: DiagnosticVocabulary,
 {
+	fn validate_context<SourceId>(
+		context: &PresentationContext<SourceId>,
+	) -> Result<(), PresentationError> {
+		if context.locations.schema() != V::syntax_schema() {
+			return Err(PresentationError::SyntaxSchema(SyntaxSchemaMismatch {
+				expected: V::syntax_schema(),
+				actual: context.locations.schema(),
+			}));
+		}
+		Ok(())
+	}
+
 	/// Presents every diagnostic after validating both generated schemas once.
 	pub fn present_all<SourceId>(
 		diagnostics: &pulsars_hir::Diagnostics,
@@ -281,31 +293,27 @@ where
 				actual: diagnostics.syntax_schema(),
 			}));
 		}
-		if context.locations.schema() != V::syntax_schema() {
-			return Err(PresentationError::SyntaxSchema(SyntaxSchemaMismatch {
-				expected: V::syntax_schema(),
-				actual: context.locations.schema(),
-			}));
-		}
+		Self::validate_context(context)?;
 
 		diagnostics
 			.iter()
-			.map(|diagnostic| <Self as Presenter<_>>::present(diagnostic, context))
+			.map(|diagnostic| Self::present_validated(diagnostic, context))
 			.collect()
 	}
-}
 
-impl<V> Presenter<pulsars_hir::Diagnostic> for HirPresenter<V>
-where
-	V: DiagnosticVocabulary,
-{
-	fn present<SourceId>(
+	fn present_validated<SourceId>(
 		diagnostic: &pulsars_hir::Diagnostic,
 		context: &PresentationContext<SourceId>,
 	) -> Result<PresentedDiagnostic, PresentationError> {
+		if matches!(diagnostic.kind(), DiagnosticKind::StaleSyntax) {
+			return Err(PresentationError::StaleSyntax);
+		}
+		validate_anchor_roles::<V>(diagnostic.anchor())?;
+
 		let presentation = match diagnostic.kind() {
-			DiagnosticKind::StaleSyntax => return Err(PresentationError::StaleSyntax),
+			DiagnosticKind::StaleSyntax => unreachable!("handled above"),
 			DiagnosticKind::MissingRole { role } => {
+				validate_syntax_role::<V>(*role)?;
 				let field = diagnostic
 					.path()
 					.last()
@@ -333,6 +341,7 @@ where
 				pattern_index,
 				source_index,
 			} => {
+				validate_syntax_role::<V>(*role)?;
 				let expected = V::pattern_expectation(diagnostic.target(), *pattern_index).ok_or(
 					PresentationError::UnknownPatternPosition {
 						target: diagnostic.target(),
@@ -357,6 +366,37 @@ where
 		};
 		presentation.finish(context)
 	}
+}
+
+impl<V> Presenter<pulsars_hir::Diagnostic> for HirPresenter<V>
+where
+	V: DiagnosticVocabulary,
+{
+	fn present<SourceId>(
+		diagnostic: &pulsars_hir::Diagnostic,
+		context: &PresentationContext<SourceId>,
+	) -> Result<PresentedDiagnostic, PresentationError> {
+		Self::validate_context(context)?;
+		Self::present_validated(diagnostic, context)
+	}
+}
+
+fn validate_syntax_role<V: DiagnosticVocabulary>(
+	role: SyntaxRoleId,
+) -> Result<(), PresentationError> {
+	if V::syntax_role(role).is_none() {
+		return Err(PresentationError::UnknownSyntaxRole(role));
+	}
+	Ok(())
+}
+
+fn validate_anchor_roles<V: DiagnosticVocabulary>(
+	anchor: &SyntaxAnchor,
+) -> Result<(), PresentationError> {
+	for step in anchor.steps() {
+		validate_syntax_role::<V>(step.role)?;
+	}
+	Ok(())
 }
 
 fn expectation_message(expectation: PatternExpectation) -> String {
@@ -435,7 +475,41 @@ pub enum PresentationError {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use pulsars_hir::{Article, HirStep, HirTargetId, Noun};
 	use pulsars_syntax::{SyntaxSchemaFingerprint, SyntaxStep};
+
+	struct FixtureVocabulary;
+
+	impl DiagnosticVocabulary for FixtureVocabulary {
+		fn hir_schema() -> SchemaFingerprint {
+			SchemaFingerprint::new([2; 32])
+		}
+
+		fn syntax_schema() -> SyntaxSchemaFingerprint {
+			SyntaxSchemaFingerprint::new([1; 32])
+		}
+
+		fn target(target: HirTargetId) -> Option<Noun> {
+			(target == HirTargetId::new(0)).then_some(Noun::new("value", Article::A))
+		}
+
+		fn field_target(field: HirFieldId) -> Option<Noun> {
+			(field == HirFieldId::new(0)).then_some(Noun::new("value", Article::A))
+		}
+
+		fn syntax_role(role: SyntaxRoleId) -> Option<&'static str> {
+			(role == SyntaxRoleId::new(0)).then_some("value")
+		}
+
+		fn pattern_expectation(target: HirTargetId, pattern_index: u32) -> Option<PatternExpectation> {
+			(target == HirTargetId::new(0) && pattern_index == 0).then_some(PatternExpectation::End)
+		}
+	}
+
+	fn fixture_context(schema: SyntaxSchemaFingerprint) -> PresentationContext<&'static str> {
+		let locations = SourceLocations::from_entries(schema, "source", [(SyntaxAnchor::root(), 0..3)]);
+		PresentationContext::new("fixture.lang", Arc::<str>::from("abc"), locations)
+	}
 
 	#[test]
 	fn generic_presentations_are_owned_and_omit_unresolved_labels() {
@@ -462,5 +536,78 @@ mod tests {
 		assert_eq!(labels[0].offset(), 0);
 		assert_eq!(labels[0].len(), 3);
 		assert!(labels[0].primary());
+	}
+
+	#[test]
+	fn direct_hir_presentation_rejects_a_mismatched_context_schema() {
+		let diagnostic = pulsars_hir::Diagnostic::new(
+			HirTargetId::new(0),
+			Vec::<HirStep>::new(),
+			SyntaxAnchor::root(),
+			DiagnosticKind::DependentNoMatch {
+				target: HirTargetId::new(0),
+			},
+		);
+		let context = fixture_context(SyntaxSchemaFingerprint::new([9; 32]));
+
+		assert!(matches!(
+			<HirPresenter<FixtureVocabulary> as Presenter<pulsars_hir::Diagnostic>>::present(
+				&diagnostic,
+				&context,
+			),
+			Err(PresentationError::SyntaxSchema(SyntaxSchemaMismatch { expected, actual }))
+				if expected == FixtureVocabulary::syntax_schema()
+					&& actual == SyntaxSchemaFingerprint::new([9; 32])
+		));
+	}
+
+	#[test]
+	fn hir_presentation_rejects_unknown_explicit_syntax_roles() {
+		let unknown = SyntaxRoleId::new(9);
+		let context = fixture_context(FixtureVocabulary::syntax_schema());
+		for kind in [
+			DiagnosticKind::MissingRole { role: unknown },
+			DiagnosticKind::PatternMismatch {
+				role: unknown,
+				pattern_index: 0,
+				source_index: 0,
+			},
+		] {
+			let diagnostic = pulsars_hir::Diagnostic::new(
+				HirTargetId::new(0),
+				[HirStep::new(HirFieldId::new(0), 0)],
+				SyntaxAnchor::root(),
+				kind,
+			);
+			assert!(matches!(
+				<HirPresenter<FixtureVocabulary> as Presenter<pulsars_hir::Diagnostic>>::present(
+					&diagnostic,
+					&context,
+				),
+				Err(PresentationError::UnknownSyntaxRole(role)) if role == unknown
+			));
+		}
+	}
+
+	#[test]
+	fn hir_presentation_rejects_unknown_roles_in_diagnostic_anchors() {
+		let unknown = SyntaxRoleId::new(9);
+		let diagnostic = pulsars_hir::Diagnostic::new(
+			HirTargetId::new(0),
+			Vec::<HirStep>::new(),
+			SyntaxAnchor::root().child(unknown, 0),
+			DiagnosticKind::DependentNoMatch {
+				target: HirTargetId::new(0),
+			},
+		);
+		let context = fixture_context(FixtureVocabulary::syntax_schema());
+
+		assert!(matches!(
+			<HirPresenter<FixtureVocabulary> as Presenter<pulsars_hir::Diagnostic>>::present(
+				&diagnostic,
+				&context,
+			),
+			Err(PresentationError::UnknownSyntaxRole(role)) if role == unknown
+		));
 	}
 }

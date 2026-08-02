@@ -800,7 +800,18 @@ impl Compiler {
 			.collect::<Vec<_>>();
 		productions
 			.into_iter()
-			.map(|symbols| capture_rules.iter().copied().chain(symbols).collect())
+			.map(|symbols| {
+				// The first marker refines the collection start; the matching marker
+				// after the direct capture refines its end. Repeated occurrences reuse
+				// the same pair so the final marker remains immediately after the last
+				// reached item rather than after trailing syntax in a promoted region.
+				capture_rules
+					.iter()
+					.copied()
+					.chain(symbols)
+					.chain(capture_rules.iter().copied())
+					.collect()
+			})
 			.collect()
 	}
 

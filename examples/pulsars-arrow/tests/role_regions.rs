@@ -5,7 +5,11 @@ use pulsars_arrow::role_regions::{
 use pulsars_syntax::{SyntaxAnchor, SyntaxInsertion};
 
 fn insertion(branch: SyntaxRole, role: SyntaxRole) -> SyntaxInsertion {
-	SyntaxInsertion::new(SyntaxAnchor::root().child(branch.id(), 0), role.id(), 0)
+	insertion_at(branch, role, 0)
+}
+
+fn insertion_at(branch: SyntaxRole, role: SyntaxRole, index: u32) -> SyntaxInsertion {
+	SyntaxInsertion::new(SyntaxAnchor::root().child(branch.id(), 0), role.id(), index)
 }
 
 fn range(source: &str, insertion: &SyntaxInsertion) -> std::ops::Range<usize> {
@@ -42,4 +46,15 @@ fn repeated_capture_uses_its_local_region_and_reached_prefix() {
 	assert_eq!(range("s", &insertion), 1..1);
 	assert_eq!(range("s  \n", &insertion), 1..1);
 	assert_eq!(range("sr", &insertion), 2..2);
+}
+
+#[test]
+fn repeated_capture_append_stays_before_trailing_syntax() {
+	let insertion = insertion_at(
+		SyntaxRole::DocumentBoundedRepeat,
+		SyntaxRole::BoundedRepeatCaseValues,
+		2,
+	);
+	assert_eq!(range("obrbq", &insertion), 4..4);
+	assert_eq!(range("obrb  \nq", &insertion), 4..4);
 }

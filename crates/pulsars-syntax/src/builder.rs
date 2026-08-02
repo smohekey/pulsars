@@ -189,7 +189,10 @@ struct OpenRole {
 	owner: usize,
 	role: SyntaxRoleId,
 	index: usize,
+	/// Whether the first capture marker refined the region start.
 	captured: bool,
+	/// Whether a later capture marker refined the region end.
+	end_refined: bool,
 }
 
 impl<'src, L, FromKind, ToKind> LexDriver<'src, L, FromKind, ToKind>
@@ -391,7 +394,7 @@ where
 			.is_some_and(|role| role.owner == owner)
 		{
 			let open = self.open_roles.pop().expect("checked above");
-			if open.captured {
+			if open.captured && !open.end_refined {
 				self.role_boundaries[open.index].end = self.significant_count;
 			}
 		}
@@ -489,6 +492,7 @@ where
 			role,
 			index,
 			captured: false,
+			end_refined: false,
 		});
 	}
 
@@ -500,8 +504,11 @@ where
 			.rev()
 			.find(|open| open.role == role)
 			.expect("RoleCapture without RoleStart");
-		if !open.captured {
-			let boundary = &mut self.role_boundaries[open.index];
+		let boundary = &mut self.role_boundaries[open.index];
+		if open.captured {
+			boundary.end = self.significant_count;
+			open.end_refined = true;
+		} else {
 			boundary.start = self.significant_count;
 			boundary.end = self.significant_count;
 			open.captured = true;
@@ -517,7 +524,7 @@ where
 			self.owner_stack.last().copied().unwrap_or(open.owner),
 			"grammar role must end in its owning syntax node"
 		);
-		if open.captured {
+		if open.captured && !open.end_refined {
 			self.role_boundaries[open.index].end = self.significant_count;
 		}
 	}

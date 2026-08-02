@@ -1072,10 +1072,21 @@ fn role_regions() -> Language {
 				seq((&s(), repeat(seq((&r(), named("values", &b()))))))
 			})
 		}
+		fn bounded_repeat_case() -> Rule {
+			rule("bounded-repeat-case", |_me| {
+				seq((
+					&o(),
+					named("values", &b()),
+					repeat(seq((&r(), named("values", &b())))),
+					&q(),
+				))
+			})
+		}
 		fn document() -> Rule {
 			rule("document", |_me| {
 				alt((
 					named("alternate", &alternate_case()),
+					named("bounded-repeat", &bounded_repeat_case()),
 					named("optional", &optional_case()),
 					named("repeated", &repeated_case()),
 				))
