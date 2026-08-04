@@ -37,5 +37,5 @@ fn the_generated_language_is_unchanged() {
 
 #[test]
 fn the_generated_ast_is_unchanged() {
-	check("json_ast.rs", AST, "20fa42df25467014");
+	check("json_ast.rs", AST, "7c7b092c707b1729");
 }

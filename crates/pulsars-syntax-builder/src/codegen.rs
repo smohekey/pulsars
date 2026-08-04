@@ -1486,15 +1486,20 @@ impl Language {
 				 #[allow(dead_code)]\n\
 				 fn is_trivia_kind({trivia_parameter}: &str) -> bool {{ {trivia_match} }}\n\n\
 				 /// Whether `node` contains exactly one significant token with `spelling`.\n\
+				 ///\n\
+				 /// Parser error-recovery subtrees (`Error` nodes) and recovered stray tokens are not\n\
+				 /// significant: a keyword followed by a recovered token (`match @ …`) still matches by its\n\
+				 /// sole real token, so the reserved form is recognized rather than lost to the fallback.\n\
 				 #[doc(hidden)]\n\
 				 pub fn __pulsars_matches_exact<T: AstNode<Kind = Kind, Editor = Editor>>(node: &T, spelling: &str) -> bool {{\n\
 				 \tfn walk(cursor: &::pulsars_syntax::Cursor<super::{prefix}>, spelling: &str, seen: &mut bool) -> bool {{\n\
 				 \t\tif cursor.is_token() {{\n\
-				 \t\t\tif is_trivia_kind(cursor.kind()) {{ return true; }}\n\
+				 \t\t\tif is_trivia_kind(cursor.kind()) || cursor.kind() == \"Error\" {{ return true; }}\n\
 				 \t\t\tif *seen || cursor.text() != spelling {{ return false; }}\n\
 				 \t\t\t*seen = true;\n\
 				 \t\t\treturn true;\n\
 				 \t\t}}\n\
+				 \t\tif cursor.kind() == \"Error\" {{ return true; }}\n\
 				 \t\tcursor.children().iter().all(|child| walk(child, spelling, seen))\n\
 				 \t}}\n\
 				 \tlet editor = node.editor().borrow();\n\
