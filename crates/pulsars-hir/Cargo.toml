@@ -11,4 +11,4 @@ categories.workspace = true
 
 [dependencies]
 pulsars-syntax = { path = "../pulsars-syntax", version = "0.1.0" }
-sha2 = "0.10.9"
+sha2 = "0.11.3"
