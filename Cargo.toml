@@ -9,7 +9,7 @@ resolver = "2"
 
 [workspace.package]
 edition = "2024"
-license = "ISC"
+license = "MIT OR Apache-2.0"
 version = "0.1.0"
 repository = "https://github.com/smohekey/pulsars"
 keywords = ["parser", "parser-generator", "cst", "lossless", "grammar"]

@@ -586,8 +586,8 @@ impl Dfa {
 		let dfa = dense::Builder::new()
 			// `MatchKind::All` makes the DFA report the *longest* match rather than
 			// stopping at the first (leftmost-first) pattern: without it a keyword
-			// pattern (`function`) would prune the identifier branch and `functions`
-			// would mis-lex as `function` + `s`. The reader's longest-match loop then
+			// pattern (`function`) would prune the identifier branch, leaving `functions`
+			// to lex as `function` + `s`. The reader's longest-match loop then
 			// picks the longest, and an equal-length tie goes to the lowest pattern id
 			// (exact terminals are ordered first — see `Language::new`).
 			.configure(
@@ -620,9 +620,9 @@ impl Dfa {
 }
 
 /// Emit a `TokenMode` impl for one lexer mode: a unit struct plus a `dfa()` that
-/// rehydrates the baked, gzip-compressed DFA (into a 32-byte-aligned, exactly
-/// sized buffer so `from_bytes_unchecked` is sound) and a `to_kind` mapping the
-/// DFA pattern id to the token variant.
+/// rehydrates the baked, gzip-compressed DFA into a `u32`-aligned byte buffer and
+/// validates it with `DFA::from_bytes`, plus a `to_kind` mapping the DFA pattern
+/// id to the token variant.
 fn token_mode_impl(
 	mode_ident: &Ident,
 	lang: &Ident,
@@ -632,6 +632,7 @@ fn token_mode_impl(
 	let compressed = &dfa.compressed;
 	let compressed_len = dfa.compressed.len();
 	let decompressed_len = dfa.decompressed_len;
+	let word_count = decompressed_len.div_ceil(4);
 
 	// A mode with no terminals (every terminal lives in other modes) has no pattern ids, so the
 	// body is just the fallthrough — emit it directly rather than a single-arm `match`.
@@ -658,24 +659,33 @@ fn token_mode_impl(
 			fn dfa(
 			) -> &'static ::pulsars_syntax::__reexported::regex_automata::dfa::dense::DFA<&'static [u32]> {
 				static COMPRESSED: [u8; #compressed_len] = [#(#compressed,)*];
-				static BYTES: ::std::sync::LazyLock<::std::vec::Vec<u8>> =
+				static WORDS: ::std::sync::LazyLock<::std::vec::Vec<u32>> =
 					::std::sync::LazyLock::new(|| {
 						use ::std::io::Write;
-						let buffer = ::pulsars_syntax::__reexported::maligned::align_first::<
-							u8,
-							::pulsars_syntax::__reexported::maligned::A32,
-						>(#decompressed_len);
 						let mut decoder =
-							::pulsars_syntax::__reexported::flate2::write::GzDecoder::new(buffer);
+							::pulsars_syntax::__reexported::flate2::write::GzDecoder::new(
+								::std::vec::Vec::with_capacity(#decompressed_len),
+							);
 						decoder.write_all(&COMPRESSED).unwrap();
-						decoder.finish().unwrap()
+						let bytes = decoder.finish().unwrap();
+						let mut words = ::std::vec![0u32; #word_count];
+						for (chunk, word) in bytes.chunks(4).zip(words.iter_mut()) {
+							let mut buf = [0u8; 4];
+							buf[..chunk.len()].copy_from_slice(chunk);
+							*word = u32::from_ne_bytes(buf);
+						}
+						words
 					});
 				static DFA: ::std::sync::LazyLock<
 					::pulsars_syntax::__reexported::regex_automata::dfa::dense::DFA<&'static [u32]>,
-				> = ::std::sync::LazyLock::new(|| unsafe {
-					::pulsars_syntax::__reexported::regex_automata::dfa::dense::DFA::from_bytes_unchecked(&BYTES)
-						.unwrap()
-						.0
+				> = ::std::sync::LazyLock::new(|| {
+					let bytes: &'static [u8] =
+						::pulsars_syntax::__reexported::bytemuck::cast_slice(&WORDS[..]);
+					::pulsars_syntax::__reexported::regex_automata::dfa::dense::DFA::from_bytes(
+						&bytes[..#decompressed_len],
+					)
+					.unwrap()
+					.0
 				});
 
 				&DFA
@@ -1616,8 +1626,8 @@ fn location_collector(name: &str) -> String {
 /// The single-word singularization is delegated to the `pluralizer` crate, whose
 /// rule set (plus irregulars) handles the cases a naive suffix-strip gets wrong:
 /// `cases` → `case`, `status` → `status`, `cookies` → `cookie`, `children` →
-/// `child`. (`caches` → `cach` remains ambiguous — cf. `matches` → `match` — and
-/// no inflection library resolves it.)
+/// `child`. Irregular cases (cf. `matches` → `match`) remain a known limitation of
+/// suffix-stripping rules.
 pub(crate) fn singularize(name: &str) -> String {
 	let (head, last) = match name.rsplit_once('_') {
 		Some((head, last)) => (Some(head), last),

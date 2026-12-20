@@ -115,9 +115,10 @@ impl Terminal {
 	}
 
 	/// A copy of this terminal that is **not matched when immediately followed** by a byte
-	/// in any of `ranges` (inclusive, ASCII) — a bounded negative lookahead. JS `?.` uses
-	/// `[('0', '9')]` so `a?.5` lexes `?` then `.5` (a conditional) instead of `?.` then
-	/// `5`. The lexer vetoes the longer match and falls back to a shorter token.
+	/// in any of `ranges` (inclusive, ASCII) — a bounded negative lookahead. For example,
+	/// an optional-chaining operator `?.` with `[('0', '9')]` makes `a?.5` lex `?` then
+	/// `.5` instead of `?.` then `5`. The lexer vetoes the longer match and falls back to
+	/// a shorter token.
 	pub fn not_followed_by(&self, ranges: &[(char, char)]) -> Terminal {
 		Terminal(Rc::new(Inner {
 			value: self.0.value.clone(),
@@ -194,7 +195,7 @@ impl Terminal {
 		self.0.breaking
 	}
 
-	/// Whether this is a **zero-width assertion** (see [`assert`]): it matches no bytes — the
+	/// Whether this is a **zero-width assertion** (see [`assert()`]): it matches no bytes — the
 	/// parser checks its [`Guard`] against the lookahead and consumes nothing. Excluded from
 	/// the lexer DFA and treated as nullable with an empty FIRST set, so a production
 	/// `[assertion, X]` is selected on FIRST(X) and the guard is then verified at parse time.
@@ -210,7 +211,7 @@ impl Terminal {
 }
 
 /// A composable predicate over the lookahead, checked by a zero-width assertion built with
-/// [`assert`]. It is the general shape behind every guard — break, negative lookahead,
+/// [`assert()`]. It is the general shape behind every guard — break, negative lookahead,
 /// adjacency, multi-token — built from three primitives ([`break_before`], [`adjacent_gap`],
 /// [`token_in`]) and the combinators [`not`], [`all`], [`any`].
 #[derive(Clone, Debug)]
@@ -414,7 +415,7 @@ pub fn named_token(name: impl AsRef<str>, value: impl AsRef<str>) -> Terminal {
 	)
 }
 
-/// Like [`regex`], but with an explicit display name for diagnostics.
+/// Like [`regex()`], but with an explicit display name for diagnostics.
 pub fn named_regex(name: impl AsRef<str>, value: impl AsRef<str>) -> Terminal {
 	Inner::terminal(
 		value.as_ref().to_owned(),
@@ -441,7 +442,8 @@ pub fn trivia_regex(name: impl AsRef<str>, value: impl AsRef<str>) -> Terminal {
 /// whose adjacency it requires (`seq((&word(), adjacent(), &colon(), …))`), it makes the
 /// spaced reading (`name : v`) die while the touching reading (`name: v`) survives. This is
 /// how a token-adjacency rule (`a.b` vs `a . b`, postfix `a!` vs `a !`) is expressed in an
-/// otherwise whitespace-insensitive grammar. A convenience for [`assert`]`(`[`adjacent_gap`]`())`.
+/// otherwise whitespace-insensitive grammar. A convenience for [`assert()`](assert()) on
+/// `adjacent_gap()`: `assert(adjacent_gap())`.
 pub fn adjacent() -> Terminal {
 	assert(adjacent_gap())
 }
@@ -449,7 +451,7 @@ pub fn adjacent() -> Terminal {
 /// A zero-width **break guard**: it consumes nothing and succeeds only when *no* breaking
 /// trivia token precedes the next token. Placed in a production before the symbol it guards
 /// (`seq((no_break_before(), &expression))`), a break makes the guarded reading die. A
-/// convenience for [`assert`]`(`[`not`]`(`[`break_before`]`()))`.
+/// convenience for [`assert()`](assert()) on `not(break_before())`: `assert(not(break_before()))`.
 pub fn no_break_before() -> Terminal {
 	assert(not(break_before()))
 }

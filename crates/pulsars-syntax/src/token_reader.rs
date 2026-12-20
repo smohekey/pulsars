@@ -60,7 +60,8 @@ where
 
 		// The longest anchored match in `bytes[start..limit]`. `limit` starts at the end of
 		// input and shrinks when a match is vetoed by a `[no following X]` constraint
-		// (e.g. JS `?.` before a digit), so the lexer falls back to a shorter token.
+		// (e.g. a `?.` token that must not swallow a following digit), so the lexer falls
+		// back to a shorter token.
 		let mut limit = bytes.len();
 		let last_match = loop {
 			let haystack = &bytes[start..limit];

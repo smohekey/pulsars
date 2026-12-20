@@ -33,7 +33,7 @@ pub enum Event {
 	Marker,
 	/// Retroactively begin a `rule` node enclosing everything since the most recent open
 	/// [`Marker`](Self::Marker) — the precedence climb's left-associative wrap, resolved on
-	/// replay to an [`Open`] at the marked position. Does not pop the marker (a level wraps
+	/// replay to an [`Open`](Self::Open) at the marked position. Does not pop the marker (a level wraps
 	/// repeatedly as it loops left-associatively). Paired with a following [`Close`](Self::Close).
 	OpenAtMarker(usize),
 	/// End the current precedence-climb level: pop the most recent [`Marker`](Self::Marker).
@@ -210,7 +210,7 @@ impl Predicate {
 
 /// An LL(1) parse table built from a [`Language`](crate::Language).
 ///
-/// Build one with [`Language::compile`](crate::Language::compile), then drive
+/// Build one with `pulsars-syntax-builder`'s `Language::compile`, then drive
 /// the resilient push-down automaton with [`parse`](crate::parse).
 pub struct ParseTable {
 	/// Number of concrete terminals (not counting the synthetic EOF).
@@ -516,8 +516,7 @@ impl ParseTable {
 
 	/// Every production viable for `rule` on `terminal` — one for an unambiguous
 	/// cell, several for a conflict cell. This is what a forking driver branches
-	/// on; the deterministic [`drive`](Self::drive) instead takes the first
-	/// (via [`lookup`](Self::lookup)). Empty when no production applies.
+	/// on. Empty when no production applies.
 	pub fn lookup_all(&self, rule: usize, terminal: usize) -> Vec<&[Symbol]> {
 		if terminal != EOF_ID && terminal >= self.terminal_count {
 			return Vec::new();

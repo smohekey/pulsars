@@ -321,8 +321,9 @@ enum Frame {
 		role: u32,
 		expect_arg: bool,
 	},
-	/// An *optional*-inner index `[ inner? ]` (TS `T[]` vs `T[K]`): peek after the `[` (now the
-	/// current token) and push the inner expression only if `close` doesn't follow immediately.
+	/// An *optional*-inner index `[ inner? ]` — an empty bracket tail or an indexed tail: peek
+	/// after the `[` (now the current token) and push the inner expression only if `close`
+	/// doesn't follow immediately.
 	OptionalIndexTail {
 		rule: usize,
 		close: usize,
@@ -334,11 +335,12 @@ enum Frame {
 /// priority at each split). A lexicographically-smaller path is higher priority.
 ///
 /// Persistent and **O(1) to clone**: a node conses onto its parent (`Rc`), so forks share their
-/// common rank prefix structurally instead of deep-copying a `Vec<u32>`. That matters because TS
-/// ranks are long (averaging ~170 elements, reaching thousands) and forks/`seen`-inserts are in the
-/// millions — the old `Vec` clone was copying ~2 GB of indices per TS run. Stored head-at-most-recent
-/// (each `push` is O(1)); comparison is forward-lexicographic and short-circuits on the shared `Rc`
-/// tail (so sibling forks, which share a long prefix, compare cheaply).
+/// common rank prefix structurally instead of deep-copying a `Vec<u32>`. That matters because
+/// ranks can be long (hundreds to thousands of elements in deeply nested grammars) and
+/// forks/`seen`-inserts can be numerous — a `Vec` clone would copy the whole path on every fork.
+/// Stored head-at-most-recent (each `push` is O(1)); comparison is forward-lexicographic and
+/// short-circuits on the shared `Rc` tail (so sibling forks, which share a long prefix, compare
+/// cheaply).
 #[derive(Clone, Default)]
 struct Rank {
 	head: Option<Rc<RankNode>>,
@@ -1273,8 +1275,8 @@ where
 					// keyed `(PrattClose{rule,min_bp}, pos)` — the Pratt analogue of the nonterminal call
 					// above. Every fork that reaches the same climb at the same position interns to one
 					// node; the first caller seeds the climb once and the rest resume on the pop fan-out
-					// (the `PrattClose` arm). This is the TS perf lever — type expressions are climb-heavy
-					// and re-climb the same operand position at the same `min_bp` across many forks.
+					// (the `PrattClose` arm). This is the perf lever for climb-heavy grammars: expressions
+					// re-climb the same operand position at the same `min_bp` across many forks.
 					let callpos = fork.pos;
 					let cont = pop_frame(gss, fork.stack);
 					let (callnode, is_new) =
@@ -2015,8 +2017,8 @@ fn normalize_entry_events(
 /// lockstep machine forks only at the grammar's genuine conflicts and runs straight-line
 /// elsewhere, so it serves conflict-free and conflict-bearing grammars alike. It always produces a
 /// tree — when no reading consumes the whole input, resilient recovery keeps going (still
-/// lossless). The winning reading's recorded [`Event`] stream is [`replay`](crate::builder::replay)ed
-/// into the interned tree once (forks themselves carry only the cheap event log, never tree nodes).
+/// lossless). The winning reading's recorded [`Event`] stream is replayed into the interned tree
+/// once (forks themselves carry only the cheap event log, never tree nodes).
 pub fn parse<L, FromKind, ToKind>(
 	table: &ParseTable,
 	source: &str,

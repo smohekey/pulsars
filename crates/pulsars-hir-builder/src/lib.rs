@@ -1157,7 +1157,7 @@ impl<Source: AstNode> IntoLoweringBody<Source> for Category {
 	}
 }
 
-/// A zero-field product body returned by [`unit`].
+/// A zero-field product body returned by [`unit()`].
 #[must_use]
 pub struct Unit;
 

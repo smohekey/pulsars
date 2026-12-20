@@ -74,12 +74,12 @@ pub enum LedForm {
 	Ternary { separator: usize, mid: usize },
 	/// `lhs [ inner ]` — one inner expression at bp 0, then `close`.
 	Index { close: usize },
-	/// `lhs [ inner? ]` — an *optional* inner expression, then `close`. Covers TS array
-	/// (`T[]`, no inner) and indexed-access (`T[K]`) types with one operator.
+	/// `lhs [ inner? ]` — an *optional* inner expression, then `close`. Covers both an
+	/// empty bracket tail (no inner) and an indexed tail (an inner expression) with one operator.
 	OptionalIndex { close: usize },
 	/// `lhs op <rule>` — the tail is a whole non-terminal parsed as a bounded subtree,
-	/// *not* a sub-expression of the climb (e.g. TS `expr as Type` / `expr satisfies
-	/// Type`, where the tail is the `type` rule).
+	/// *not* a sub-expression of the climb (e.g. a cast-like operator whose tail is drawn
+	/// from a separate `type` rule).
 	Tail { rule: usize },
 	/// `lhs ( a , b , … )` — a `separator`-list of expressions at bp 0, then `close`.
 	Call { separator: usize, close: usize },
@@ -116,7 +116,7 @@ impl PrattSpec {
 	}
 
 	/// Every led triggered by terminal `t` that binds at `min_bp`, **tightest first**.
-	/// A terminal may carry more than one led (e.g. TS `<` is both less-than and the
+	/// A terminal may carry more than one led (e.g. `<` is both a less-than operator and the
 	/// start of a generic call `f<T>(x)`); the forking climb explores them in this
 	/// order — higher `left_bp` is the more specific reading, tried first — and the
 	/// replay selects among them by a recorded decision. Ties keep spec order (stable).
