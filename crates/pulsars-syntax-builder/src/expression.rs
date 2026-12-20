@@ -135,8 +135,8 @@ pub enum OperatorPosition {
 	Index { left_bp: u8, close: Terminal },
 	/// `lhs op [ inner? ]` — like `Index`, but the inner expression is optional.
 	OptionalIndex { left_bp: u8, close: Terminal },
-	/// `lhs op <rule>` — the tail is a whole rule, not a sub-expression (TS `expr as
-	/// Type` / `expr satisfies Type`).
+	/// `lhs op <rule>` — the tail is a whole rule, not a sub-expression (e.g. a cast-like
+	/// operator whose tail is drawn from a separate `type` rule).
 	TailRule { left_bp: u8, rule: Rule },
 	/// `lhs ( a , b , … )`.
 	Call {
@@ -192,10 +192,10 @@ pub fn infix(op: &Terminal, node: &Rule, left_bp: u8, right_bp: u8) -> PrattOper
 	}
 }
 
-/// An infix operator whose symbol is `count + 1` copies of `op` (e.g. JS `>>` = two
-/// `>`, `>>>` = three). Keeps `op` always a single token so adjacent runs (nested
-/// generics `Foo<Bar<T>>`) split naturally — the shift reading is rebuilt here from the
-/// repeats, picked over comparison by led-forking. Roles `lhs`, `rhs`.
+/// An infix operator whose symbol is `count + 1` copies of `op`: with `op` = `>`, a count
+/// of 1 gives `>>` and a count of 2 gives `>>>`. Keeps `op` always a single token so
+/// adjacent runs (nested generics `Foo<Bar<T>>`) split naturally — the multi-token reading
+/// is rebuilt here from the repeats, picked over comparison by led-forking. Roles `lhs`, `rhs`.
 pub fn infix_rep(
 	op: &Terminal,
 	count: u8,
@@ -210,7 +210,7 @@ pub fn infix_rep(
 /// Like [`infix_rep`], but the operator's symbol is `count + 1` copies of `op` followed
 /// by a differing `trailing` token — the `>`-prefixed compound operators `>=` (count 0),
 /// `>>=` (count 1), `>>>=` (count 2). Keeping `>` a single token means `>=` is never
-/// lexed atomically, so a generic close `Foo<Bar<T>>=x` is not mis-lexed as `>=`. Roles
+/// lexed atomically, so a generic close `Foo<Bar<T>>=x` is not lexed as `>=`. Roles
 /// `lhs`, `rhs`.
 pub fn infix_rep_trailing(
 	op: &Terminal,
@@ -327,8 +327,9 @@ pub fn index(op: &Terminal, close: &Terminal, node: &Rule, left_bp: u8) -> Pratt
 }
 
 /// An optional-index operator `lhs op inner? close` (e.g. `[ … ]` with an optional inner)
-/// producing a `node` node (roles `element`, `index` — the optional inner). Models TS
-/// array (`T[]`) and indexed-access (`T[K]`) types with a single operator.
+/// producing a `node` node (roles `element`, `index` — the optional inner). Covers both an
+/// empty bracket tail (no inner) and an indexed tail (an inner expression) with a single
+/// operator.
 pub fn optional_index(op: &Terminal, close: &Terminal, node: &Rule, left_bp: u8) -> PrattOperator {
 	PrattOperator {
 		terminal: op.clone(),

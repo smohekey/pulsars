@@ -1,7 +1,7 @@
 //! The grammar front-end for **pulsars**: a builder DSL that describes a language, plus the
 //! code generator that turns it into a parser.
 //!
-//! A grammar is ordinary Rust — terminals ([`token`], [`regex`]) and rules ([`rule`])
+//! A grammar is ordinary Rust — terminals ([`token`], [`regex()`]) and rules ([`rule`])
 //! composed with combinators ([`seq`], [`alt`], [`repeat`], [`opt`], and the [`pratt`]
 //! precedence-climbing family) — assembled through [`Grammar::build`] into a [`Language`].
 //! From a `Language` you get either:

@@ -48,11 +48,11 @@ pub trait TokenKind: Copy + Debug + PartialEq + Hash {
 	}
 
 	/// Inclusive byte ranges that must **not** immediately follow a token of this kind —
-	/// a bounded negative lookahead. Empty for almost every kind; JS `?.` (optional
-	/// chaining) uses it to forbid a following digit, so `a?.5` lexes `?` then `.5` (a
-	/// conditional) rather than `?.` then `5`. The lexer vetoes a longest match whose
-	/// next byte falls in this set and retries for a shorter match. The builder generates
-	/// the override for languages that need it.
+	/// a bounded negative lookahead. Empty for almost every kind; an optional-chaining
+	/// operator `?.` uses it to forbid a following digit, so `a?.5` lexes `?` then `.5`
+	/// rather than `?.` then `5`. The lexer vetoes a longest match whose next byte falls
+	/// in this set and retries for a shorter match. The builder generates the override
+	/// for languages that need it.
 	fn forbidden_following(&self) -> &'static [(u8, u8)] {
 		&[]
 	}
@@ -66,10 +66,10 @@ pub trait TokenKind: Copy + Debug + PartialEq + Hash {
 	}
 
 	/// Whether this kind is trivia (whitespace / comments): lexed and kept in the tree, but
-	/// never fed to the parser. Mirrors [`ParseTable::is_trivia`](crate::ParseTable::is_trivia),
-	/// keyed on the kind rather than the terminal id, so a green tree is self-describing and
-	/// [`strip_trivia`](crate::strip_trivia) needs no parse table. False for almost every kind;
-	/// the builder generates the override for languages that declare trivia terminals.
+	/// never fed to the parser. Keyed on the kind rather than the terminal id, so a green tree
+	/// is self-describing and [`strip_trivia`](crate::strip_trivia) needs no parse table.
+	/// False for almost every kind; the builder generates the override for languages that
+	/// declare trivia terminals.
 	fn is_trivia(&self) -> bool {
 		false
 	}

@@ -45,8 +45,8 @@ const BANNED_SUBSTRINGS: &[&str] = &[
 /// Terms short enough to appear inside unrelated words, so they must match whole.
 ///
 /// Matched case-insensitively, but only when not adjoined by another word character —
-/// otherwise `asi` would fire on `basis` and `tsx` on nothing useful at all.
-const BANNED_WORDS: &[&str] = &["asi", "jsx", "tsx", "oxc"];
+/// otherwise `asi` would fire on `basis` and `js` on unrelated identifiers.
+const BANNED_WORDS: &[&str] = &["asi", "js", "jsx", "ts", "tsx", "oxc"];
 
 fn is_word_char(c: char) -> bool {
 	c.is_alphanumeric() || c == '_'
