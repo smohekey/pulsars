@@ -15,14 +15,14 @@ bon = "3.9.1"
 flate2 = "1.1.9"
 fxhash = "0.2.1"
 impl-trait-for-tuples = "0.2.3"
-pluralizer = "0.5.0"
-prettyplease = "0.2.37"
+pluralizer = "0.6.0"
+prettyplease = "0.3.0"
 proc-macro2 = "1.0.106"
 pulsars-syntax = { version = "0.1.0", path = "../pulsars-syntax" }
 quote = "1.0.45"
 regex = "1.12.3"
 regex-automata = "0.4.14"
 scoped-tls-hkt = "0.1.5"
-sha2 = "0.10.9"
-syn = { version = "2.0.117", features = ["full", "parsing"] }
+sha2 = "0.11.3"
+syn = { version = "3.0.10", features = ["full", "parsing"] }
 thiserror = "2.0.18"

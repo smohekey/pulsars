@@ -12,13 +12,13 @@ categories.workspace = true
 [dependencies]
 impl-trait-for-tuples = "0.2.3"
 in_definite = "1.1.2"
-prettyplease = "0.2.37"
+prettyplease = "0.3.0"
 proc-macro2 = "1.0.106"
 pulsars-syntax = { version = "0.1.0", path = "../pulsars-syntax" }
 quote = "1.0.45"
 scoped-tls-hkt = "0.1.5"
-sha2 = "0.10.9"
-syn = { version = "2.0.117", features = ["full", "parsing"] }
+sha2 = "0.11.3"
+syn = { version = "3.0.10", features = ["full", "parsing"] }
 thiserror = "2.0.18"
 
 [dev-dependencies]
