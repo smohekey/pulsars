@@ -95,7 +95,7 @@ pub use self::{
 
 #[doc(hidden)]
 pub mod __reexported {
+	pub use bytemuck;
 	pub use flate2;
-	pub use maligned;
 	pub use regex_automata;
 }

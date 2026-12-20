@@ -11,16 +11,11 @@ keywords.workspace = true
 categories.workspace = true
 
 [dependencies]
+bytemuck = "1"
 flate2 = "1.1.9"
 fxhash = "0.2.1"
 hashbrown = "0.17.1"
-maligned = "0.2.1"
 regex-automata = "0.4.14"
 sha2 = "0.10.9"
 slice-dst = "1.6.0"
 thiserror = "2.0.18"
-
-[dev-dependencies]
-# Used only by tests to compile grammars into parse tables. The cycle is
-# allowed because it runs through a dev-dependency.
-pulsars-syntax-builder = { version = "0.1.0", path = "../pulsars-syntax-builder" }
