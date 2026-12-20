@@ -17,4 +17,4 @@ See the [repository](https://github.com/smohekey/pulsars) for complete `build.rs
 
 ## License
 
-ISC.
+Licensed under either of Apache License, Version 2.0 or MIT license at your option.
